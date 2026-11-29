@@ -40,6 +40,9 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     let ctx = Arc::new(ctx);
 
     let _terminal_guard = TerminalGuard::enter()?;
+    // Opened before the keyboard thread starts, so a hangup right after startup is still seen on the same terminal.
+    let mut hangup_probe = CrosstermInput::new();
+    let reader_input = CrosstermInput::new();
     let backend = CrosstermBackend::new(io::stdout());
     // Never dropped: ratatui's destructor prints with `eprintln!`, which panics on a dead terminal and blocks the exit.
     // `TerminalGuard` restores the cursor and screen instead.
@@ -201,7 +204,8 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     {
         let ui_tx = ui_tx.clone();
         let stop = stop.clone();
-        tokio::task::spawn_blocking(move || read_input_with(&stop, &ui_tx, &mut CrosstermInput::new()));
+        let mut reader_input = reader_input;
+        tokio::task::spawn_blocking(move || read_input_with(&stop, &ui_tx, &mut reader_input));
     }
 
     let withdraw_assets = build_withdrawable_assets(&ctx);
@@ -238,7 +242,6 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     };
 
     let mut app = App::new(withdraw_assets, config);
-    let mut hangup_probe = CrosstermInput::new();
     if let Ok(size) = terminal.size() {
         app.update_log_viewport_widths(size);
     }
@@ -252,6 +255,10 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     }
 
     loop {
+        // The keyboard thread can be stuck inside crossterm on a hangup, so the main loop checks before every draw.
+        if hangup_probe.hung_up() {
+            break;
+        }
         if let Ok(size) = terminal.size() {
             app.update_log_viewport_widths(size);
         }
@@ -264,10 +271,6 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         match ev {
             UiEvent::Tick => {
                 app.last_tick = Instant::now();
-                // The keyboard thread can be stuck inside crossterm on a hangup, so the main loop checks too.
-                if hangup_probe.hung_up() {
-                    break;
-                }
             }
             UiEvent::AppendLogLines(lines) => app.append_logs(lines),
             UiEvent::PrependLogLines(lines) => app.prepend_logs(lines),
@@ -375,9 +378,17 @@ trait InputSource {
 
 /// Reads the real terminal through crossterm.
 struct CrosstermInput {
-    /// The `/dev/tty` handle checked for hangup when stdin is not a terminal, the same fallback crossterm uses.
     #[cfg(target_os = "linux")]
-    dev_tty: Option<std::fs::File>,
+    tty: TtyHandle,
+}
+
+/// The terminal crossterm reads: stdin when it is a terminal, otherwise `/dev/tty`.
+#[cfg(target_os = "linux")]
+enum TtyHandle {
+    Stdin,
+    DevTty(std::fs::File),
+    /// Stdin is not a terminal and `/dev/tty` could not be opened, so there is no terminal left to read.
+    Missing,
 }
 
 impl CrosstermInput {
@@ -385,10 +396,10 @@ impl CrosstermInput {
         Self {
             #[cfg(target_os = "linux")]
             // SAFETY: `isatty` only inspects the descriptor.
-            dev_tty: if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-                None
+            tty: if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+                TtyHandle::Stdin
             } else {
-                std::fs::File::open("/dev/tty").ok()
+                std::fs::File::open("/dev/tty").map_or(TtyHandle::Missing, TtyHandle::DevTty)
             },
         }
     }
@@ -398,7 +409,11 @@ impl InputSource for CrosstermInput {
     #[cfg(target_os = "linux")]
     fn hung_up(&mut self) -> bool {
         use std::os::fd::AsRawFd;
-        let fd = self.dev_tty.as_ref().map_or(libc::STDIN_FILENO, |tty| tty.as_raw_fd());
+        let fd = match &self.tty {
+            TtyHandle::Stdin => libc::STDIN_FILENO,
+            TtyHandle::DevTty(tty) => tty.as_raw_fd(),
+            TtyHandle::Missing => return true,
+        };
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -610,7 +625,16 @@ mod tests {
         // SAFETY: the read end is a fresh descriptor this test owns, and `File` closes it on drop.
         let read_end = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fds[0]) };
         let mut input = CrosstermInput {
-            dev_tty: Some(read_end),
+            tty: TtyHandle::DevTty(read_end),
+        };
+        assert!(input.hung_up());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_terminal_reads_as_hung_up() {
+        let mut input = CrosstermInput {
+            tty: TtyHandle::Missing,
         };
         assert!(input.hung_up());
     }
