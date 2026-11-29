@@ -25,6 +25,7 @@ mod watchdog;
 use clap::{Parser, Subcommand};
 use liquidium_pipeline_commons::env::load_env;
 use liquidium_pipeline_commons::telemetry::{init_telemetry_from_env, init_telemetry_from_env_with_log_file};
+use std::io::Write as _;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -327,11 +328,17 @@ async fn main() -> ExitCode {
                 unit_name,
                 log_file: inferred_log_file,
             };
-            if let Err(err) = commands::tui::run(opts).await {
-                eprintln!("TUI exited with error: {}", err);
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
+            let code = match commands::tui::run(opts).await {
+                Ok(()) => 0,
+                Err(err) => {
+                    // Best effort: `eprintln!` panics when the terminal is gone, which would skip the exit below.
+                    let _ = writeln!(std::io::stderr(), "TUI exited with error: {err}");
+                    1
+                }
+            };
+            // Exits now instead of waiting for the keyboard thread, which can be stuck on a dead terminal.
+            // The TUI starts no telemetry, so nothing is left to flush.
+            std::process::exit(code)
         }
         Commands::Balance => {
             if let Err(e) = commands::funds::funds().await {

@@ -4923,6 +4923,7 @@ dependencies = [
  "itertools 0.14.0",
  "k256",
  "kraken-async-rs",
+ "libc",
  "liquidium-pipeline-commons",
  "liquidium-pipeline-connectors",
  "liquidium-pipeline-core",

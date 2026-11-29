@@ -7,6 +7,8 @@ use super::app::{BalancesSnapshot, ExecutionsSnapshot, ProfitsSnapshot, WalSnaps
 pub(super) enum UiEvent {
     Input(KeyEvent),
     Paste(String),
+    /// Sent when the terminal can no longer be read, for example after its session was closed.
+    InputClosed,
     Tick,
     AppendLogLines(Vec<String>),
     PrependLogLines(Vec<String>),
