@@ -1,6 +1,7 @@
 use std::io;
 
 use anyhow::Context as _;
+use crossterm::cursor::Show;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use crossterm::{ExecutableCommand, execute};
@@ -16,6 +17,7 @@ impl TerminalGuard {
                 let _ = disable_raw_mode();
                 let _ = io::stdout().execute(DisableBracketedPaste);
                 let _ = io::stdout().execute(LeaveAlternateScreen);
+                let _ = io::stdout().execute(Show);
             },
         )
     }
@@ -39,6 +41,7 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = io::stdout().execute(DisableBracketedPaste);
         let _ = io::stdout().execute(LeaveAlternateScreen);
+        let _ = io::stdout().execute(Show);
     }
 }
 

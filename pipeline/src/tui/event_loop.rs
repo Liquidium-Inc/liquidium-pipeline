@@ -41,7 +41,9 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
 
     let _terminal_guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend).context("create terminal")?;
+    // Never dropped: ratatui's destructor prints with `eprintln!`, which panics on a dead terminal and blocks the exit.
+    // `TerminalGuard` restores the cursor and screen instead.
+    let mut terminal = std::mem::ManuallyDrop::new(Terminal::new(backend).context("create terminal")?);
     terminal.clear().ok();
 
     // Ticks
@@ -236,6 +238,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     };
 
     let mut app = App::new(withdraw_assets, config);
+    let mut hangup_probe = CrosstermInput::new();
     if let Ok(size) = terminal.size() {
         app.update_log_viewport_widths(size);
     }
@@ -261,6 +264,10 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         match ev {
             UiEvent::Tick => {
                 app.last_tick = Instant::now();
+                // The keyboard thread can be stuck inside crossterm on a hangup, so the main loop checks too.
+                if hangup_probe.hung_up() {
+                    break;
+                }
             }
             UiEvent::AppendLogLines(lines) => app.append_logs(lines),
             UiEvent::PrependLogLines(lines) => app.prepend_logs(lines),
