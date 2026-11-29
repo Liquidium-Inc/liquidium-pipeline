@@ -199,7 +199,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     {
         let ui_tx = ui_tx.clone();
         let stop = stop.clone();
-        tokio::task::spawn_blocking(move || read_input_with(&stop, &ui_tx, event::poll, event::read));
+        tokio::task::spawn_blocking(move || read_input_with(&stop, &ui_tx, &mut CrosstermInput::new()));
     }
 
     let withdraw_assets = build_withdrawable_assets(&ctx);
@@ -352,34 +352,106 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Forwards key and paste events until `stop` is set or the terminal fails.
-/// On a poll or read error it sends `UiEvent::InputClosed` and returns, instead of retrying in a busy loop.
-fn read_input_with(
-    stop: &AtomicBool,
-    ui_tx: &mpsc::UnboundedSender<UiEvent>,
-    mut poll: impl FnMut(Duration) -> io::Result<bool>,
-    mut read: impl FnMut() -> io::Result<CrosstermEvent>,
-) {
-    while !stop.load(Ordering::Relaxed) {
-        match poll(Duration::from_millis(100)) {
-            Ok(false) => continue,
-            Ok(true) => {}
-            Err(_) => {
-                let _ = ui_tx.send(UiEvent::InputClosed);
-                return;
-            }
+/// Pause after a failed terminal poll or read, so a broken terminal cannot spin a CPU.
+const INPUT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+/// Consecutive failed polls or reads after which the reader treats the terminal as gone (about two seconds).
+const MAX_INPUT_ERRORS: u32 = 20;
+
+/// Terminal calls the keyboard reader makes, so tests can fake a failing terminal.
+trait InputSource {
+    /// True when the terminal has hung up, for example after its session was closed.
+    fn hung_up(&mut self) -> bool;
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool>;
+    fn read(&mut self) -> io::Result<CrosstermEvent>;
+    fn pause(&mut self, duration: Duration);
+}
+
+/// Reads the real terminal through crossterm.
+struct CrosstermInput {
+    /// The `/dev/tty` handle checked for hangup when stdin is not a terminal, the same fallback crossterm uses.
+    #[cfg(target_os = "linux")]
+    dev_tty: Option<std::fs::File>,
+}
+
+impl CrosstermInput {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            // SAFETY: `isatty` only inspects the descriptor.
+            dev_tty: if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+                None
+            } else {
+                std::fs::File::open("/dev/tty").ok()
+            },
         }
-        match read() {
-            Ok(CrosstermEvent::Key(key)) => {
-                let _ = ui_tx.send(UiEvent::Input(key));
-            }
-            Ok(CrosstermEvent::Paste(text)) => {
-                let _ = ui_tx.send(UiEvent::Paste(text));
-            }
-            Ok(_) => {}
+    }
+}
+
+impl InputSource for CrosstermInput {
+    #[cfg(target_os = "linux")]
+    fn hung_up(&mut self) -> bool {
+        use std::os::fd::AsRawFd;
+        let fd = self.dev_tty.as_ref().map_or(libc::STDIN_FILENO, |tty| tty.as_raw_fd());
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid pollfd for the duration of the call, and a zero timeout never blocks.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        ready > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn hung_up(&mut self) -> bool {
+        false
+    }
+
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
+        event::poll(timeout)
+    }
+
+    fn read(&mut self) -> io::Result<CrosstermEvent> {
+        event::read()
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Forwards key and paste events until `stop` is set or the terminal is gone.
+/// Sends `UiEvent::InputClosed` and returns on a hangup or after `MAX_INPUT_ERRORS` failures in a row.
+fn read_input_with(stop: &AtomicBool, ui_tx: &mpsc::UnboundedSender<UiEvent>, input: &mut impl InputSource) {
+    let mut errors = 0;
+    while !stop.load(Ordering::Relaxed) {
+        // crossterm 0.27 loops forever inside `poll` on a hung-up terminal, so this check runs before it.
+        if input.hung_up() {
+            let _ = ui_tx.send(UiEvent::InputClosed);
+            return;
+        }
+        let result = match input.poll(Duration::from_millis(100)) {
+            Ok(false) => Ok(()),
+            Ok(true) => input.read().map(|event| match event {
+                CrosstermEvent::Key(key) => {
+                    let _ = ui_tx.send(UiEvent::Input(key));
+                }
+                CrosstermEvent::Paste(text) => {
+                    let _ = ui_tx.send(UiEvent::Paste(text));
+                }
+                _ => {}
+            }),
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(()) => errors = 0,
             Err(_) => {
-                let _ = ui_tx.send(UiEvent::InputClosed);
-                return;
+                errors += 1;
+                if errors >= MAX_INPUT_ERRORS {
+                    let _ = ui_tx.send(UiEvent::InputClosed);
+                    return;
+                }
+                input.pause(INPUT_ERROR_PAUSE);
             }
         }
     }
@@ -387,14 +459,76 @@ fn read_input_with(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::collections::VecDeque;
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
 
+    /// One scripted terminal call result.
+    enum Step {
+        HungUp,
+        Poll(io::Result<bool>),
+        Read(io::Result<CrosstermEvent>),
+    }
+
+    /// Replays scripted results and panics when the reader makes a call past the end of the script.
+    struct FakeInput {
+        steps: VecDeque<Step>,
+        pauses: u32,
+        stop_when_done: Option<Arc<AtomicBool>>,
+    }
+
+    impl FakeInput {
+        fn new(steps: Vec<Step>) -> Self {
+            Self {
+                steps: steps.into(),
+                pauses: 0,
+                stop_when_done: None,
+            }
+        }
+
+        fn next_step(&mut self) -> Option<Step> {
+            let step = self.steps.pop_front();
+            if self.steps.is_empty()
+                && let Some(stop) = &self.stop_when_done
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+            step
+        }
+    }
+
+    impl InputSource for FakeInput {
+        fn hung_up(&mut self) -> bool {
+            if matches!(self.steps.front(), Some(Step::HungUp)) {
+                self.steps.pop_front();
+                return true;
+            }
+            false
+        }
+
+        fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
+            match self.next_step() {
+                Some(Step::Poll(result)) => result,
+                _ => panic!("unexpected poll"),
+            }
+        }
+
+        fn read(&mut self) -> io::Result<CrosstermEvent> {
+            match self.next_step() {
+                Some(Step::Read(result)) => result,
+                _ => panic!("unexpected read"),
+            }
+        }
+
+        fn pause(&mut self, _duration: Duration) {
+            self.pauses += 1;
+        }
+    }
+
     fn eio() -> io::Error {
-        io::Error::from_raw_os_error(5)
+        io::Error::from_raw_os_error(libc::EIO)
     }
 
     fn key(c: char) -> CrosstermEvent {
@@ -402,62 +536,76 @@ mod tests {
     }
 
     #[test]
-    fn read_error_sends_input_closed_and_stops_reading() {
+    fn hangup_sends_input_closed_without_polling() {
         let stop = AtomicBool::new(false);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let reads = Cell::new(0);
-        read_input_with(
-            &stop,
-            &tx,
-            |_| Ok(true),
-            || {
-                reads.set(reads.get() + 1);
-                if reads.get() == 1 { Ok(key('a')) } else { Err(eio()) }
-            },
-        );
-        assert_eq!(reads.get(), 2);
+        let mut input = FakeInput::new(vec![Step::Poll(Ok(true)), Step::Read(Ok(key('a'))), Step::HungUp]);
+        read_input_with(&stop, &tx, &mut input);
         assert!(matches!(rx.try_recv(), Ok(UiEvent::Input(_))));
         assert!(matches!(rx.try_recv(), Ok(UiEvent::InputClosed)));
-        assert!(rx.try_recv().is_err());
+        assert!(input.steps.is_empty());
     }
 
     #[test]
-    fn poll_error_sends_input_closed_without_reading() {
+    fn repeated_read_errors_pause_then_close_input() {
         let stop = AtomicBool::new(false);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let polls = Cell::new(0);
-        read_input_with(
-            &stop,
-            &tx,
-            |_| {
-                polls.set(polls.get() + 1);
-                Err(eio())
-            },
-            || panic!("read must not run after a poll error"),
-        );
-        assert_eq!(polls.get(), 1);
+        let mut steps = Vec::new();
+        for _ in 0..MAX_INPUT_ERRORS {
+            steps.push(Step::Poll(Ok(true)));
+            steps.push(Step::Read(Err(eio())));
+        }
+        let mut input = FakeInput::new(steps);
+        read_input_with(&stop, &tx, &mut input);
+        assert_eq!(input.pauses, MAX_INPUT_ERRORS - 1);
         assert!(matches!(rx.try_recv(), Ok(UiEvent::InputClosed)));
+        assert!(input.steps.is_empty());
+    }
+
+    #[test]
+    fn a_success_resets_the_error_count() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut steps = Vec::new();
+        for _ in 0..MAX_INPUT_ERRORS - 1 {
+            steps.push(Step::Poll(Err(eio())));
+        }
+        steps.push(Step::Poll(Ok(false)));
+        for _ in 0..MAX_INPUT_ERRORS - 1 {
+            steps.push(Step::Poll(Err(eio())));
+        }
+        let mut input = FakeInput::new(steps);
+        input.stop_when_done = Some(stop.clone());
+        read_input_with(&stop, &tx, &mut input);
+        assert_eq!(input.pauses, 2 * (MAX_INPUT_ERRORS - 1));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn stop_flag_ends_reader_without_input_closed() {
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let polls = Cell::new(0);
-        read_input_with(
-            &stop,
-            &tx,
-            |_| {
-                polls.set(polls.get() + 1);
-                if polls.get() == 3 {
-                    stop.store(true, Ordering::Relaxed);
-                }
-                Ok(false)
-            },
-            || panic!("read must not run when poll reports no input"),
-        );
-        assert_eq!(polls.get(), 3);
+        let mut input = FakeInput::new(vec![Step::Poll(Ok(false)), Step::Poll(Ok(false))]);
+        input.stop_when_done = Some(stop.clone());
+        read_input_with(&stop, &tx, &mut input);
         assert!(rx.try_recv().is_err());
+        assert!(input.steps.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_pipe_reads_as_hung_up() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: closes the write end this test owns.
+        unsafe { libc::close(fds[1]) };
+        // SAFETY: the read end is a fresh descriptor this test owns, and `File` closes it on drop.
+        let read_end = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fds[0]) };
+        let mut input = CrosstermInput {
+            dev_tty: Some(read_end),
+        };
+        assert!(input.hung_up());
     }
 
     #[test]

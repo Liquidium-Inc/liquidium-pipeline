@@ -327,11 +327,16 @@ async fn main() -> ExitCode {
                 unit_name,
                 log_file: inferred_log_file,
             };
-            if let Err(err) = commands::tui::run(opts).await {
-                eprintln!("TUI exited with error: {}", err);
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
+            let code = match commands::tui::run(opts).await {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("TUI exited with error: {}", err);
+                    1
+                }
+            };
+            // Exits now instead of waiting for the keyboard thread, which can be stuck on a dead terminal.
+            // The TUI starts no telemetry, so nothing is left to flush.
+            std::process::exit(code)
         }
         Commands::Balance => {
             if let Err(e) = commands::funds::funds().await {
