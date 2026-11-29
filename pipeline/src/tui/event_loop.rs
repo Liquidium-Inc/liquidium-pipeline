@@ -59,6 +59,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     }
 
     let stop = Arc::new(AtomicBool::new(false));
+    let _stop_on_exit = StopOnDrop(stop.clone());
 
     // WAL polling (read-only).
     {
@@ -198,22 +199,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     {
         let ui_tx = ui_tx.clone();
         let stop = stop.clone();
-        tokio::task::spawn_blocking(move || {
-            while !stop.load(Ordering::Relaxed) {
-                if event::poll(Duration::from_millis(100)).unwrap_or(false) {
-                    match event::read() {
-                        Ok(CrosstermEvent::Key(key)) => {
-                            let _ = ui_tx.send(UiEvent::Input(key));
-                        }
-                        Ok(CrosstermEvent::Paste(text)) => {
-                            let _ = ui_tx.send(UiEvent::Paste(text));
-                        }
-                        Ok(_) => {}
-                        Err(_) => {}
-                    }
-                }
-            }
-        });
+        tokio::task::spawn_blocking(move || read_input_with(&stop, &ui_tx, event::poll, event::read));
     }
 
     let withdraw_assets = build_withdrawable_assets(&ctx);
@@ -344,6 +330,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
             UiEvent::Paste(text) => {
                 input::handle_paste(&mut app, text);
             }
+            UiEvent::InputClosed => break,
         }
 
         if app.should_quit {
@@ -354,4 +341,129 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     stop.store(true, Ordering::Relaxed);
     log_control.shutdown();
     Ok(())
+}
+
+/// Sets the stop flag when dropped, so the background readers also end when `run` returns early with an error.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Forwards key and paste events until `stop` is set or the terminal fails.
+/// On a poll or read error it sends `UiEvent::InputClosed` and returns, instead of retrying in a busy loop.
+fn read_input_with(
+    stop: &AtomicBool,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+    mut poll: impl FnMut(Duration) -> io::Result<bool>,
+    mut read: impl FnMut() -> io::Result<CrosstermEvent>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match poll(Duration::from_millis(100)) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => {
+                let _ = ui_tx.send(UiEvent::InputClosed);
+                return;
+            }
+        }
+        match read() {
+            Ok(CrosstermEvent::Key(key)) => {
+                let _ = ui_tx.send(UiEvent::Input(key));
+            }
+            Ok(CrosstermEvent::Paste(text)) => {
+                let _ = ui_tx.send(UiEvent::Paste(text));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                let _ = ui_tx.send(UiEvent::InputClosed);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+
+    fn eio() -> io::Error {
+        io::Error::from_raw_os_error(5)
+    }
+
+    fn key(c: char) -> CrosstermEvent {
+        CrosstermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn read_error_sends_input_closed_and_stops_reading() {
+        let stop = AtomicBool::new(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let reads = Cell::new(0);
+        read_input_with(
+            &stop,
+            &tx,
+            |_| Ok(true),
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 { Ok(key('a')) } else { Err(eio()) }
+            },
+        );
+        assert_eq!(reads.get(), 2);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Input(_))));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::InputClosed)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn poll_error_sends_input_closed_without_reading() {
+        let stop = AtomicBool::new(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let polls = Cell::new(0);
+        read_input_with(
+            &stop,
+            &tx,
+            |_| {
+                polls.set(polls.get() + 1);
+                Err(eio())
+            },
+            || panic!("read must not run after a poll error"),
+        );
+        assert_eq!(polls.get(), 1);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::InputClosed)));
+    }
+
+    #[test]
+    fn stop_flag_ends_reader_without_input_closed() {
+        let stop = AtomicBool::new(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let polls = Cell::new(0);
+        read_input_with(
+            &stop,
+            &tx,
+            |_| {
+                polls.set(polls.get() + 1);
+                if polls.get() == 3 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Ok(false)
+            },
+            || panic!("read must not run when poll reports no input"),
+        );
+        assert_eq!(polls.get(), 3);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stop_on_drop_sets_the_flag() {
+        let stop = Arc::new(AtomicBool::new(false));
+        drop(StopOnDrop(stop.clone()));
+        assert!(stop.load(Ordering::Relaxed));
+    }
 }
