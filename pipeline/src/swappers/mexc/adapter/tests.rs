@@ -831,6 +831,44 @@ async fn simulator_mexc_history_contract() {
     }
 }
 
+#[tokio::test]
+async fn mexc_http_client_times_out_on_stalled_exchange_info_server() {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = server.local_addr().expect("addr").port();
+    let _held = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (_socket, _) = server.accept().await.expect("accept");
+            tokio::spawn(async move {
+                let _keep = _socket;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let client = MexcClient::new_with_base_and_timeouts(
+        format!("http://127.0.0.1:{port}"),
+        "test-key",
+        "test-secret",
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+    )
+    .expect("mexc client");
+
+    let raw_err = client
+        .http
+        .get(format!("http://127.0.0.1:{port}/api/v3/exchangeInfo"))
+        .send()
+        .await
+        .expect_err("stalled server must time out");
+    assert!(raw_err.is_timeout(), "expected reqwest timeout error, got: {raw_err}");
+
+    let info_err = client
+        .fetch_symbol_info("BTCUSDT")
+        .await
+        .expect_err("stalled exchangeInfo server must fail with timeout");
+    assert!(info_err.contains("timed out"), "expected timeout message, got: {info_err}");
+}
+
 /// Trades ckBTC to ckUSDT on the local MEXC and withdraws it.
 #[cfg(feature = "simulator")]
 #[tokio::test]

@@ -59,6 +59,14 @@ fn missing_order_type(info: &Value) -> Option<&'static str> {
         .find(|required| !types.iter().any(|kind| kind.as_str() == Some(*required)))
 }
 
+fn format_mexc_http_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        format!("mexc exchangeInfo request timed out: {error}")
+    } else {
+        error.to_string()
+    }
+}
+
 impl MexcClient {
     pub(super) fn parse_taker_fee_bps(info: &Value) -> Option<f64> {
         let commission_ratio = parse_decimal_flexible(info, "takerCommission")?;
@@ -85,10 +93,10 @@ impl MexcClient {
         }
     }
 
-    async fn fetch_symbol_info(&self, symbol: &str) -> Result<Option<(Value, String)>, String> {
+    pub(super) async fn fetch_symbol_info(&self, symbol: &str) -> Result<Option<(Value, String)>, String> {
         let mut direct_error = None;
         let url = format!("{}/api/v3/exchangeInfo?symbol={}", self.api_base, symbol);
-        let resp = self.http.get(url).send().await.map_err(|e| e.to_string())?;
+        let resp = self.http.get(url).send().await.map_err(format_mexc_http_error)?;
         if resp.status().is_success() {
             let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
             if let Some(info) = payload
@@ -119,7 +127,7 @@ impl MexcClient {
             .get(format!("{}/api/v3/exchangeInfo", self.api_base))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(format_mexc_http_error)?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
