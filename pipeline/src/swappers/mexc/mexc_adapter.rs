@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::env;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -72,6 +73,19 @@ use withdraw_terms::*;
 
 /// The real MEXC REST origin.
 const MEXC_API_BASE: &str = "https://api.mexc.com";
+/// TCP/TLS connect deadline for unsigned MEXC REST metadata calls.
+const MEXC_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total request deadline for unsigned MEXC REST metadata calls.
+const MEXC_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Builds the HTTP client for MEXC metadata reads with finite connect and total deadlines.
+fn build_mexc_http_client(connect_timeout: Duration, request_timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .map_err(|e| format!("failed to build MEXC HTTP client: {e}"))
+}
 
 pub struct MexcClient {
     inner: tokio::sync::Mutex<MexcSpotApiClientWithAuthentication>,
@@ -86,16 +100,33 @@ impl MexcClient {
     /// A client of the real MEXC, or of the workbench's local MEXC in a simulator build.
     pub fn new(api_key: &str, secret: &str) -> Result<Self, String> {
         let api_base = crate::simulator::mexc_api_base()?.unwrap_or_else(|| MEXC_API_BASE.to_string());
+        Self::new_with_base_and_timeouts(
+            api_base,
+            api_key,
+            secret,
+            MEXC_HTTP_CONNECT_TIMEOUT,
+            MEXC_HTTP_REQUEST_TIMEOUT,
+        )
+    }
+
+    fn new_with_base_and_timeouts(
+        api_base: String,
+        api_key: &str,
+        secret: &str,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, String> {
         let api = MexcSpotApiClientWithAuthentication::new(
             mexc_rs::spot::MexcSpotApiEndpoint::Custom(api_base.clone()),
             api_key.to_string(),
             secret.to_string(),
         );
+        let http = build_mexc_http_client(connect_timeout, request_timeout)?;
         Ok(Self {
             inner: tokio::sync::Mutex::new(api),
             symbol_filters: tokio::sync::Mutex::new(HashMap::new()),
             coin_config: CoinConfigCache::default(),
-            http: reqwest::Client::new(),
+            http,
             api_base,
         })
     }
