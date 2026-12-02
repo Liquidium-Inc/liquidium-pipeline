@@ -7,18 +7,12 @@ use super::{
     ICPSWAP_VENUE_ID, IcpswapEvidence, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError,
     cex_waterfall::OverflowMiss,
     icpswap_search::IcpswapSearch,
-    plan_build::HeldBelowFloor,
     planner_error::{exact_quote_rejected, miss_error},
 };
 use crate::{
     finalizers::multi_venue::VenueRoutePreview,
     persistance::{MultiVenueAllocationReason, MultiVenueExecutionState},
 };
-
-/// Returns the prefix legs that a held row checks its CEX candidates with, or None for a row that is not held.
-fn floor_prefix<'a>(input: &IcpswapFirstPlanInput, prefix: &'a [VenueRoutePreview]) -> Option<&'a [VenueRoutePreview]> {
-    input.held_as_shares.then_some(prefix)
-}
 
 impl IcpswapFirstPlanner {
     // Avoids a dust overflow leg by re-quoting the full amount on ICPSwap with
@@ -73,7 +67,7 @@ impl IcpswapFirstPlanner {
                 selected_venue_id,
             }
         });
-        self.build_state(input, overflow, reason, quoted_at, HeldBelowFloor::Retry)
+        self.build_state(input, overflow, reason, quoted_at)
     }
 
     // Runs the complete allocation down the CEX waterfall; `icpswap` says why ICPSwap took no part.
@@ -88,24 +82,15 @@ impl IcpswapFirstPlanner {
             .overflow_venue_ids
             .iter()
             .any(|venue_id| self.carries(input, venue_id, &input.total_pay.value));
-        if no_other_venue {
-            match icpswap {
-                IcpswapEvidence::BelowMinimum(reason) => {
-                    return Err(IcpswapFirstPlannerError::BelowVenueMinimum(reason.clone()));
-                }
-                // ICPSwap was the only venue with a price, and its plan was below the floor.
-                IcpswapEvidence::BelowFloor(reason) if input.held_as_shares => {
-                    return Err(IcpswapFirstPlannerError::NotInProfit(reason.clone()));
-                }
-                _ => {}
-            }
+        if no_other_venue && let IcpswapEvidence::BelowMinimum(reason) = icpswap {
+            return Err(IcpswapFirstPlannerError::BelowVenueMinimum(reason.clone()));
         }
         match self
-            .ordered_overflow_previews(input, input.total_pay.value.clone(), floor_prefix(input, &[]))
+            .ordered_overflow_previews(input, input.total_pay.value.clone(), &[])
             .await?
         {
             Ok(legs) => Ok(legs),
-            Err(miss) => Err(miss_error(miss, icpswap, input.held_as_shares)),
+            Err(miss) => Err(miss_error(miss, icpswap)),
         }
     }
 
@@ -135,17 +120,16 @@ impl IcpswapFirstPlanner {
         }
         // ICPSwap does not carry this asset. Thus the overflow venues are all the venues.
         let overflow = match self
-            .forced_or_ordered_overflow_previews(input, input.total_pay.value.clone(), floor_prefix(input, &[]))
+            .forced_or_ordered_overflow_previews(input, input.total_pay.value.clone(), &[])
             .await?
         {
             Ok(legs) => legs,
-            Err(miss) => return Err(miss_error(miss, &IcpswapEvidence::NotCarried, input.held_as_shares)),
+            Err(miss) => return Err(miss_error(miss, &IcpswapEvidence::NotCarried)),
         };
         let reason = Self::overflow_reason(&overflow, |venue_id| MultiVenueAllocationReason::SingleVenue {
             venue_id,
         });
-        // The waterfall checked the floor of a held row, so only `miss_error` sends a row to recovery.
-        self.build_state(input, overflow, reason, quoted_at, HeldBelowFloor::Retry)
+        self.build_state(input, overflow, reason, quoted_at)
     }
 
     /// Builds the plan from a candidate that includes ICPSwap. If its profit or
@@ -159,35 +143,17 @@ impl IcpswapFirstPlanner {
         quoted_at: i64,
     ) -> Result<MultiVenueExecutionState, IcpswapFirstPlannerError> {
         let has_overflow = !self.overflow_venue_ids.is_empty();
-        let (rejected, first_not_in_profit) =
-            match self.build_state(input, previews, allocation_reason, quoted_at, HeldBelowFloor::Recover) {
-                Err(IcpswapFirstPlannerError::NoViableRoute(reason)) if has_overflow => (reason, false),
-                Err(IcpswapFirstPlannerError::NotInProfit(reason)) if has_overflow => (reason, true),
-                built => return built,
-            };
-        let refusal = exact_quote_rejected(&IcpswapFirstPlannerError::NoViableRoute(rejected.clone()));
-        // Held collateral goes to recovery only when both plans have a price and neither is in profit.
-        // If the first plan failed for another reason, a new try can still find a route.
-        let icpswap = if first_not_in_profit {
-            IcpswapEvidence::BelowFloor(refusal)
-        } else {
-            IcpswapEvidence::Unpriced(refusal)
+        let rejected = match self.build_state(input, previews, allocation_reason, quoted_at) {
+            Err(IcpswapFirstPlannerError::NoViableRoute(reason)) if has_overflow => reason,
+            built => return built,
         };
-        self.plan_full_overflow(input, quoted_at, icpswap)
-            .await
-            .map_err(|fallback| match fallback {
-                IcpswapFirstPlannerError::NoViableRoute(reason) => {
-                    IcpswapFirstPlannerError::NoViableRoute(format!("{rejected}; {reason}"))
-                }
-                IcpswapFirstPlannerError::NotInProfit(reason) => {
-                    IcpswapFirstPlannerError::NotInProfit(format!("{rejected}; {reason}"))
-                }
-                other => other,
-            })
+        // `miss_error` puts this reason in front of what the overflow venues answered.
+        let icpswap = IcpswapEvidence::Unpriced(format!("the plan with ICPSwap was rejected ({rejected})"));
+        self.plan_full_overflow(input, quoted_at, icpswap).await
     }
 
     /// Plans the whole amount on the overflow venues, for example when ICPSwap's final exact quote cannot be used.
-    /// A held row goes to recovery only through `miss_error`, which needs a conclusive answer from ICPSwap too.
+    /// The error of a search without a route comes from `miss_error`.
     pub(super) async fn plan_full_overflow(
         &self,
         input: &IcpswapFirstPlanInput,
@@ -201,8 +167,7 @@ impl IcpswapFirstPlanner {
                 unavailable_venue_ids: vec![ICPSWAP_VENUE_ID.to_string()],
             }
         });
-        // The waterfall checked the floor of a held row, so this build does not send a row to recovery.
-        self.build_state(input, overflow, reason, quoted_at, HeldBelowFloor::Retry)
+        self.build_state(input, overflow, reason, quoted_at)
     }
 
     // Finds the largest safe ICPSwap leg, then either sends the remainder to
@@ -236,16 +201,16 @@ impl IcpswapFirstPlanner {
                 let reason = Self::overflow_reason(&overflow, |venue_id| MultiVenueAllocationReason::SingleVenue {
                     venue_id,
                 });
-                return self.build_state(input, overflow, reason, quoted_at, HeldBelowFloor::Retry);
+                return self.build_state(input, overflow, reason, quoted_at);
             }
         };
 
         let icpswap_request = input.request_for(ICPSWAP_VENUE_ID, safe_value);
-        // A held row checks the remainder against the search quote here, and against the final quote below.
+        // The remainder is checked against the search quote here, and against the final quote below.
         let search_prefix = [search_icpswap];
         let (icpswap_result, overflow_result) = tokio::join!(
             self.preview_exact(input, ICPSWAP_VENUE_ID, &icpswap_request),
-            self.ordered_overflow_previews(input, remainder_value.clone(), floor_prefix(input, &search_prefix)),
+            self.ordered_overflow_previews(input, remainder_value.clone(), &search_prefix),
         );
         let icpswap = match icpswap_result {
             Ok(icpswap) => icpswap,
@@ -278,11 +243,14 @@ impl IcpswapFirstPlanner {
             Ok(legs) => legs,
             // Every split with the final ICPSwap quote is below the floor, so the whole amount goes to the exchanges.
             Err(OverflowMiss::BelowFloor(reason)) => {
-                return self
-                    .plan_full_overflow(input, quoted_at, IcpswapEvidence::BelowFloor(reason))
-                    .await;
+                let icpswap =
+                    IcpswapEvidence::Unpriced(format!("every split with ICPSwap is below the floor ({reason})"));
+                return self.plan_full_overflow(input, quoted_at, icpswap).await;
             }
-            Err(miss) => return Err(miss.into_error()),
+            // A remainder below every exchange minimum says nothing about the whole amount.
+            // Thus the row takes the path of a remainder that cannot be split.
+            Err(OverflowMiss::BelowMinimum(_)) => return self.plan_below_minimum_remainder(input, quoted_at).await,
+            Err(miss) => return Err(miss.into_retry()),
         };
         let mut previews = vec![icpswap];
         previews.extend(overflow);
@@ -292,7 +260,7 @@ impl IcpswapFirstPlanner {
     }
 
     /// Returns the CEX legs of a split, checked with ICPSwap's final quote.
-    /// The concurrent waterfall used the search quote, so a held row walks again when that changes the answer.
+    /// The concurrent waterfall used the search quote, so it walks again when the final quote changes the answer.
     async fn final_remainder(
         &self,
         input: &IcpswapFirstPlanInput,
@@ -300,9 +268,6 @@ impl IcpswapFirstPlanner {
         remainder_value: Nat,
         first: Result<Vec<VenueRoutePreview>, OverflowMiss>,
     ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
-        if !input.held_as_shares {
-            return Ok(first);
-        }
         let final_prefix = std::slice::from_ref(icpswap);
         match first {
             Ok(legs) => {
@@ -311,11 +276,12 @@ impl IcpswapFirstPlanner {
                     return Ok(Ok(legs));
                 }
             }
-            Err(OverflowMiss::BelowFloor(_)) => {}
-            // A minimum does not depend on the ICPSwap quote, and an inconclusive search gets a new try.
-            Err(miss) => return Ok(Err(miss)),
+            // Rechecks priced routes against the final prefix even when another venue was unavailable.
+            Err(OverflowMiss::BelowFloor(_) | OverflowMiss::Inconclusive(_)) => {}
+            // Keeps minimum refusals because they do not depend on ICPSwap's quote.
+            Err(miss @ OverflowMiss::BelowMinimum(_)) => return Ok(Err(miss)),
         }
-        self.ordered_overflow_previews(input, remainder_value, Some(final_prefix))
+        self.ordered_overflow_previews(input, remainder_value, final_prefix)
             .await
     }
 }

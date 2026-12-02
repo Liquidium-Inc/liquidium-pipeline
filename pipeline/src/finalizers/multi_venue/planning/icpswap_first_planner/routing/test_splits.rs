@@ -1,11 +1,10 @@
 //! Test-only forced splits. A config setting fixes the USD amount of one venue, and the other venues take the rest.
-use candid::Nat;
 use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 use tracing::warn;
 
 use super::{
     ICPSWAP_VENUE_ID, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, MEXC_VENUE_ID,
-    ORACLE_GUARD_MIN_TEST_ALLOCATION_USD, cex_waterfall::OverflowMiss, plan_build::HeldBelowFloor,
+    ORACLE_GUARD_MIN_TEST_ALLOCATION_USD, cex_waterfall::OverflowMiss,
 };
 use crate::persistance::{MultiVenueAllocationReason, MultiVenueExecutionState};
 
@@ -31,7 +30,7 @@ impl IcpswapFirstPlanner {
         })?;
         let icpswap_value =
             ChainTokenAmount::from_formatted(input.total_pay.token.clone(), target_usd / reference_price).value;
-        if icpswap_value == Nat::from(0u8) {
+        if icpswap_value == 0u8 {
             return Err(IcpswapFirstPlannerError::NoViableRoute(format!(
                 "test ICPSwap allocation ${target_usd:.2} rounds to zero native units"
             )));
@@ -62,11 +61,10 @@ impl IcpswapFirstPlanner {
             unguarded
         });
         let icpswap_input = unguarded_input.as_ref().unwrap_or(input);
-        let (icpswap_result, overflow_result) = tokio::join!(
-            self.preview_exact(icpswap_input, ICPSWAP_VENUE_ID, &icpswap_request),
-            self.forced_or_ordered_overflow_previews(input, remainder_value, None),
-        );
-        let icpswap = icpswap_result?;
+        // The remainder is checked against the floor together with the ICPSwap leg, so ICPSwap is quoted first.
+        let icpswap = self
+            .preview_exact(icpswap_input, ICPSWAP_VENUE_ID, &icpswap_request)
+            .await?;
         if !self.is_safe_icpswap(&icpswap) {
             return Err(IcpswapFirstPlannerError::NoViableRoute(format!(
                 "test ICPSwap allocation impact {:.2} bps is not below {:.2} bps",
@@ -74,16 +72,14 @@ impl IcpswapFirstPlanner {
                 self.icpswap_limit_bps(&icpswap)
             )));
         }
+        let overflow = self
+            .forced_or_ordered_overflow_previews(input, remainder_value, std::slice::from_ref(&icpswap))
+            .await?
+            .map_err(OverflowMiss::into_retry)?;
         let mut previews = vec![icpswap];
-        previews.extend(overflow_result?.map_err(OverflowMiss::into_error)?);
+        previews.extend(overflow);
 
-        self.build_state(
-            input,
-            previews,
-            MultiVenueAllocationReason::PriceImpactSplit,
-            quoted_at,
-            HeldBelowFloor::Retry,
-        )
+        self.build_state(input, previews, MultiVenueAllocationReason::PriceImpactSplit, quoted_at)
     }
 
     /// Test-only split without Kraken: MEXC takes the fixed USD amount and
@@ -133,7 +129,6 @@ impl IcpswapFirstPlanner {
                 vec![icpswap, mexc],
                 MultiVenueAllocationReason::PriceImpactSplit,
                 quoted_at,
-                HeldBelowFloor::Retry,
             ) {
                 Ok(state) => return Some(state),
                 Err(error) => format!("the split plan was rejected ({error})"),

@@ -205,48 +205,52 @@ impl MultiVenueFinalizer {
         // The row is written only when a plan commits below.
         row.error_count = 0;
 
-        // This is the pure routing decision: quote the registered venues and
-        // produce the immutable allocation plan plus initialized venue legs.
-        // No swap, transfer, or order side effect is submitted by `plan`.
-        let state = match self.planner.plan(&input, now_ts()).await {
-            Ok(state) => state,
-            // Collateral that no venue can take, or held collateral that would swap at a loss, leaves the swap path.
-            Err(
-                unroutable
-                @ (IcpswapFirstPlannerError::BelowVenueMinimum(_) | IcpswapFirstPlannerError::NotInProfit(_)),
-            ) => {
-                let recovery_state = self.recovery_sweep(&liquidation_id, &input.total_pay, &unroutable)?;
-                wrapper.finalizer_decision = Some(recovery_decision_snapshot(&recovery_state));
-                // The bot saves the exact transfer before the caller sends it.
-                self.persist_state(wal, &mut row, &mut wrapper, recovery_state.clone())
-                    .await?;
-                return Ok(LoadedFinalization {
-                    row,
-                    wrapper,
-                    payload: FinalizerMetaPayload::RecoverySweep(recovery_state),
-                    freshly_planned: true,
-                });
-            }
-            Err(IcpswapFirstPlannerError::InvalidInput(error)) => {
-                return Err(FinalizerError::Permanent(error.to_string()));
-            }
-            Err(IcpswapFirstPlannerError::NoViableRoute(reason)) => {
-                return Err(FinalizerError::NoRoute(format!(
-                    "no viable ICPSwap-first route: {reason}"
-                )));
+        // Commits recovery instead of quoting again once the retry period ends.
+        let payload = if wrapper.route_search_expired(now_ts()) {
+            let reason = format!(
+                "Route search timed out after two hours. Last error: {}",
+                row.last_error.as_deref().unwrap_or("no acceptable swap")
+            );
+            FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(&liquidation_id, &input.total_pay, &reason)?)
+        } else {
+            match self.planner.plan(&input, now_ts()).await {
+                Ok(state) => FinalizerMetaPayload::MultiVenueSwap(state),
+                Err(unroutable @ IcpswapFirstPlannerError::BelowVenueMinimum(_)) => {
+                    FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(
+                        &liquidation_id,
+                        &input.total_pay,
+                        &unroutable.to_string(),
+                    )?)
+                }
+                Err(IcpswapFirstPlannerError::InvalidInput(error)) => {
+                    return Err(FinalizerError::Permanent(error.to_string()));
+                }
+                Err(IcpswapFirstPlannerError::NoViableRoute(reason)) => {
+                    return Err(FinalizerError::NoRoute(format!(
+                        "no viable ICPSwap-first route: {reason}"
+                    )));
+                }
             }
         };
 
-        // Commit the entire decision and every initialized leg atomically.
-        // Venue execution may begin only after this WAL write succeeds, so a
-        // restart always resumes the same allocations instead of replanning.
-        wrapper.finalizer_decision = Some(decision_snapshot(&state));
-        self.persist_state(wal, &mut row, &mut wrapper, state.clone()).await?;
+        // Saves the exact swap or recovery transfer before any money moves.
+        wrapper.finalizer_decision = Some(match &payload {
+            FinalizerMetaPayload::MultiVenueSwap(state) => decision_snapshot(state),
+            FinalizerMetaPayload::RecoverySweep(state) => recovery_decision_snapshot(state),
+        });
+        self.persist_state(wal, &mut row, &mut wrapper, payload.clone())
+            .await
+            .map_err(|error| match (&payload, error) {
+                (FinalizerMetaPayload::RecoverySweep(_), FinalizerError::Retryable(reason)) => {
+                    FinalizerError::RecoveryPreparation(reason)
+                }
+                (_, error) => error,
+            })?;
 
         Ok(LoadedFinalization {
             row,
             wrapper,
-            payload: FinalizerMetaPayload::MultiVenueSwap(state),
+            payload,
             freshly_planned: true,
         })
     }
@@ -257,7 +261,7 @@ impl MultiVenueFinalizer {
         &self,
         liquidation_id: &str,
         collateral: &ChainTokenAmount,
-        reason: &IcpswapFirstPlannerError,
+        reason: &str,
     ) -> Result<RecoverySweepState, FinalizerError> {
         let recovery = self
             .recovery
@@ -294,6 +298,8 @@ impl MultiVenueFinalizer {
         state: impl Into<FinalizerMetaPayload>,
     ) -> Result<(), FinalizerError> {
         set_meta_v2(wrapper, state)?;
+        wrapper.no_route_since = None;
+        wrapper.recovery_preparation_failures = 0;
         Ok(self.persist_wrapper(wal, row, wrapper).await?)
     }
 
@@ -633,12 +639,14 @@ fn recovery_result(state: &RecoverySweepState) -> FinalizerResult {
         swapper: Some(RECOVERY_SWAPPER.to_string()),
         reason: Some(match (state.status, state.txid.as_ref()) {
             (RecoverySweepStatus::Completed, Some(txid)) => {
-                format!("No venue can swap the collateral, so it went to the recovery account (tx {txid}).")
+                format!("{} Collateral went to the recovery account (tx {txid}).", state.reason)
             }
             // Collateral at or below its own transfer fee stays in the trader account.
             (RecoverySweepStatus::Completed, None) => {
-                "No venue can swap the collateral. It is at or below its transfer fee, so it stays in the trader account."
-                    .to_string()
+                format!(
+                    "{} Collateral is at or below its transfer fee, so it stays in the trader account.",
+                    state.reason
+                )
             }
             (RecoverySweepStatus::OperatorRequired, _) => state
                 .last_error
@@ -858,6 +866,7 @@ fn tag_custody_error(state: &MultiVenueExecutionState, error: FinalizerError) ->
         .any(|leg| matches!(leg.status, VenueLegStatus::Running | VenueLegStatus::OperatorRequired));
     match error {
         FinalizerError::Retryable(message)
+        | FinalizerError::RecoveryPreparation(message)
         | FinalizerError::NoRoute(message)
         | FinalizerError::Unresumable(message)
         | FinalizerError::BadDebtAmountFloor(message)

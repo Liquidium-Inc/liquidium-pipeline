@@ -32,6 +32,8 @@ pub(crate) const MAX_FINALIZER_ERRORS: i32 = 5;
 pub(crate) const MAX_FINALIZER_ATTEMPTS: i32 = 20;
 /// The retry pace of a row with no acceptable swap once its normal budget is spent.
 const NO_ROUTE_SLOW_RETRY_SECS: u64 = 30 * 60;
+pub(crate) const MAX_RECOVERY_PREPARATION_FAILURES: u32 = 5;
+pub(crate) const RECOVERY_PREPARATION_RETRY_SECS: i64 = 30;
 /// Maximum safe left-shift for `u64` multipliers in retry backoff.
 const MAX_U64_SHIFT: u32 = 63;
 /// The batch starts no new row after this, well inside the worker's 300 s stage
@@ -209,14 +211,27 @@ where
             .await;
     }
 
-    /// Alerts once when a row with no acceptable swap drops to the slow retry
-    /// pace. The row keeps retrying; the alert makes a lasting cause visible.
-    async fn escalate_slow_retry(&self, receipt: &ExecutionReceipt, liq_id: u128, error: &str) {
+    /// Notifies when route retries start or slow down, including the recovery deadline and last error.
+    async fn notify_route_failure(&self, receipt: &ExecutionReceipt, liq_id: u128, attempt: i32, error: &str) {
+        let pace = if attempt >= MAX_FINALIZER_ERRORS {
+            format!(
+                "Retries have slowed to every {} minutes.",
+                NO_ROUTE_SLOW_RETRY_SECS / 60
+            )
+        } else {
+            "Automatic retries have started.".to_string()
+        };
         let details = format!(
-            "Liquidation {liq_id} found no acceptable swap in {MAX_FINALIZER_ERRORS} tries. It keeps retrying every {} minutes on its own. Last error: {error}",
-            NO_ROUTE_SLOW_RETRY_SECS / 60
+            "Liquidation {liq_id} found no acceptable swap (failed search {attempt}). {pace} \
+             After two hours from the first failure, collateral is swept to recovery. Last error: {error}"
         );
-        self.alert_operator(receipt, liq_id, "no_route_slow_retry", details)
+        self.watchdog
+            .notify(WatchdogEvent::RouteSearchFailed {
+                liquidation_id: liq_id.to_string(),
+                borrower: receipt.request.liquidation.borrower.to_text(),
+                attempt,
+                details,
+            })
             .await;
     }
 
@@ -350,6 +365,7 @@ where
             let write = wal_mark_succeeded(&*self.wal, &row.id).await;
             return Ok(published(write, liq_id, result, receipt));
         }
+        let wrapper = decode_receipt_wrapper(row)?;
         if row.attempt >= MAX_FINALIZER_ATTEMPTS {
             let err_msg = format!(
                 "liquidation was worked {MAX_FINALIZER_ATTEMPTS} times without finishing; last error: {}",
@@ -365,7 +381,7 @@ where
             .await;
             return Ok(None);
         }
-        if self.retry_not_due(row, liq_id) {
+        if self.retry_not_due(row, liq_id, wrapper.as_ref()) {
             return Ok(None);
         }
         self.refresh_pending_change(&row.id, liq_id, &mut receipt, refreshed)
@@ -412,13 +428,17 @@ where
     }
 
     /// True while a failed row waits out its backoff, so thin books are not thrashed.
-    fn retry_not_due(&self, row: &LiqResultRecord, liq_id: u128) -> bool {
+    fn retry_not_due(&self, row: &LiqResultRecord, liq_id: u128, wrapper: Option<&LiqMetaWrapper>) -> bool {
         if row.status != ResultStatus::FailedRetryable {
             return false;
         }
         let recorded_errors = row.error_count.max(1);
-        // Only a `NoRoute` row stays retryable past the budget, and it waits longer.
-        let delay_secs = if recorded_errors >= MAX_FINALIZER_ERRORS {
+        // Waits after a failed recovery preparation even when the route-search period expired.
+        let delay_secs = if wrapper.is_some_and(|wrapper| wrapper.recovery_preparation_failures > 0) {
+            RECOVERY_PREPARATION_RETRY_SECS as u64
+        } else if wrapper.is_some_and(|wrapper| wrapper.route_search_expired(now_ts())) {
+            return false;
+        } else if recorded_errors >= MAX_FINALIZER_ERRORS {
             NO_ROUTE_SLOW_RETRY_SECS
         } else {
             retry_delay_secs(self.cex_retry_base_secs, self.cex_retry_max_secs, recorded_errors)
@@ -546,6 +566,12 @@ where
                 self.retry_no_route(row, liq_id, attempt, &receipt, &err_msg).await;
                 None
             }
+            FinalizerError::RecoveryPreparation(_) => {
+                if let Err(error) = self.retry_recovery_preparation(row, liq_id, &receipt, &err_msg).await {
+                    warn!("Failed to save recovery preparation retry for {}: {error}", row.id);
+                }
+                None
+            }
             FinalizerError::Permanent(_) | FinalizerError::BadDebtAmountFloor(_) => {
                 self.fail_permanently(row, liq_id, receipt, err_msg).await
             }
@@ -588,9 +614,53 @@ where
         self.escalate_custody_park(receipt, liq_id, reason, err_msg).await;
     }
 
-    /// The collateral is still ours, and most causes pass: a venue outage, a thin
-    /// book, a price spike. So the row keeps retrying, at a slow pace once its
-    /// budget is spent, with one alert then (audit L17).
+    /// Saves a recovery-preparation failure separately from route misses and parks after its budget is spent.
+    async fn retry_recovery_preparation(
+        &self,
+        row: &LiqResultRecord,
+        liq_id: u128,
+        receipt: &ExecutionReceipt,
+        error: &str,
+    ) -> Result<(), String> {
+        let mut stored = self
+            .wal
+            .get_result(&row.id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("missing WAL row {}", row.id))?;
+        let mut wrapper =
+            decode_receipt_wrapper(&stored)?.ok_or_else(|| format!("missing receipt wrapper for {}", row.id))?;
+        wrapper.recovery_preparation_failures = wrapper.recovery_preparation_failures.saturating_add(1);
+        let exhausted = wrapper.recovery_preparation_failures >= MAX_RECOVERY_PREPARATION_FAILURES;
+        let details = if exhausted {
+            format!(
+                "Liquidation {liq_id} could not prepare its recovery transfer in \
+                 {MAX_RECOVERY_PREPARATION_FAILURES} attempts and was parked for an operator. \
+                 No transfer was submitted; collateral remains in the settlement account. Last error: {error}"
+            )
+        } else {
+            error.to_string()
+        };
+        stored.status = if exhausted {
+            ResultStatus::OperatorRequired
+        } else {
+            ResultStatus::FailedRetryable
+        };
+        stored.last_error = Some(details.clone());
+        stored.updated_at = now_ts();
+        encode_meta(&mut stored, &wrapper)?;
+        self.wal
+            .upsert_result(stored)
+            .await
+            .map_err(|error| error.to_string())?;
+        if exhausted {
+            self.alert_operator(receipt, liq_id, "recovery_preparation_exhausted", details)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Retries a route search within its two-hour period, slowing down after repeated misses.
     async fn retry_no_route(
         &self,
         row: &LiqResultRecord,
@@ -599,11 +669,15 @@ where
         receipt: &ExecutionReceipt,
         err_msg: &str,
     ) {
-        if let Err(error) = wal_mark_no_route(&*self.wal, &row.id, err_msg.to_string()).await {
-            warn!("Failed to mark WAL row {} for a retry: {}", row.id, error);
-        }
-        if attempt == MAX_FINALIZER_ERRORS {
-            self.escalate_slow_retry(receipt, liq_id, err_msg).await;
+        let first_failure = match wal_mark_no_route(&*self.wal, &row.id, err_msg.to_string()).await {
+            Ok(first_failure) => first_failure,
+            Err(error) => {
+                warn!("Failed to mark WAL row {} for a retry: {}", row.id, error);
+                return;
+            }
+        };
+        if first_failure || attempt == MAX_FINALIZER_ERRORS {
+            self.notify_route_failure(receipt, liq_id, attempt, err_msg).await;
         }
     }
 
@@ -732,18 +806,22 @@ mod tests {
     #[async_trait::async_trait]
     impl Watchdog for RecordingWatchdog {
         async fn notify(&self, event: WatchdogEvent<'_>) {
-            if let WatchdogEvent::OperatorRequired {
-                execution_id,
-                pending_step,
-                details,
-                ..
-            } = event
-            {
-                self.0
-                    .lock()
-                    .expect("watchdog lock")
-                    .push((execution_id, pending_step, details));
-            }
+            let alert = match event {
+                WatchdogEvent::OperatorRequired {
+                    execution_id,
+                    pending_step,
+                    details,
+                    ..
+                } => (execution_id, pending_step, details),
+                WatchdogEvent::RouteSearchFailed {
+                    liquidation_id,
+                    attempt,
+                    details,
+                    ..
+                } => (liquidation_id, format!("route_search_failed_{attempt}"), details),
+                _ => return,
+            };
+            self.0.lock().expect("watchdog lock").push(alert);
         }
     }
 
@@ -1172,8 +1250,7 @@ mod tests {
         assert!(watchdog.operator_alerts().is_empty());
     }
 
-    /// Audit L17: a route search that keeps failing must not fail the row while
-    /// the collateral is still ours. It drops to the slow pace with one alert.
+    /// Slows repeated route failures and alerts before the two-hour deadline.
     #[tokio::test]
     async fn exhausted_route_search_retries_slowly_and_alerts_once() {
         let liq_id = 926u128;
@@ -1193,10 +1270,20 @@ mod tests {
             .withf(move |id, status, bump| id == row_id && *status == ResultStatus::InFlight && !*bump)
             .times(1)
             .returning(|_, _, _| Ok(()));
-        wal.expect_update_failure()
-            .withf(move |id, status, _, _| id == row_id_for_retry && *status == ResultStatus::FailedRetryable)
+        wal.expect_upsert_result()
+            .withf(move |updated| {
+                updated.id == row_id_for_retry
+                    && updated.status == ResultStatus::FailedRetryable
+                    && updated.error_count == MAX_FINALIZER_ERRORS
+                    && updated.attempt == 0
+                    && decode_receipt_wrapper(updated)
+                        .unwrap()
+                        .unwrap()
+                        .no_route_since
+                        .is_some()
+            })
             .times(1)
-            .returning(|_, _, _, _| Ok(()));
+            .returning(|_| Ok(()));
 
         let watchdog = Arc::new(RecordingWatchdog::default());
         let stage = test_stage(
@@ -1214,8 +1301,132 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         let (execution_id, pending_step, details) = &alerts[0];
         assert_eq!(execution_id, &liq_id.to_string());
-        assert_eq!(pending_step, "no_route_slow_retry");
+        assert_eq!(pending_step, "route_search_failed_5");
         assert!(details.contains("MEXC unavailable"));
+    }
+
+    #[tokio::test]
+    async fn route_search_deadline_survives_restart_and_bypasses_backoff() {
+        use crate::persistance::sqlite::SqliteWalStore;
+
+        let file = tempfile::NamedTempFile::new().expect("database file");
+        let path = file.path().to_str().unwrap();
+        let wal = Arc::new(SqliteWalStore::new(path).expect("WAL"));
+        let watchdog = Arc::new(RecordingWatchdog::default());
+        wal.upsert_result(make_row(928, make_swapping_receipt(928)))
+            .await
+            .unwrap();
+        let stage = FinalizeStage::new(
+            wal.clone(),
+            Arc::new(ErrorFinalizer {
+                error: FinalizerError::NoRoute("no acceptable swap".to_string()),
+            }),
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(MockPipelineAgent::new()),
+            Principal::anonymous(),
+            5,
+            120,
+        )
+        .with_watchdog(watchdog.clone());
+        let started_at = now_ts();
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        assert_eq!(watchdog.operator_alerts().len(), 1);
+        assert_eq!(watchdog.operator_alerts()[0].1, "route_search_failed_1");
+        let row = wal.get_result("928").await.unwrap().unwrap();
+        let since = decode_receipt_wrapper(&row).unwrap().unwrap().no_route_since.unwrap();
+        assert!(
+            since >= started_at,
+            "old liquidation age does not consume the retry period"
+        );
+        assert_eq!((row.attempt, row.error_count), (0, 1));
+        drop(stage);
+        drop(wal);
+
+        let wal = Arc::new(SqliteWalStore::new(path).expect("reopened WAL"));
+        let stage = FinalizeStage::new(
+            wal.clone(),
+            Arc::new(ErrorFinalizer {
+                error: FinalizerError::NoRoute("still unavailable".to_string()),
+            }),
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(MockPipelineAgent::new()),
+            Principal::anonymous(),
+            0,
+            0,
+        )
+        .with_watchdog(watchdog.clone());
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        assert_eq!(
+            watchdog.operator_alerts().len(),
+            1,
+            "a restart does not repeat the first-failure alert"
+        );
+        drop(stage);
+        let mut row = wal.get_result("928").await.unwrap().unwrap();
+        let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+        assert_eq!(wrapper.no_route_since, Some(since));
+        let before_deadline = now_ts() - 7_200 + 60;
+        wrapper.no_route_since = Some(before_deadline);
+        row.error_count = MAX_FINALIZER_ERRORS;
+        encode_meta(&mut row, &wrapper).unwrap();
+        wal.upsert_result(row).await.unwrap();
+        wal_mark_no_route(wal.as_ref(), "928", "still no route".to_string())
+            .await
+            .unwrap();
+        let row = wal.get_result("928").await.unwrap().unwrap();
+        assert_eq!(
+            decode_receipt_wrapper(&row).unwrap().unwrap().no_route_since,
+            Some(before_deadline)
+        );
+
+        let calls = Arc::new(Mutex::new(0));
+        let stage = FinalizeStage::new(
+            wal.clone(),
+            Arc::new(NoopFinalizer { calls: calls.clone() }),
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(MockPipelineAgent::new()),
+            Principal::anonymous(),
+            5,
+            120,
+        )
+        .with_watchdog(watchdog.clone());
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        assert_eq!(
+            wal.get_result("928").await.unwrap().unwrap().status,
+            ResultStatus::FailedRetryable
+        );
+        assert_eq!(watchdog.operator_alerts().len(), 1);
+
+        let mut row = wal.get_result("928").await.unwrap().unwrap();
+        let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+        wrapper.no_route_since = Some(now_ts() - 7_200);
+        encode_meta(&mut row, &wrapper).unwrap();
+        wal.upsert_result(row).await.unwrap();
+        assert_eq!(stage.process(&()).await.unwrap().len(), 1);
+        let finished = wal.get_result("928").await.unwrap().unwrap();
+        assert_eq!(finished.status, ResultStatus::Succeeded);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "the finalizer can commit recovery at the deadline"
+        );
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        let alerts = watchdog.operator_alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].1, "route_search_failed_1");
+
+        let mut committed = make_row(929, make_swapping_receipt(929));
+        let mut wrapper = decode_receipt_wrapper(&committed).unwrap().unwrap();
+        wrapper.no_route_since = Some(now_ts() - 7_200);
+        wrapper.venue_execution = Some(crate::persistance::VenueExecutionState {
+            venue: "test".to_string(),
+            state: serde_json::json!({}),
+        });
+        encode_meta(&mut committed, &wrapper).unwrap();
+        wal.upsert_result(committed).await.unwrap();
+        assert_eq!(stage.process(&()).await.unwrap().len(), 1);
+        assert_eq!(*calls.lock().unwrap(), 2, "committed venue work can still finish");
+        assert_eq!(watchdog.operator_alerts().len(), 1);
     }
 
     /// Past the budget a route failure waits the slow interval, not the normal cap.
@@ -1780,14 +1991,18 @@ mod tests {
     async fn a_no_route_failure_is_a_strike_but_not_an_attempt() {
         let mut row = make_row(93, make_swapping_receipt(93));
         row.status = ResultStatus::Enqueued;
+        let stored = row.clone();
 
         let mut wal = MockWalStore::new();
+        wal.expect_get_result().returning(move |_| Ok(Some(stored.clone())));
         wal.expect_get_pending().returning(move |_| Ok(vec![row.clone()]));
         wal.expect_update_status().returning(|_, _, _| Ok(()));
-        wal.expect_update_failure()
-            .withf(|_, next, _, bump| *next == ResultStatus::FailedRetryable && !*bump)
+        wal.expect_upsert_result()
+            .withf(|updated| {
+                updated.status == ResultStatus::FailedRetryable && updated.attempt == 0 && updated.error_count == 1
+            })
             .times(1)
-            .returning(|_, _, _, _| Ok(()));
+            .returning(|_| Ok(()));
         let stage = test_stage(
             wal,
             ErrorFinalizer {
@@ -1968,6 +2183,8 @@ mod tests {
             venue_execution: None,
             meta_v2: None,
             share_holding: None,
+            no_route_since: None,
+            recovery_preparation_failures: 0,
         };
         encode_meta(&mut row, &wrapper).expect("encode wrapper");
 

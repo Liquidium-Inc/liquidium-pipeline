@@ -42,15 +42,6 @@ struct PlanEdge {
     clears_floor: bool,
 }
 
-/// What `build_state` returns for a held row whose plan is below its floor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HeldBelowFloor {
-    /// Every venue gave a price, so the row goes to the recovery account: `NotInProfit`.
-    Recover,
-    /// A later try can find a route, so the row gets a new try: `NoViableRoute`.
-    Retry,
-}
-
 impl IcpswapFirstPlanner {
     /// Returns the combined edge of a candidate plan, after side costs, and whether it clears the floor of the row.
     fn plan_edge(
@@ -81,7 +72,6 @@ impl IcpswapFirstPlanner {
         let combined_net_edge_bps = edge_bps(&net_receive, &input.debt_repaid)?;
 
         // Every quote is still held to the oracle by `validate_venue_preview`.
-        // A held row uses the same floor as other rows, because its debt is already repaid.
         let required_edge_bps = self.config.required_edge_bps(input.buy_bad_debt);
         let clears_floor = meets_minimum_edge(&net_receive, &input.debt_repaid, required_edge_bps)?;
         Ok(PlanEdge {
@@ -112,14 +102,13 @@ impl IcpswapFirstPlanner {
 
     // Converts selected previews into persisted legs, enforces the combined
     // conservative edge, and validates the complete execution state.
-    // For a held row below its floor, `held_below_floor` selects recovery or a new try.
+    // A plan below its floor returns `NoViableRoute`, so the row gets a new try.
     pub(super) fn build_state(
         &self,
         input: &IcpswapFirstPlanInput,
         previews: Vec<VenueRoutePreview>,
         allocation_reason: MultiVenueAllocationReason,
         quoted_at: i64,
-        held_below_floor: HeldBelowFloor,
     ) -> Result<MultiVenueExecutionState, IcpswapFirstPlannerError> {
         let PlanEdge {
             estimated_receive,
@@ -186,10 +175,7 @@ impl IcpswapFirstPlanner {
                 "combined conservative output has {:.2} bps edge, below required {} bps",
                 combined_net_edge_bps, required_edge_bps
             );
-            return Err(match (input.held_as_shares, held_below_floor) {
-                (true, HeldBelowFloor::Recover) => IcpswapFirstPlannerError::NotInProfit(reason),
-                _ => IcpswapFirstPlannerError::NoViableRoute(reason),
-            });
+            return Err(IcpswapFirstPlannerError::NoViableRoute(reason));
         }
 
         let state = MultiVenueExecutionState {

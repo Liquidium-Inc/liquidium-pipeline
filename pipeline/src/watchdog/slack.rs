@@ -48,6 +48,11 @@ fn within_section(text: &str) -> String {
 fn slack_cooldown_key(ev: &WatchdogEvent<'_>) -> Option<String> {
     match ev {
         WatchdogEvent::LowBalance { account, asset_id, .. } => Some(format!("low_balance:{account}:{asset_id}")),
+        WatchdogEvent::RouteSearchFailed {
+            liquidation_id,
+            attempt,
+            ..
+        } => Some(format!("route_search_failed:{liquidation_id}:{attempt}")),
         WatchdogEvent::LiquidationFinalized {
             liquidation_id,
             borrower,
@@ -166,6 +171,31 @@ fn slack_payload_for_event_with_bot(ev: &WatchdogEvent<'_>, bot_name: &str) -> O
                 "blocks": blocks
             }))
         }
+        WatchdogEvent::RouteSearchFailed {
+            liquidation_id,
+            borrower,
+            attempt,
+            details,
+        } => Some(serde_json::json!({
+            "text": format!("[{bot_name}] Route search failed: {liquidation_id} (attempt {attempt})"),
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": format!("*{bot_name}* - Route search failed for liquidation `{liquidation_id}`")
+                    }
+                },
+                {
+                    "type": "section",
+                    "fields": [{ "type": "mrkdwn", "text": format!("*Borrower*\n`{borrower}`") }]
+                },
+                {
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": within_section(details) }
+                }
+            ]
+        })),
         WatchdogEvent::OperatorRequired {
             execution_id,
             venue,
@@ -517,6 +547,23 @@ mod tests {
             slack_cooldown_key(&liquidation),
             Some("liquidation_finalized:7:aaaaa-aa:ICP:ckBTC:Success".to_string())
         );
+    }
+
+    #[test]
+    fn route_failure_alert_names_the_row_and_keeps_each_retry_milestone_separate() {
+        let event = |id: &str, attempt| WatchdogEvent::RouteSearchFailed {
+            liquidation_id: id.to_string(),
+            borrower: "aaaaa-aa".to_string(),
+            attempt,
+            details: "Automatic retries started; collateral goes to recovery after two hours. MEXC unavailable"
+                .to_string(),
+        };
+        let first = event("955", 1);
+        let payload = slack_payload_for_event(&first).expect("first failure must reach Slack");
+        assert_eq!(payload["text"], "[liquidator] Route search failed: 955 (attempt 1)");
+        assert!(payload["blocks"].to_string().contains("MEXC unavailable"));
+        assert_ne!(slack_cooldown_key(&first), slack_cooldown_key(&event("956", 1)));
+        assert_ne!(slack_cooldown_key(&first), slack_cooldown_key(&event("955", 5)));
     }
 
     #[test]

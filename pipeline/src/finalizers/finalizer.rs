@@ -21,11 +21,13 @@ pub enum FinalizerError {
     /// the runnable queue and nothing would ever return that custody.
     #[error("{0}")]
     VenueCustody(String),
-    /// No venue offers an acceptable swap right now, and the collateral is
-    /// still ours (audit L17). The row never fails for this: once the normal
-    /// budget is spent, it retries at a slow pace until a route returns.
+    /// Retries when no venue offers an acceptable swap and the collateral is still ours.
+    /// Slows down after repeated misses and sweeps to recovery after two hours.
     #[error("{0}")]
     NoRoute(String),
+    /// Retries a failure to save a new recovery transfer before submission, using its own bounded budget.
+    #[error("{0}")]
+    RecoveryPreparation(String),
     /// This liquidation can never be finalized. Fail it and stop.
     #[error("{0}")]
     Permanent(String),
@@ -103,6 +105,7 @@ impl FinalizerError {
             FinalizerError::Retryable(_) => "Retryable",
             FinalizerError::VenueCustody(_) => "VenueCustody",
             FinalizerError::NoRoute(_) => "NoRoute",
+            FinalizerError::RecoveryPreparation(_) => "RecoveryPreparation",
             FinalizerError::Permanent(_) => "Permanent",
             FinalizerError::BadDebtAmountFloor(_) => "BadDebtAmountFloor",
             FinalizerError::Unresumable(_) => "Unresumable",
@@ -114,6 +117,7 @@ impl FinalizerError {
             FinalizerError::Retryable(message)
             | FinalizerError::VenueCustody(message)
             | FinalizerError::NoRoute(message)
+            | FinalizerError::RecoveryPreparation(message)
             | FinalizerError::Permanent(message)
             | FinalizerError::BadDebtAmountFloor(message)
             | FinalizerError::Unresumable(message) => message,

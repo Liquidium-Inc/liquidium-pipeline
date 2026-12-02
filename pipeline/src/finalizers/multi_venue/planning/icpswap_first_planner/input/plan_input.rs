@@ -37,9 +37,6 @@ pub struct IcpswapFirstPlanInput {
     /// than the collateral is worth by design, so it is held to its own edge
     /// floor rather than the profitable-liquidation one.
     pub buy_bad_debt: bool,
-    /// True when the bot held the collateral as supply shares and withdrew it later.
-    /// Below its floor, such a row goes to the recovery account when every venue gave a price.
-    pub held_as_shares: bool,
 }
 
 impl IcpswapFirstPlanInput {
@@ -94,7 +91,6 @@ impl IcpswapFirstPlanInput {
             receive_reference_price_ray,
             reference_price_captured_at: (receipt.request.ref_price_at > 0).then_some(receipt.request.ref_price_at),
             buy_bad_debt: receipt.request.liquidation.buy_bad_debt,
-            held_as_shares: liquidation.collateral_share_receiver.is_some(),
         };
         input.validate()?;
         Ok(input)
@@ -105,12 +101,12 @@ impl IcpswapFirstPlanInput {
         // Shares the identity module's rule: a plan must never validate an ID
         // that would derive a different signing principal at execution time.
         parse_liquidation_id(&self.liquidation_id).map_err(IcpswapFirstPlannerError::InvalidInput)?;
-        if self.total_pay.value == Nat::from(0u8) {
+        if self.total_pay.value == 0u8 {
             return Err(IcpswapFirstPlannerError::InvalidInput(
                 "total pay amount must be positive".to_string(),
             ));
         }
-        if self.debt_repaid.value == Nat::from(0u8) {
+        if self.debt_repaid.value == 0u8 {
             return Err(IcpswapFirstPlannerError::InvalidInput(
                 "debt repaid amount must be positive".to_string(),
             ));

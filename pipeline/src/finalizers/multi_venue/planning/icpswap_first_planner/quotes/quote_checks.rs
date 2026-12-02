@@ -184,7 +184,7 @@ impl IcpswapFirstPlanner {
             return Ok(());
         };
         // A zero baseline cannot express a meaningful minimum output.
-        if oracle_output == Nat::from(0u8) {
+        if oracle_output == 0u8 {
             return Ok(());
         }
 

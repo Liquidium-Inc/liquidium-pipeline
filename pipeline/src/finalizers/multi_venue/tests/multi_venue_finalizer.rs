@@ -37,7 +37,10 @@ use crate::{
     stage::PipelineStage,
     stages::{
         executor::{ExecutionReceipt, ExecutionStatus},
-        finalize::{FinalizeStage, MAX_FINALIZER_ATTEMPTS, MAX_FINALIZER_ERRORS},
+        finalize::{
+            FinalizeStage, MAX_FINALIZER_ATTEMPTS, MAX_FINALIZER_ERRORS, MAX_RECOVERY_PREPARATION_FAILURES,
+            RECOVERY_PREPARATION_RETRY_SECS,
+        },
     },
     swappers::model::{SwapExecution, SwapQuote, SwapQuoteLeg, SwapRequest},
     utils::{CKUSDC_LEDGER_PRINCIPAL, CKUSDT_LEDGER_PRINCIPAL, ICP_LEDGER_PRINCIPAL},
@@ -132,6 +135,8 @@ impl TestWal {
                 payload: FinalizerMetaPayload::RecoverySweep(state),
             }),
             share_holding: None,
+            no_route_since: None,
+            recovery_preparation_failures: 0,
         })
     }
 
@@ -207,12 +212,14 @@ impl WalStore for TestWal {
 /// cannot prevent the outer finalize batch from advancing the following row.
 struct BatchWal {
     rows: Mutex<Vec<LiqResultRecord>>,
+    recovery_writes_to_fail: AtomicUsize,
 }
 
 impl BatchWal {
     fn new(receipts: impl IntoIterator<Item = ExecutionReceipt>) -> Self {
         Self {
             rows: Mutex::new(receipts.into_iter().map(row_for_receipt).collect()),
+            recovery_writes_to_fail: AtomicUsize::new(0),
         }
     }
 
@@ -274,6 +281,26 @@ impl BatchWal {
 #[async_trait]
 impl WalStore for BatchWal {
     async fn upsert_result(&self, row: LiqResultRecord) -> anyhow::Result<()> {
+        let is_recovery_commit = decode_receipt_wrapper(&row)
+            .expect("test wrapper")
+            .and_then(|wrapper| wrapper.meta_v2)
+            .is_some_and(|meta| {
+                matches!(
+                    meta.payload,
+                    FinalizerMetaPayload::RecoverySweep(RecoverySweepState {
+                        status: RecoverySweepStatus::ReadyToSubmit,
+                        ..
+                    })
+                )
+            });
+        if is_recovery_commit
+            && self
+                .recovery_writes_to_fail
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+                .is_ok()
+        {
+            return Err(anyhow::anyhow!("injected recovery WAL write failure"));
+        }
         let mut rows = self.rows.lock().expect("batch WAL lock");
         if let Some(existing) = rows.iter_mut().find(|existing| existing.id == row.id) {
             *existing = row;
@@ -794,6 +821,42 @@ fn committed_recovery_state(wal: &TestWal) -> crate::persistance::RecoverySweepS
     state
 }
 
+fn recovery_retry_wal(expired: bool) -> Arc<BatchWal> {
+    let wal = Arc::new(BatchWal::new([receipt()]));
+    wal.update_row(7, |row| {
+        let mut wrapper = decode_receipt_wrapper(row).unwrap().unwrap();
+        if expired {
+            wrapper.no_route_since = Some(crate::utils::now_ts() - crate::persistance::NO_ROUTE_RETRY_WINDOW_SECS);
+        }
+        row.error_count = MAX_FINALIZER_ERRORS + 3;
+        row.last_error = Some("earlier route searches failed".to_string());
+        encode_meta(row, &wrapper).unwrap();
+    });
+    wal
+}
+
+fn recovery_retry_stage(
+    wal: Arc<BatchWal>,
+    adapter: Arc<ScriptedAdapter>,
+    transfers: Arc<MockTransferActions>,
+    watchdog: Arc<RecordingWatchdog>,
+) -> FinalizeStage<MultiVenueFinalizer, BatchWal, SimpleProfitCalculator, MockPipelineAgent> {
+    let finalizer = MultiVenueFinalizer::new(vec![adapter], below_mexc_minimum_config())
+        .unwrap()
+        .with_watchdog(watchdog.clone())
+        .with_recovery_sweep(transfers, recovery_account());
+    FinalizeStage::new(
+        wal,
+        Arc::new(finalizer),
+        Arc::new(SimpleProfitCalculator),
+        Arc::new(MockPipelineAgent::new()),
+        Principal::anonymous(),
+        5,
+        120,
+    )
+    .with_watchdog(watchdog)
+}
+
 #[tokio::test]
 async fn below_minimum_route_sweeps_exact_collateral_minus_fee_to_recovery() {
     let receipt = receipt();
@@ -1020,6 +1083,176 @@ mod cketh_bridge_minimum {
             );
             assert!(wal.wrapper().meta_v2.is_none());
         }
+    }
+}
+
+#[tokio::test]
+async fn recovery_preparation_failure_waits_across_restart_then_sweeps_once() {
+    for expired in [false, true] {
+        let wal = recovery_retry_wal(expired);
+        wal.recovery_writes_to_fail.store(1, Ordering::SeqCst);
+        let adapter = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+        let mut transfers = MockTransferActions::new();
+        transfers.expect_transfer().times(1).returning(|_, _, amount| {
+            assert_eq!(amount, Nat::from(TOTAL_PAY - 10_000));
+            Ok("recovery-after-retry".to_string())
+        });
+        let transfers = Arc::new(transfers);
+        let watchdog = Arc::new(RecordingWatchdog::default());
+        let stage = recovery_retry_stage(wal.clone(), adapter.clone(), transfers.clone(), watchdog.clone());
+
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        let failed = wal.row(7);
+        let wrapper = decode_receipt_wrapper(&failed).unwrap().unwrap();
+        assert_eq!(failed.status, ResultStatus::FailedRetryable);
+        assert_eq!(
+            failed.error_count,
+            MAX_FINALIZER_ERRORS + 3,
+            "route strikes do not spend this budget"
+        );
+        assert_eq!(failed.attempt, 0);
+        assert_eq!(wrapper.recovery_preparation_failures, 1);
+        assert!(wrapper.meta_v2.is_none(), "the failed write committed no transfer");
+        assert_eq!(wrapper.no_route_since.is_some(), expired);
+        assert!(watchdog.alerts().is_empty());
+        drop(stage);
+
+        let stage = recovery_retry_stage(wal.clone(), adapter.clone(), transfers, watchdog.clone());
+        assert!(
+            stage.process(&()).await.unwrap().is_empty(),
+            "restarting must not bypass the wait"
+        );
+        assert_eq!(wal.row(7).updated_at, failed.updated_at);
+        wal.update_row(7, |row| {
+            row.updated_at = crate::utils::now_ts() - RECOVERY_PREPARATION_RETRY_SECS
+        });
+        let outcomes = stage.process(&()).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].formatted_status(), "Recovered");
+        assert_eq!(wal.status(7), ResultStatus::Succeeded);
+        let wrapper = decode_receipt_wrapper(&wal.row(7)).unwrap().unwrap();
+        assert_eq!(wrapper.recovery_preparation_failures, 0);
+        assert_eq!(wrapper.no_route_since, None);
+        assert_eq!(adapter.calls(), 0);
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        assert!(watchdog.alerts().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn recovery_preparation_exhausts_its_own_budget_and_alerts_without_transfer() {
+    let wal = recovery_retry_wal(true);
+    wal.recovery_writes_to_fail
+        .store(MAX_RECOVERY_PREPARATION_FAILURES as usize, Ordering::SeqCst);
+    let adapter = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+    let mut transfers = MockTransferActions::new();
+    transfers.expect_transfer().times(0);
+    let watchdog = Arc::new(RecordingWatchdog::default());
+    let stage = recovery_retry_stage(wal.clone(), adapter.clone(), Arc::new(transfers), watchdog.clone());
+
+    for failures in 1..=MAX_RECOVERY_PREPARATION_FAILURES {
+        wal.make_retry_due(7);
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        let row = wal.row(7);
+        let wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+        assert_eq!(wrapper.recovery_preparation_failures, failures);
+        assert!(wrapper.meta_v2.is_none());
+        assert_eq!(row.error_count, MAX_FINALIZER_ERRORS + 3);
+        if failures < MAX_RECOVERY_PREPARATION_FAILURES {
+            assert_eq!(row.status, ResultStatus::FailedRetryable);
+            assert!(watchdog.alerts().is_empty());
+        } else {
+            assert_eq!(row.status, ResultStatus::OperatorRequired);
+        }
+        assert!(
+            stage.process(&()).await.unwrap().is_empty(),
+            "a failure cannot be retried on the next cycle"
+        );
+        assert_eq!(
+            wal.recovery_writes_to_fail.load(Ordering::SeqCst),
+            (MAX_RECOVERY_PREPARATION_FAILURES - failures) as usize
+        );
+    }
+    assert_eq!(
+        watchdog.alerts(),
+        vec![("7".to_string(), "recovery_preparation_exhausted".to_string())]
+    );
+    assert_eq!(adapter.previews(), 0);
+    assert_eq!(adapter.calls(), 0);
+}
+
+#[tokio::test]
+async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
+    for mut receipt in [receipt(), held_receipt(None)] {
+        receipt.request.liquidation.collateral_share_receiver =
+            receipt.liquidation_result.as_ref().unwrap().collateral_share_receiver;
+        let wal = Arc::new(BatchWal::new([receipt.clone()]));
+        wal.update_row(7, |row| {
+            let mut wrapper = decode_receipt_wrapper(row).unwrap().unwrap();
+            if let Some(profile) = receipt.request.liquidation.collateral_share_receiver {
+                let mut holding = crate::persistance::ShareHolding::new(
+                    profile,
+                    receipt.request.liquidation.collateral_pool_id,
+                    Nat::from(TOTAL_PAY),
+                    0,
+                );
+                holding.withdrawn = Nat::from(TOTAL_PAY);
+                holding.arrived = Nat::from(TOTAL_PAY);
+                holding.released_at = Some(crate::utils::now_ts() - 7_200);
+                wrapper.share_holding = Some(holding);
+            }
+            wrapper.no_route_since = Some(crate::utils::now_ts() - 7_200);
+            row.status = ResultStatus::FailedRetryable;
+            row.error_count = MAX_FINALIZER_ERRORS;
+            row.updated_at = crate::utils::now_ts();
+            row.last_error = Some("Kraken unavailable".to_string());
+            encode_meta(row, &wrapper).unwrap();
+        });
+        let mexc = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+        let destination = recovery_account();
+        let expected_destination = ic_ledger_types::AccountIdentifier::new(
+            &destination.owner,
+            &ic_ledger_types::Subaccount(destination.subaccount.unwrap()),
+        )
+        .to_hex();
+        let observed_wal = wal.clone();
+        let mut transfers = MockTransferActions::new();
+        transfers
+            .expect_transfer()
+            .times(1)
+            .returning(move |token, account, amount| {
+                assert_eq!(token.symbol(), "ICP");
+                assert_eq!(account, &ChainAccount::IcpLedger(expected_destination.clone()));
+                assert_eq!(amount, Nat::from(TOTAL_PAY - 10_000));
+                let wrapper = decode_receipt_wrapper(&observed_wal.row(7)).unwrap().unwrap();
+                let FinalizerMetaPayload::RecoverySweep(state) = wrapper.meta_v2.unwrap().payload else {
+                    panic!("the recovery transfer must be committed before submission");
+                };
+                assert_eq!(state.status, RecoverySweepStatus::ReadyToSubmit);
+                assert!(state.reason.contains("two hours"));
+                Ok("timeout-recovery-block".to_string())
+            });
+        let finalizer = Arc::new(finalizer(vec![mexc.clone()]).with_recovery_sweep(Arc::new(transfers), destination));
+        let stage = FinalizeStage::new(
+            wal.clone(),
+            finalizer,
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(MockPipelineAgent::new()),
+            Principal::anonymous(),
+            5,
+            120,
+        );
+
+        let outcomes = stage.process(&()).await.expect("automatic recovery");
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].formatted_status(), "Recovered");
+        let note = outcomes[0].note().unwrap();
+        assert!(note.contains("two hours") && note.contains("Kraken unavailable"));
+        assert!(note.contains("timeout-recovery-block"));
+        assert_eq!(wal.status(7), ResultStatus::Succeeded);
+        assert_eq!(mexc.previews(), 0, "no more route searches at the deadline");
+        assert_eq!(mexc.calls(), 0);
+        assert!(stage.process(&()).await.unwrap().is_empty());
     }
 }
 
@@ -1444,45 +1677,47 @@ fn held_receipt(debt_repaid: Option<u64>) -> ExecutionReceipt {
     receipt
 }
 
-/// A held row below its bad-debt floor goes to the recovery account, and no venue swaps it.
+/// Every quote gives 200M for 250M of debt, which is -2,000 bps and below the -500 floor.
+/// The price can change, so neither origin goes to the recovery account, and no venue swaps the row.
 #[tokio::test]
-async fn held_collateral_below_its_floor_goes_to_recovery_and_is_not_swapped() {
-    // Every quote gives 200M for 250M of debt, which is -2,000 bps and below the -500 floor.
-    let mut receipt = held_receipt(Some(250_000_000));
-    receipt.request.liquidation.buy_bad_debt = true;
-    let wal = TestWal::with_receipt(&receipt);
-    let icpswap = Arc::new(ScriptedAdapter::new(ICPSWAP_VENUE_ID, None, Vec::new()));
-    let mexc = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
-    let mut transfers = MockTransferActions::new();
-    transfers
-        .expect_transfer()
-        .withf(|_, _, amount| amount == &Nat::from(TOTAL_PAY - 10_000))
-        .times(1)
-        .returning(|_, _, _| Ok("recovery-block-9".to_string()));
-    let config = IcpswapFirstPlannerConfig {
-        bad_debt_min_net_edge_bps: -500,
-        ..planner_config()
-    };
-    let finalizer = MultiVenueFinalizer::new(vec![icpswap.clone(), mexc.clone()], config)
-        .expect("valid finalizer")
-        .with_recovery_sweep(Arc::new(transfers), recovery_account());
+async fn collateral_below_its_floor_is_retried_and_not_swept_for_both_origins() {
+    let mut token_payout = receipt();
+    token_payout
+        .liquidation_result
+        .as_mut()
+        .expect("liquidation result")
+        .amounts
+        .debt_repaid = Nat::from(250_000_000u64);
+    for mut receipt in [token_payout, held_receipt(Some(250_000_000))] {
+        receipt.request.liquidation.buy_bad_debt = true;
+        let wal = TestWal::with_receipt(&receipt);
+        let icpswap = Arc::new(ScriptedAdapter::new(ICPSWAP_VENUE_ID, None, Vec::new()));
+        let mexc = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+        let mut transfers = MockTransferActions::new();
+        transfers.expect_transfer().times(0);
+        let config = IcpswapFirstPlannerConfig {
+            bad_debt_min_net_edge_bps: -500,
+            ..planner_config()
+        };
+        let finalizer = MultiVenueFinalizer::new(vec![icpswap.clone(), mexc.clone()], config)
+            .expect("valid finalizer")
+            .with_recovery_sweep(Arc::new(transfers), recovery_account());
 
-    let completed = finalizer.finalize(&wal, receipt).await.expect("sweep to recovery");
+        let error = finalizer
+            .finalize(&wal, receipt)
+            .await
+            .expect_err("no route clears the floor");
 
-    assert!(completed.finalized);
-    assert_eq!(completed.swapper.as_deref(), Some("recovery"));
-    // Both venues gave a price, and the bot used neither.
-    assert_eq!(icpswap.previews(), 1);
-    assert_eq!(mexc.previews(), 1);
-    assert_eq!(icpswap.calls(), 0);
-    assert_eq!(mexc.calls(), 0);
-    let state = committed_recovery_state(&wal);
-    assert_eq!(state.status, RecoverySweepStatus::Completed);
-    assert!(
-        state.reason.contains("held collateral is below its swap floor"),
-        "{}",
-        state.reason
-    );
+        assert!(matches!(error, FinalizerError::NoRoute(_)), "{error:?}");
+        // Both venues gave a price, and the bot used neither.
+        assert_eq!(icpswap.previews(), 1);
+        assert_eq!(mexc.previews(), 1);
+        assert_eq!(icpswap.calls() + mexc.calls(), 0);
+        assert!(
+            wal.wrapper().meta_v2.is_none(),
+            "neither a swap plan nor a recovery sweep is committed"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1500,24 +1735,6 @@ async fn held_collateral_in_profit_is_planned_for_a_swap() {
 
     let meta = wal.wrapper().meta_v2.expect("committed meta_v2");
     assert!(matches!(meta.payload, FinalizerMetaPayload::MultiVenueSwap(_)));
-}
-
-/// Without a recovery account, a held row below its floor fails once and does not swap.
-#[tokio::test]
-async fn held_collateral_below_its_floor_without_a_recovery_account_fails_once() {
-    let receipt = held_receipt(Some(199_000_000));
-    let wal = TestWal::with_receipt(&receipt);
-    let icpswap = Arc::new(ScriptedAdapter::new(ICPSWAP_VENUE_ID, None, Vec::new()));
-    let finalizer = finalizer(vec![icpswap.clone()]);
-
-    let error = finalizer
-        .finalize(&wal, receipt)
-        .await
-        .expect_err("no swap below the floor");
-
-    assert!(matches!(error, FinalizerError::Permanent(_)), "{error:?}");
-    assert!(error.message().contains("held collateral is below its swap floor"));
-    assert_eq!(icpswap.calls(), 0);
 }
 
 /// MEXC is below the floor, but Kraken gives no price.
@@ -1640,6 +1857,9 @@ async fn global_bad_debt_mode_reuses_the_existing_floor_for_normal_settlement() 
 async fn commits_plan_before_effects_and_journals_legs_in_vector_order() {
     let receipt = receipt();
     let wal = Arc::new(TestWal::with_receipt(&receipt));
+    let mut wrapper = wal.wrapper();
+    wrapper.no_route_since = Some(crate::utils::now_ts() - 7_190);
+    wal.replace_wrapper(&wrapper);
     let icpswap = Arc::new(ScriptedAdapter::new(
         ICPSWAP_VENUE_ID,
         Some(TOTAL_PAY / 2),
@@ -1668,6 +1888,11 @@ async fn commits_plan_before_effects_and_journals_legs_in_vector_order() {
         &[vec![VenueLegStatus::Completed, VenueLegStatus::Planned]]
     );
     let first_state = committed_state(&wal);
+    assert_eq!(
+        wal.wrapper().no_route_since,
+        None,
+        "committed work clears the search deadline"
+    );
     assert_eq!(first_state.legs[0].status, VenueLegStatus::Completed);
     assert_eq!(first_state.legs[1].status, VenueLegStatus::Running);
     assert_eq!(first_state.outcome, MultiVenueExecutionOutcome::Running);
@@ -1970,6 +2195,8 @@ async fn committed_legacy_state_is_rejected_without_being_upgraded() {
         venue_execution: None,
         meta_v2: None,
         share_holding: None,
+        no_route_since: None,
+        recovery_preparation_failures: 0,
     };
     wrapper.venue_execution = Some(VenueExecutionState {
         venue: MEXC_VENUE_ID.to_string(),
