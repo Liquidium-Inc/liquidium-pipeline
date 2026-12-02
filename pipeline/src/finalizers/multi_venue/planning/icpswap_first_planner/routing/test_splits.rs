@@ -1,12 +1,16 @@
 //! Test-only forced splits. A config setting fixes the USD amount of one venue, and the other venues take the rest.
+use candid::Nat;
 use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 use tracing::warn;
 
 use super::{
-    ICPSWAP_VENUE_ID, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, MEXC_VENUE_ID,
-    ORACLE_GUARD_MIN_TEST_ALLOCATION_USD, cex_waterfall::OverflowMiss,
+    ICPSWAP_VENUE_ID, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID,
+    MEXC_VENUE_ID, ORACLE_GUARD_MIN_TEST_ALLOCATION_USD, cex_waterfall::OverflowMiss,
 };
-use crate::persistance::{MultiVenueAllocationReason, MultiVenueExecutionState};
+use crate::{
+    finalizers::multi_venue::{VenueRoutePreview, planning::venue_registry::VenuePreviewOutcome},
+    persistance::{MultiVenueAllocationReason, MultiVenueExecutionState},
+};
 
 impl IcpswapFirstPlanner {
     /// Test-only deterministic split used to exercise concurrent venue status
@@ -152,5 +156,114 @@ impl IcpswapFirstPlanner {
     /// reject a quote priced perfectly.
     fn oracle_guard_waived_for_test_leg(&self, target_usd: f64) -> bool {
         target_usd < ORACLE_GUARD_MIN_TEST_ALLOCATION_USD
+    }
+
+    /// The CEX legs of a forced test split, or the waterfall when the split
+    /// cannot be shaped. A test setting must never fail a plan.
+    pub(super) async fn forced_or_ordered_overflow_previews(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        cex_value: Nat,
+        prefix: &[VenueRoutePreview],
+    ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
+        if let Some(mexc_target_usd) = self.config.mexc_test_allocation_usd {
+            match self.forced_cex_pair(input, &cex_value, prefix, mexc_target_usd).await? {
+                Ok(pair) => return Ok(Ok(pair)),
+                // Loudly, because the run does not test the split it was configured for.
+                Err(why) => warn!(
+                    "[multi-venue] liq_id={} forced CEX split {why}; the ordered CEX waterfall runs",
+                    input.liquidation_id
+                ),
+            }
+        }
+        self.ordered_overflow_previews(input, cex_value, prefix).await
+    }
+
+    /// Returns the forced pair: MEXC takes the fixed USD amount and Kraken takes the rest.
+    /// Returns the reason when the pair cannot be shaped, cannot be quoted, or is below the floor.
+    async fn forced_cex_pair(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        cex_value: &Nat,
+        prefix: &[VenueRoutePreview],
+        mexc_target_usd: f64,
+    ) -> Result<Result<Vec<VenueRoutePreview>, String>, IcpswapFirstPlannerError> {
+        // Without Kraken the MEXC test leg splits against ICPSwap, which cannot take this amount.
+        if !self.venues.contains(KRAKEN_VENUE_ID) {
+            return Ok(Err("skipped: Kraken is not enabled".to_string()));
+        }
+        let Some(reference_price) = input.pay_reference_price_usd else {
+            return Ok(Err("skipped: no collateral reference price".to_string()));
+        };
+        let mexc_value =
+            ChainTokenAmount::from_formatted(input.total_pay.token.clone(), mexc_target_usd / reference_price).value;
+        if mexc_value == 0u8 || mexc_value >= *cex_value {
+            return Ok(Err(format!(
+                "skipped: ${mexc_target_usd:.2} to MEXC leaves no Kraken remainder"
+            )));
+        }
+        warn!(
+            "[multi-venue] liq_id={} TEST-ONLY forced CEX split: ${mexc_target_usd:.2} to MEXC, remainder to Kraken",
+            input.liquidation_id
+        );
+        let kraken_value = cex_value.clone() - mexc_value.clone();
+        let mexc = match self.preview_safe_cex(input, MEXC_VENUE_ID, mexc_value).await {
+            Ok(mexc) => mexc,
+            Err(error) => {
+                return Ok(Err(format!(
+                    "abandoned: {MEXC_VENUE_ID} could not quote its forced ${mexc_target_usd:.2} leg ({error})"
+                )));
+            }
+        };
+        let kraken = match self.preview_safe_cex(input, KRAKEN_VENUE_ID, kraken_value).await {
+            Ok(kraken) => kraken,
+            Err(error) => {
+                return Ok(Err(format!(
+                    "abandoned: {KRAKEN_VENUE_ID} could not quote its remainder ({error})"
+                )));
+            }
+        };
+        // The forced pair is held to the same floor as every other plan.
+        Ok(
+            match self.candidate_floor_miss(input, prefix, std::slice::from_ref(&mexc), &kraken)? {
+                None => Ok(vec![mexc, kraken]),
+                Some(miss) => Err(format!("abandoned: the forced pair {miss}")),
+            },
+        )
+    }
+
+    /// An exact exchange quote that meets the CEX minimum and the impact
+    /// ceiling, or the reason it does not.
+    pub(super) async fn preview_safe_cex(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        venue_id: &str,
+        pay_value: Nat,
+    ) -> Result<VenueRoutePreview, IcpswapFirstPlannerError> {
+        let pay_amount = ChainTokenAmount::from_raw(input.total_pay.token.clone(), pay_value.clone());
+        if !input.meets_cex_minimum(&pay_amount, self.config.cex_min_exec_usd) {
+            return Err(IcpswapFirstPlannerError::BelowVenueMinimum(format!(
+                "{venue_id} amount is below its minimum (${:.2} execution minimum)",
+                self.config.cex_min_exec_usd
+            )));
+        }
+        let preview = match self.preview_cex(input, venue_id, pay_value).await? {
+            VenuePreviewOutcome::Quoted(preview) => preview,
+            VenuePreviewOutcome::BelowMinimum(reason) => {
+                return Err(IcpswapFirstPlannerError::BelowVenueMinimum(reason));
+            }
+            VenuePreviewOutcome::Unavailable(error) | VenuePreviewOutcome::Invalid(error) => {
+                return Err(IcpswapFirstPlannerError::NoViableRoute(format!(
+                    "{venue_id} preview failed: {error}"
+                )));
+            }
+        };
+        if !self.is_safe_cex(&preview) {
+            return Err(IcpswapFirstPlannerError::NoViableRoute(format!(
+                "{venue_id} quote impact {:.2} bps exceeds {:.2} bps",
+                preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
+            )));
+        }
+        Ok(preview)
     }
 }

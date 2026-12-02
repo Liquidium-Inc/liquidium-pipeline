@@ -1,11 +1,11 @@
 //! The CEX side of a plan is an ordered waterfall: each exchange takes what it
 //! can quote within the CEX impact ceiling, and the next one takes the rest.
-//! A forced test split replaces the waterfall only when its setting is present.
+//! The forced test split, which can replace the waterfall, is in `test_splits.rs`.
 use std::cmp::max;
 
 use candid::Nat;
 use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
-use tracing::{info, warn};
+use tracing::info;
 
 use super::{
     BPS_DENOMINATOR, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID,
@@ -528,7 +528,7 @@ impl IcpswapFirstPlanner {
     }
 
     /// Returns why the plan of the prefix, the legs and the candidate is below the floor, or None when it clears it.
-    fn candidate_floor_miss(
+    pub(super) fn candidate_floor_miss(
         &self,
         input: &IcpswapFirstPlanInput,
         prefix: &[VenueRoutePreview],
@@ -611,7 +611,7 @@ impl IcpswapFirstPlanner {
 
     /// One exchange's answer for an exact amount, after its amount check and
     /// the quote guard.
-    async fn preview_cex(
+    pub(super) async fn preview_cex(
         &self,
         input: &IcpswapFirstPlanInput,
         venue_id: &str,
@@ -633,41 +633,6 @@ impl IcpswapFirstPlanner {
             .find(|preview| preview.venue_id == venue_id)
             .map(|preview| preview.outcome)
             .ok_or_else(|| IcpswapFirstPlannerError::InvalidInput(format!("{venue_id} preview is missing")))
-    }
-
-    /// An exact exchange quote that meets the CEX minimum and the impact
-    /// ceiling, or the reason it does not.
-    pub(super) async fn preview_safe_cex(
-        &self,
-        input: &IcpswapFirstPlanInput,
-        venue_id: &str,
-        pay_value: Nat,
-    ) -> Result<VenueRoutePreview, IcpswapFirstPlannerError> {
-        let pay_amount = ChainTokenAmount::from_raw(input.total_pay.token.clone(), pay_value.clone());
-        if !input.meets_cex_minimum(&pay_amount, self.config.cex_min_exec_usd) {
-            return Err(IcpswapFirstPlannerError::BelowVenueMinimum(format!(
-                "{venue_id} amount is below its minimum (${:.2} execution minimum)",
-                self.config.cex_min_exec_usd
-            )));
-        }
-        let preview = match self.preview_cex(input, venue_id, pay_value).await? {
-            VenuePreviewOutcome::Quoted(preview) => preview,
-            VenuePreviewOutcome::BelowMinimum(reason) => {
-                return Err(IcpswapFirstPlannerError::BelowVenueMinimum(reason));
-            }
-            VenuePreviewOutcome::Unavailable(error) | VenuePreviewOutcome::Invalid(error) => {
-                return Err(IcpswapFirstPlannerError::NoViableRoute(format!(
-                    "{venue_id} preview failed: {error}"
-                )));
-            }
-        };
-        if !self.is_safe_cex(&preview) {
-            return Err(IcpswapFirstPlannerError::NoViableRoute(format!(
-                "{venue_id} quote impact {:.2} bps exceeds {:.2} bps",
-                preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
-            )));
-        }
-        Ok(preview)
     }
 
     /// Binary-searches the largest allocation one exchange quotes within the
@@ -708,65 +673,7 @@ impl IcpswapFirstPlanner {
     }
 
     /// The ceiling is inclusive: a quote exactly at it is safe.
-    fn is_safe_cex(&self, preview: &VenueRoutePreview) -> bool {
+    pub(super) fn is_safe_cex(&self, preview: &VenueRoutePreview) -> bool {
         preview.quote.estimated_price_impact_bps <= self.config.max_cex_price_impact_bps
-    }
-
-    /// The CEX legs of a forced test split, or the waterfall when the split
-    /// cannot be shaped. A test setting must never fail a plan.
-    pub(super) async fn forced_or_ordered_overflow_previews(
-        &self,
-        input: &IcpswapFirstPlanInput,
-        cex_value: Nat,
-        prefix: &[VenueRoutePreview],
-    ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
-        let Some(mexc_target_usd) = self.config.mexc_test_allocation_usd else {
-            return self.ordered_overflow_previews(input, cex_value, prefix).await;
-        };
-        // Without Kraken the MEXC test leg splits against ICPSwap, which cannot take this amount.
-        if !self.venues.contains(KRAKEN_VENUE_ID) {
-            warn!(
-                "[multi-venue] liq_id={} forced CEX split skipped: Kraken is not enabled",
-                input.liquidation_id
-            );
-            return self.ordered_overflow_previews(input, cex_value, prefix).await;
-        }
-        let Some(reference_price) = input.pay_reference_price_usd else {
-            warn!(
-                "[multi-venue] liq_id={} forced CEX split skipped: no collateral reference price",
-                input.liquidation_id
-            );
-            return self.ordered_overflow_previews(input, cex_value, prefix).await;
-        };
-        let mexc_value =
-            ChainTokenAmount::from_formatted(input.total_pay.token.clone(), mexc_target_usd / reference_price).value;
-        if mexc_value == 0u8 || mexc_value >= cex_value {
-            warn!(
-                "[multi-venue] liq_id={} forced CEX split skipped: ${mexc_target_usd:.2} to MEXC leaves no Kraken remainder",
-                input.liquidation_id
-            );
-            return self.ordered_overflow_previews(input, cex_value, prefix).await;
-        }
-        warn!(
-            "[multi-venue] liq_id={} TEST-ONLY forced CEX split: ${mexc_target_usd:.2} to MEXC, remainder to Kraken",
-            input.liquidation_id
-        );
-        let kraken_value = cex_value.clone() - mexc_value.clone();
-        let abandoned = match self.preview_safe_cex(input, MEXC_VENUE_ID, mexc_value).await {
-            Ok(mexc) => match self.preview_safe_cex(input, KRAKEN_VENUE_ID, kraken_value).await {
-                Ok(kraken) => match self.candidate_floor_miss(input, prefix, std::slice::from_ref(&mexc), &kraken)? {
-                    None => return Ok(Ok(vec![mexc, kraken])),
-                    Some(miss) => format!("the forced pair {miss}"),
-                },
-                Err(error) => format!("{KRAKEN_VENUE_ID} could not quote its remainder ({error})"),
-            },
-            Err(error) => format!("{MEXC_VENUE_ID} could not quote its forced ${mexc_target_usd:.2} leg ({error})"),
-        };
-        // Loudly, because the run no longer tests the split it was configured for.
-        warn!(
-            "[multi-venue] liq_id={} forced CEX split abandoned: {abandoned}; falling back to the ordered CEX waterfall",
-            input.liquidation_id
-        );
-        self.ordered_overflow_previews(input, cex_value, prefix).await
     }
 }
