@@ -730,6 +730,12 @@ fn append_receipt_lines(lines: &mut Vec<Line<'static>>, receipt: &ExecutionRecei
             ChainTokenAmount::from_raw(req.collateral_asset.clone(), liq.amounts.collateral_received.clone())
                 .formatted()
         )));
+        if let Some(shares) = &liq.amounts.collateral_received_as_shares_native {
+            lines.push(Line::from(format!(
+                "Collateral as shares: {}",
+                ChainTokenAmount::from_raw(req.collateral_asset.clone(), shares.clone()).formatted()
+            )));
+        }
         lines.push(Line::from(format!(
             "Change transfer: {}",
             format_tx_status(&liq.change_tx)

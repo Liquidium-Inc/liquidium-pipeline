@@ -36,6 +36,44 @@ fn a_pool_view_does_not_undo_the_withdrawn_amount_of_a_share_payout() {
     assert!(receipt.change_received);
 }
 
+/// Keeps the withdrawn amount when the pool reports 0 tokens and the share value in its own field.
+#[test]
+fn a_pool_view_with_the_share_value_field_does_not_undo_the_withdrawn_amount() {
+    let token = ChainToken::Icp {
+        ledger: p("ryjl3-tyaaa-aaaaa-aaaba-cai"),
+        symbol: "ICP".to_string(),
+        decimals: 8,
+        fee: Nat::from(10_000u64),
+    };
+    let mut seized = make_liquidation_result(7);
+    seized.amounts.collateral_received = Nat::from(0u8);
+    seized.amounts.collateral_received_as_shares_native = Some(Nat::from(100_000u64));
+    seized.collateral_share_receiver = Some(p("2vxsx-fae"));
+    seized.change_tx.status = TransferStatus::Pending;
+
+    let mut arrived = seized.clone();
+    arrived.amounts.collateral_received = Nat::from(99_980u64);
+    let mut request = make_request(p("2vxsx-fae"), token);
+    request.liquidation.collateral_share_receiver = seized.collateral_share_receiver;
+    let mut receipt = ExecutionReceipt {
+        request,
+        liquidation_result: Some(arrived),
+        status: ExecutionStatus::Success,
+        change_received: false,
+    };
+
+    let mut fresh = seized.clone();
+    fresh.change_tx.status = TransferStatus::Success;
+    assert!(receipt.apply_pool_view(fresh), "the change landed");
+
+    let liquidation = receipt.liquidation_result.unwrap();
+    assert_eq!(liquidation.amounts.collateral_received, Nat::from(99_980u64));
+    assert_eq!(
+        liquidation.amounts.collateral_received_as_shares_native,
+        Some(Nat::from(100_000u64))
+    );
+}
+
 /// A token payout keeps the old rule: the pool's view replaces the saved result.
 #[test]
 fn a_pool_view_replaces_the_result_of_a_token_payout() {

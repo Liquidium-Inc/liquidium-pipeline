@@ -190,6 +190,7 @@ fn receipt() -> ExecutionReceipt {
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(100_000u64),
                 debt_repaid: Nat::from(90_000u64),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,

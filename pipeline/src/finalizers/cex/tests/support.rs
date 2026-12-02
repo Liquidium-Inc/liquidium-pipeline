@@ -52,6 +52,7 @@ pub(super) fn make_execution_receipt(liq_id: u128) -> ExecutionReceipt {
         amounts: LiquidationAmounts {
             collateral_received: Nat::from(1_000_000u64),
             debt_repaid: Nat::from(2_000_000u64),
+            collateral_received_as_shares_native: None,
         },
         collateral_asset: AssetType::Unknown,
         debt_asset: AssetType::Unknown,
@@ -109,6 +110,7 @@ pub(super) fn make_execution_receipt_with_assets(
         amounts: LiquidationAmounts {
             collateral_received: Nat::from(1_000_000u64),
             debt_repaid: Nat::from(2_000_000u64),
+            collateral_received_as_shares_native: None,
         },
         collateral_asset: AssetType::Unknown,
         debt_asset: AssetType::Unknown,

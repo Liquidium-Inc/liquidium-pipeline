@@ -680,6 +680,7 @@ fn receipt_with_id(liquidation_id: u128) -> ExecutionReceipt {
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(TOTAL_PAY),
                 debt_repaid: Nat::from(DEBT_REPAID),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,

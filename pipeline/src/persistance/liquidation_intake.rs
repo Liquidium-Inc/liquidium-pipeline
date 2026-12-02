@@ -131,7 +131,7 @@ impl LiquidationIntentStore for SqliteWalStore {
             ShareHolding::new(
                 profile,
                 receipt.request.liquidation.collateral_pool_id,
-                liquidation.amounts.collateral_received.clone(),
+                liquidation.amounts.share_payout_native(),
                 now,
             )
         });
@@ -369,6 +369,7 @@ mod tests {
                 amounts: LiquidationAmounts {
                     collateral_received: Nat::from(100_000u64),
                     debt_repaid: Nat::from(90_000u64),
+                    collateral_received_as_shares_native: None,
                 },
                 collateral_asset: AssetType::Unknown,
                 debt_asset: AssetType::Unknown,
@@ -516,6 +517,27 @@ mod tests {
         assert_eq!(holding.seized, Nat::from(100_000u64));
         assert_eq!(holding.remaining(), Nat::from(100_000u64));
         assert_eq!(holding.open, None);
+    }
+
+    /// Holds the value of `collateral_received_as_shares_native`.
+    /// Since pool commit 76723189, a share payout reports 0 tokens.
+    #[tokio::test]
+    async fn a_share_payout_holds_the_share_value_that_the_canister_reports() {
+        let profile = principal("hnnn4-iyaaa-aaaar-qb4bq-cai");
+        let mut receipt = receipt(42);
+        receipt.request.liquidation.collateral_share_receiver = Some(profile);
+        receipt.request.swap_args = Some(swap_request());
+        let result = receipt.liquidation_result.as_mut().unwrap();
+        result.collateral_share_receiver = Some(profile);
+        result.amounts.collateral_received = Nat::from(0u8);
+        result.amounts.collateral_received_as_shares_native = Some(Nat::from(192_630_288u64));
+
+        let row = accepted_row(receipt).await;
+        assert_eq!(row.status, ResultStatus::HeldAsShares);
+        let wrapper = crate::wal::decode_receipt_wrapper(&row).unwrap().unwrap();
+        let holding = wrapper.share_holding.expect("share holding");
+        assert_eq!(holding.seized, Nat::from(192_630_288u64));
+        assert_eq!(holding.remaining(), Nat::from(192_630_288u64));
     }
 
     /// Parks a nonzero payout with no credited profile for reconciliation.

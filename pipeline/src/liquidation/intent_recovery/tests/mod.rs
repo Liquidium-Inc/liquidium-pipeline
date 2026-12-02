@@ -92,6 +92,7 @@ pub(super) fn result(id: u128, share_receiver: Option<Principal>) -> Liquidation
         amounts: LiquidationAmounts {
             collateral_received: Nat::from(6_554_695_335_714_284u64),
             debt_repaid: Nat::from(6_570_340u64),
+            collateral_received_as_shares_native: None,
         },
         collateral_asset: AssetType::CkAsset(collateral_ledger()),
         debt_asset: AssetType::CkAsset(debt_ledger()),

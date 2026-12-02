@@ -123,6 +123,7 @@ mod tests {
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(collateral_received),
                 debt_repaid: Nat::from(debt_repaid),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,

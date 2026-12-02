@@ -69,6 +69,29 @@ impl Asset for Assets {
 pub struct LiquidationAmounts {
     pub collateral_received: Nat, // Amount of collateral received by liquidator
     pub debt_repaid: Nat,         // Amount of debt repaid
+    /// Native value of the shares that a share payout credited, or `None` for a token payout.
+    /// Canisters before pool commit 76723189 do not send it and report that value in `collateral_received`.
+    #[serde(default)]
+    pub collateral_received_as_shares_native: Option<Nat>,
+}
+
+impl LiquidationAmounts {
+    /// Returns the native value of the credited shares of a share payout.
+    /// Falls back to `collateral_received` when the canister does not send `collateral_received_as_shares_native`.
+    pub fn share_payout_native(&self) -> Nat {
+        self.collateral_received_as_shares_native
+            .clone()
+            .unwrap_or_else(|| self.collateral_received.clone())
+    }
+
+    /// True when the liquidation paid neither tokens nor shares.
+    pub fn paid_nothing(&self) -> bool {
+        self.collateral_received == 0u8
+            && self
+                .collateral_received_as_shares_native
+                .as_ref()
+                .is_none_or(|shares| *shares == 0u8)
+    }
 }
 
 /// The pool's record of what one liquidation still owes, from
@@ -287,6 +310,54 @@ mod share_payout_tests {
         receiver_address: Principal,
         buy_bad_debt: bool,
         collateral_share_receiver: Option<Principal>,
+    }
+
+    // Matches the liquidation amounts in lending.did before pool commit 76723189.
+    #[derive(CandidType)]
+    struct AmountsBefore {
+        debt_repaid: Nat,
+        collateral_received: Nat,
+    }
+
+    // Matches the liquidation amounts in lending.did at pool commit 76723189.
+    #[derive(CandidType)]
+    struct AmountsNow {
+        debt_repaid: Nat,
+        collateral_received: Nat,
+        collateral_received_as_shares_native: Option<Nat>,
+    }
+
+    #[test]
+    fn share_value_comes_from_the_new_field_or_from_collateral_received_on_older_canisters() {
+        let now = AmountsNow {
+            debt_repaid: Nat::from(7u8),
+            collateral_received: Nat::from(0u8),
+            collateral_received_as_shares_native: Some(Nat::from(1_926u32)),
+        };
+        let decoded = Decode!(&Encode!(&now).unwrap(), LiquidationAmounts).unwrap();
+        assert_eq!(decoded.share_payout_native(), Nat::from(1_926u32));
+        assert!(!decoded.paid_nothing());
+
+        let before = AmountsBefore {
+            debt_repaid: Nat::from(7u8),
+            collateral_received: Nat::from(1_926u32),
+        };
+        let decoded = Decode!(&Encode!(&before).unwrap(), LiquidationAmounts).unwrap();
+        assert_eq!(decoded.collateral_received_as_shares_native, None);
+        assert_eq!(decoded.share_payout_native(), Nat::from(1_926u32));
+    }
+
+    #[test]
+    fn paid_nothing_needs_zero_tokens_and_zero_or_no_shares() {
+        let amounts = |tokens: u32, shares: Option<u32>| LiquidationAmounts {
+            collateral_received: Nat::from(tokens),
+            debt_repaid: Nat::from(7u8),
+            collateral_received_as_shares_native: shares.map(Nat::from),
+        };
+        assert!(amounts(0, None).paid_nothing());
+        assert!(amounts(0, Some(0)).paid_nothing());
+        assert!(!amounts(0, Some(5)).paid_nothing());
+        assert!(!amounts(5, None).paid_nothing());
     }
 
     #[test]

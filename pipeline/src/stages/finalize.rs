@@ -849,6 +849,7 @@ mod tests {
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(0u32),
                 debt_repaid: Nat::from(0u32),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,

@@ -32,7 +32,7 @@ pub fn classify_collateral_payout(
             Err(CollateralPayoutError::WrongProfile { requested, credited })
         }
         (Some(_), Some(credited)) => Ok(CollateralPayout::Shares(credited)),
-        (Some(_), None) if result.amounts.collateral_received == 0u8 => Ok(CollateralPayout::NoCollateral),
+        (Some(_), None) if result.amounts.paid_nothing() => Ok(CollateralPayout::NoCollateral),
         (Some(_), None) => Err(CollateralPayoutError::MissingShareProfile),
     }
 }
@@ -50,6 +50,7 @@ mod tests {
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(amount),
                 debt_repaid: Nat::from(100u8),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,
@@ -100,5 +101,23 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn reported_shares_without_a_credited_profile_are_not_an_empty_payout() {
+        let profile = Principal::self_authenticating(b"share profile");
+        let mut unclear = result(None, 0);
+        unclear.amounts.collateral_received_as_shares_native = Some(Nat::from(100u8));
+        assert_eq!(
+            classify_collateral_payout(Some(profile), &unclear),
+            Err(CollateralPayoutError::MissingShareProfile)
+        );
+
+        let mut empty = result(None, 0);
+        empty.amounts.collateral_received_as_shares_native = Some(Nat::from(0u8));
+        assert_eq!(
+            classify_collateral_payout(Some(profile), &empty),
+            Ok(CollateralPayout::NoCollateral)
+        );
     }
 }

@@ -209,6 +209,7 @@ mod tests {
                 amounts: LiquidationAmounts {
                     collateral_received: Nat::from(2_000u64),
                     debt_repaid: Nat::from(1_000u64),
+                    collateral_received_as_shares_native: None,
                 },
                 collateral_asset: AssetType::Unknown,
                 debt_asset: AssetType::Unknown,
@@ -433,5 +434,22 @@ mod tests {
 
         assert_eq!(wrapper.receipt.request.min_collateral_amount, Nat::from(0u8));
         assert_eq!(wrapper.receipt.request.debt_ref_price, Nat::from(0u8));
+    }
+
+    #[test]
+    fn decode_legacy_receipt_without_the_share_value_field() {
+        let receipt = make_receipt();
+        let mut legacy = serde_json::to_value(&receipt).expect("receipt json value should serialize");
+        legacy["liquidation_result"]["amounts"]
+            .as_object_mut()
+            .expect("legacy amounts should be object")
+            .remove("collateral_received_as_shares_native");
+
+        let row = make_row(legacy.to_string());
+        let wrapper = decode_receipt_wrapper(&row)
+            .expect("legacy decode should succeed")
+            .expect("wrapper should exist");
+
+        assert_eq!(wrapper.receipt.liquidation_result, receipt.liquidation_result);
     }
 }

@@ -97,7 +97,8 @@ impl ExecutionReceipt {
     /// Takes the pool's current view of the liquidation. A collateral transfer
     /// that has landed clears its earlier failure. Returns whether anything changed.
     pub fn apply_pool_view(&mut self, mut fresh: LiquidationResult) -> bool {
-        // For a share payout, the pool reports the seized value. The receipt keeps the amount that the withdraw paid.
+        // For a share payout, the pool reports the seized value, or 0 since pool commit 76723189.
+        // The receipt keeps the amount that the withdraw paid.
         if let Some(current) = &self.liquidation_result
             && current.collateral_share_receiver.is_some()
         {

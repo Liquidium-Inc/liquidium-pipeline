@@ -469,6 +469,7 @@ fn receipt_input_uses_actual_collateral_received_not_estimated_swap_amount() {
             amounts: LiquidationAmounts {
                 collateral_received: actual_received.clone(),
                 debt_repaid: Nat::from(DEBT_REPAID),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,
@@ -2623,6 +2624,7 @@ async fn legacy_receipt_without_debt_oracle_price_skips_only_the_oracle_guard() 
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(TOTAL_PAY),
                 debt_repaid: Nat::from(1_000_000u64),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,

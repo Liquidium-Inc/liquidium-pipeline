@@ -76,6 +76,7 @@ fn held_record(id: &str, seized: u64, created_at: i64, with_swap: bool) -> LiqRe
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(seized),
                 debt_repaid: Nat::from(50_000_000u64),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,

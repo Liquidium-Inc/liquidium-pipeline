@@ -60,6 +60,7 @@ fn make_liquidation_result(id: u128) -> LiquidationResult {
         amounts: LiquidationAmounts {
             collateral_received: Nat::from(0u8),
             debt_repaid: Nat::from(0u8),
+            collateral_received_as_shares_native: None,
         },
         collateral_asset: AssetType::Unknown,
         debt_asset: AssetType::Unknown,
