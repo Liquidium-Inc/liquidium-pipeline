@@ -154,6 +154,16 @@ impl Fixture {
         encode_meta(&mut row, &wrapper).unwrap();
         self.wal.upsert_result(row).await.unwrap();
     }
+
+    /// Moves the start of the open withdraw of row `id` back by `secs`, as when that much time passed.
+    async fn age_open_withdraw(&self, id: &str, secs: i64) {
+        let (mut row, mut wrapper) = self.row(id).await;
+        match wrapper.share_holding.as_mut().unwrap().open.as_mut().unwrap() {
+            OpenWithdraw::Submitting { at, .. } | OpenWithdraw::Accepted { at, .. } => *at -= secs,
+        }
+        encode_meta(&mut row, &wrapper).unwrap();
+        self.wal.upsert_result(row).await.unwrap();
+    }
 }
 
 /// The share count of the test position. Interest changes the native value only.

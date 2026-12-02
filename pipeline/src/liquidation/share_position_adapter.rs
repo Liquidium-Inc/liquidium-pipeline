@@ -17,8 +17,8 @@ use crate::utils::now_ts;
 
 /// How many of the newest transactions of the destination one arrival check reads.
 const ARRIVAL_SCAN_DEPTH: u64 = 100;
-/// The canister accepts an expiry of at most 300 s ahead.
-const WITHDRAW_EXPIRY_SECS: i64 = 60;
+/// The canister accepts an expiry of at most 300 s ahead, and refuses a withdraw after its expiry.
+pub(crate) const WITHDRAW_EXPIRY_SECS: i64 = 60;
 /// The canister truncates the memo of a payout to this many bytes.
 const PAYOUT_MEMO_BYTES: usize = 32;
 

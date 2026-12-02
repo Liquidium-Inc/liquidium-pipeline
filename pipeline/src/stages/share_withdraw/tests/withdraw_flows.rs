@@ -212,13 +212,27 @@ async fn an_unknown_outcome_is_retried_only_with_proof_that_the_call_did_not_run
         Some(OpenWithdraw::Submitting { .. })
     ));
 
-    // The share count did not change. Thus the call did not run, and the row is free again.
-    let mut unchanged = MockSharePositions::new();
-    unchanged
-        .expect_position()
-        .returning(|_, _| Ok(position(SEIZED + 1, SHARES)));
-    unchanged.expect_withdraw().times(0);
-    fixture.tick(unchanged).await;
+    let unchanged = || {
+        let mut positions = MockSharePositions::new();
+        positions
+            .expect_position()
+            .returning(|_, _| Ok(position(SEIZED + 1, SHARES)));
+        positions.expect_withdraw().times(0);
+        positions
+    };
+    // The request can still run until its expiry, so the same share count proves nothing yet.
+    fixture
+        .age_open_withdraw("7", WITHDRAW_EXPIRY_SECS + CLOCK_MARGIN_SECS - 5)
+        .await;
+    fixture.tick(unchanged()).await;
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Submitting { .. })
+    ));
+
+    // After the expiry, the same share count proves that the call did not run, and the row is free again.
+    fixture.age_open_withdraw("7", 10).await;
+    fixture.tick(unchanged()).await;
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
     assert_eq!(fixture.holding("7").await.open, None);
 }

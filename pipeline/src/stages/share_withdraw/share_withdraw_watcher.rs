@@ -9,7 +9,9 @@ use liquidium_pipeline_core::types::protocol_types::ProtocolError;
 use tracing::{info, warn};
 
 use crate::finalizers::multi_venue::reference_price_usd;
-use crate::liquidation::share_position_adapter::{PayoutQuery, SharePositions, WithdrawAccepted, WithdrawFailure};
+use crate::liquidation::share_position_adapter::{
+    PayoutQuery, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawAccepted, WithdrawFailure,
+};
 use crate::persistance::{LiqMetaWrapper, LiqResultRecord, OpenWithdraw, ResultStatus, ShareHolding, WalStore};
 use crate::utils::now_ts;
 use crate::wal::{decode_receipt_wrapper, encode_meta};
@@ -44,6 +46,8 @@ const RETRY_SECS: i64 = 60;
 const REFUSED_RETRY_SECS: i64 = 300;
 /// A payout that is not on the ledger after this time goes to an operator.
 const PAYOUT_PARK_SECS: i64 = 3_600;
+/// The bot clock and the canister clock can differ by this much.
+const CLOCK_MARGIN_SECS: i64 = 120;
 /// The last row takes the whole position only when the position is at most this much above the row amount.
 /// A larger surplus is not interest, because it belongs to other rows, for example parked rows.
 const MAX_INTEREST_BPS: u32 = 500;
@@ -144,8 +148,14 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                     at,
                 }) => self.check_payout(&mut entry, outflow_id, amount, after_index, at).await,
                 Some(OpenWithdraw::Submitting {
-                    amount, shares_before, ..
-                }) => self.resolve_unknown_withdraw(&mut entry, amount, shares_before).await,
+                    amount,
+                    shares_before,
+                    at,
+                    ..
+                }) => {
+                    self.resolve_unknown_withdraw(&mut entry, amount, shares_before, at)
+                        .await
+                }
                 None if busy_pools.contains(&pool) => Ok(()),
                 None => {
                     let started = self.start_withdraw(&mut entry, only_row).await;

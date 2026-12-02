@@ -75,30 +75,35 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         self.save(entry).await
     }
 
-    /// Clears a withdraw with an unknown outcome, but only when the share count of the position did not change.
-    /// An equal count proves that the call did not run, because interest does not change the count.
+    /// Parks a withdraw with an unknown outcome when the share count changed, and clears it when the count is the same
+    /// after the request expired. Interest does not change the count, and the canister refuses an expired request.
     pub(super) async fn resolve_unknown_withdraw(
         &self,
         entry: &mut HeldRow,
         amount: Nat,
         shares_before: Nat,
+        at: i64,
     ) -> Result<(), String> {
         let position = self
             .positions
             .position(entry.holding.profile, entry.holding.pool)
             .await?;
-        if position.shares == shares_before {
-            entry.holding.open = None;
-            entry.holding.last_note = Some("a withdraw call did not run; it is tried again".to_string());
-            entry.holding.next_try_at = now_ts() + RETRY_SECS;
-            info!(liq_id = %entry.row.id, "[shares] withdraw call did not run; the position is unchanged");
-            return self.save(entry).await;
+        if position.shares != shares_before {
+            let note = format!(
+                "the outcome of a withdraw of {} is not known, and the position changed; \
+                 answer `landed <withdraw id>` if it ran, or `absent` if it did not",
+                Self::shown(entry, &amount)
+            );
+            return self.park(entry, "withdraw", note).await;
         }
-        let note = format!(
-            "the outcome of a withdraw of {} is not known, and the position changed; \
-             answer `landed <withdraw id>` if it ran, or `absent` if it did not",
-            Self::shown(entry, &amount)
-        );
-        self.park(entry, "withdraw", note).await
+        // Before its expiry, the request can still run, so an equal count proves nothing yet.
+        if now_ts() - at <= WITHDRAW_EXPIRY_SECS + CLOCK_MARGIN_SECS {
+            return Ok(());
+        }
+        entry.holding.open = None;
+        entry.holding.last_note = Some("a withdraw call did not run; it is tried again".to_string());
+        entry.holding.next_try_at = now_ts() + RETRY_SECS;
+        info!(liq_id = %entry.row.id, "[shares] withdraw call did not run; the position is unchanged");
+        self.save(entry).await
     }
 }
