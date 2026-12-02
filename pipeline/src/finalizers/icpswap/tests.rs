@@ -213,6 +213,8 @@ fn receipt() -> ExecutionReceipt {
 pub(super) struct TestIcpswapClient {
     pub(super) manual: MockIcpswapManualClient,
     pub(super) preview: Option<IcpswapRoutePreview>,
+    /// What `pool_open` returns. A test that needs a closed pool sets it to false.
+    pub(super) pool_open: bool,
 }
 
 #[derive(Default)]
@@ -284,6 +286,10 @@ impl IcpswapManualClient for TestIcpswapClient {
 
     async fn withdraw(&self, pool: Principal, args: &IcpswapWithdrawArgs) -> Result<Nat, IcpswapClientError> {
         self.manual.withdraw(pool, args).await
+    }
+
+    async fn pool_open(&self, _pool: Principal) -> Result<bool, IcpswapClientError> {
+        Ok(self.pool_open)
     }
 }
 
@@ -371,7 +377,14 @@ fn test_finalizer(client: Arc<TestIcpswapClient>, trader: Account) -> IcpswapFin
 }
 
 fn finalizer(manual: MockIcpswapManualClient) -> IcpswapFinalizer {
-    test_finalizer(Arc::new(TestIcpswapClient { manual, preview: None }), trader())
+    test_finalizer(
+        Arc::new(TestIcpswapClient {
+            manual,
+            preview: None,
+            pool_open: true,
+        }),
+        trader(),
+    )
 }
 
 fn finalizer_with_preview(preview: IcpswapRoutePreview) -> IcpswapFinalizer {
@@ -379,6 +392,19 @@ fn finalizer_with_preview(preview: IcpswapRoutePreview) -> IcpswapFinalizer {
         Arc::new(TestIcpswapClient {
             manual: MockIcpswapManualClient::new(),
             preview: Some(preview),
+            pool_open: true,
+        }),
+        trader(),
+    )
+}
+
+/// A finalizer whose pool is closed. A manual mock without expectations then proves that no step calls anything.
+fn finalizer_with_closed_pool(manual: MockIcpswapManualClient) -> IcpswapFinalizer {
+    test_finalizer(
+        Arc::new(TestIcpswapClient {
+            manual,
+            preview: None,
+            pool_open: false,
         }),
         trader(),
     )
@@ -722,6 +748,7 @@ async fn multi_venue_preview_rejects_trader_with_a_non_default_subaccount() {
         Arc::new(TestIcpswapClient {
             manual: MockIcpswapManualClient::new(),
             preview: None,
+            pool_open: true,
         }),
         trader_with_subaccount,
     );
@@ -1073,4 +1100,65 @@ async fn released_forward_park_writes_the_dust_off_on_the_next_advance() {
         "{:?}",
         progress.last_error
     );
+}
+
+#[tokio::test]
+async fn a_closed_pool_keeps_the_leg_at_transfer_and_moves_nothing() {
+    let route = native_plan();
+    let request = native_request(&route);
+    let leg = venue_leg(pool_state("leg-execution-42", route), request);
+
+    let progress = finalizer_with_closed_pool(MockIcpswapManualClient::new())
+        .advance(&leg, &RecordingCheckpoint::default())
+        .await
+        .expect("a closed pool is a wait, not an error");
+    let waiting = decoded(&progress.execution);
+
+    assert_eq!(progress.status, VenueLegStatus::Running);
+    assert_eq!(waiting.step, IcpswapStep::Transfer);
+    assert!(
+        waiting.transfer.args.is_none(),
+        "no transfer to the pool may be prepared"
+    );
+    assert!(waiting.next_attempt_at_nanos.is_some());
+    assert!(
+        waiting
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("is closed"))
+    );
+}
+
+#[tokio::test]
+async fn a_closed_pool_does_not_spend_the_deposit_observations() {
+    let route = native_plan();
+    let request = native_request(&route);
+    let mut state = pool_state("leg-execution-42", route);
+    state.step = IcpswapStep::DepositPending;
+    state.transfer.args = Some(TransferArg {
+        from_subaccount: None,
+        to: Account {
+            owner: state.plan.pool,
+            subaccount: Some(principal_to_subaccount(trader().owner)),
+        },
+        amount: Nat::from(100_010u64),
+        fee: Some(Nat::from(10u64)),
+        memo: None,
+        created_at_time: Some(1_000_000_000),
+    });
+    // The next failed observation would park the leg, because no deposit retry is left.
+    state.deposit.observation_attempts = 3;
+    state.deposit.submission_retry_count = 3;
+    let leg = venue_leg(state, request);
+
+    let progress = finalizer_with_closed_pool(MockIcpswapManualClient::new())
+        .advance(&leg, &RecordingCheckpoint::default())
+        .await
+        .expect("a closed pool is a wait, not an error");
+    let waiting = decoded(&progress.execution);
+
+    assert_eq!(progress.status, VenueLegStatus::Running);
+    assert_eq!(waiting.step, IcpswapStep::DepositPending);
+    assert_eq!(waiting.deposit.observation_attempts, 3);
+    assert_eq!(waiting.deposit.submission_retry_count, 3);
 }

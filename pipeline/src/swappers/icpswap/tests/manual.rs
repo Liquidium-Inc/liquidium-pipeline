@@ -13,11 +13,12 @@ use super::{
     client::MockIcpswapManualClient,
     execution::IcpswapExecutionStateStore,
     identity::IcpswapExecutionIdentity,
-    manual::advance_manual,
+    manual::{advance_manual, wait_for_open_pool},
     reconciliation::is_slippage_error,
     state::{
         DEPOSIT_OBSERVATION_RETRY_NANOS, MAX_DEPOSIT_OBSERVATION_ATTEMPTS, MAX_DEPOSIT_SUBMISSION_RETRIES,
-        PENDING_TRADE_RECONCILIATION_TIMEOUT_NANOS, initial_slippage_bps, retry_backoff_nanos, retry_slippage_bps,
+        PENDING_TRADE_RECONCILIATION_TIMEOUT_NANOS, POOL_CLOSED_RETRY_NANOS, initial_slippage_bps, retry_backoff_nanos,
+        retry_slippage_bps,
     },
     transfer_state::{IcpswapFundingState, IcpswapLedgerTransferState, IcpswapSettlementState},
     types::{
@@ -1197,6 +1198,63 @@ async fn third_retry_quote_below_hard_floor_moves_to_recovery_without_submission
         .expect("quote evaluation");
     assert_eq!(result.step, IcpswapStep::Recover);
     assert_eq!(result.trade.slippage_retry_count, 0);
+}
+
+#[tokio::test]
+async fn a_stale_quote_is_quoted_again_on_the_first_attempt() {
+    let store = Arc::new(Store::new());
+    {
+        let mut state = store.0.lock().unwrap();
+        state.step = IcpswapStep::Trade;
+        state.trade.quote_is_stale = true;
+    }
+    let mut client = MockIcpswapManualClient::new();
+    // The price fell under the floor while the pool was closed, so the planned quote must not be used.
+    client
+        .expect_requote()
+        .times(1)
+        .return_once(|_, _| Ok(Nat::from(113_999u64)));
+    client.expect_unused_balance().times(0);
+    client.expect_swap().times(0);
+
+    let result = advance_manual(&client, store.as_ref(), "run-1", owner(), 10_000)
+        .await
+        .expect("quote evaluation");
+    assert_eq!(result.step, IcpswapStep::Trade);
+    assert_eq!(result.trade.retry_evaluation_count, 1);
+}
+
+#[tokio::test]
+async fn a_pool_wait_keeps_its_start_and_its_end_marks_the_quote_stale() {
+    let store = Store::new();
+    let mut state = store.state();
+    let mut client = MockIcpswapManualClient::new();
+    let mut sequence = Sequence::new();
+    for open in [false, false, true] {
+        client
+            .expect_pool_open()
+            .times(1)
+            .in_sequence(&mut sequence)
+            .return_once(move |_| Ok(open));
+    }
+    let start = 1_000;
+
+    let open = wait_for_open_pool(&client, &store, "run-1", &mut state, start).await;
+    assert!(!open.expect("closed"));
+    assert_eq!(state.pool_closed_since_nanos, Some(start));
+    assert_eq!(state.next_attempt_at_nanos, Some(start + POOL_CLOSED_RETRY_NANOS));
+
+    let later = start + POOL_CLOSED_RETRY_NANOS;
+    let open = wait_for_open_pool(&client, &store, "run-1", &mut state, later).await;
+    assert!(!open.expect("still closed"));
+    assert_eq!(state.pool_closed_since_nanos, Some(start), "the wait keeps its start");
+
+    let open = wait_for_open_pool(&client, &store, "run-1", &mut state, later + POOL_CLOSED_RETRY_NANOS).await;
+    assert!(open.expect("open"));
+    assert_eq!(state.pool_closed_since_nanos, None);
+    assert!(state.trade.quote_is_stale);
+    assert_eq!(state.last_error, None);
+    assert_eq!(store.state(), state, "the end of the wait is persisted");
 }
 
 #[test]

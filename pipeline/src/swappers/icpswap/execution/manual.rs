@@ -9,6 +9,7 @@ use icrc_ledger_types::icrc1::{
     transfer::TransferArg,
 };
 use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
+use tracing::{info, warn};
 
 use crate::swappers::icpswap::{
     client::IcpswapManualClient,
@@ -17,7 +18,7 @@ use crate::swappers::icpswap::{
     reconciliation as recon,
     state::{
         DEPOSIT_OBSERVATION_RETRY_NANOS, MAX_DEPOSIT_OBSERVATION_ATTEMPTS, MAX_DEPOSIT_SUBMISSION_RETRIES,
-        retry_slippage_bps,
+        POOL_CLOSED_RETRY_NANOS, retry_slippage_bps,
     },
     types::{
         IcpswapClientError, IcpswapDepositArgs, IcpswapError, IcpswapExecutionPlan, IcpswapState, IcpswapStep,
@@ -584,7 +585,7 @@ async fn prepare_trade_attempt(
     state: &mut IcpswapState,
     now_nanos: u64,
 ) -> Result<Option<IcpswapSwapArgs>, String> {
-    let quote = if state.trade.retry_evaluation_count == 0 {
+    let quote = if state.trade.retry_evaluation_count == 0 && !state.trade.quote_is_stale {
         state.plan.gross_quoted_out.value.clone()
     } else {
         client
@@ -777,6 +778,75 @@ async fn persist(
     state: &IcpswapState,
 ) -> Result<(), String> {
     store.persist(execution_id, state).await
+}
+
+/// True for a step that starts the route or calls the pool.
+/// The other steps finish a ledger transfer or forward the output, so a closed pool does not stop them.
+pub(crate) fn needs_open_pool(step: IcpswapStep) -> bool {
+    // No `_` arm, so that each new step must say whether it needs the pool.
+    match step {
+        IcpswapStep::Funding
+        | IcpswapStep::Transfer
+        | IcpswapStep::Deposit
+        | IcpswapStep::DepositPending
+        | IcpswapStep::Trade
+        | IcpswapStep::TradePending
+        | IcpswapStep::Withdraw
+        | IcpswapStep::WithdrawPending
+        | IcpswapStep::Recover
+        | IcpswapStep::RecoverPending => true,
+        IcpswapStep::FundingPending
+        | IcpswapStep::FundingSurplusPending
+        | IcpswapStep::TransferPending
+        | IcpswapStep::Forward
+        | IcpswapStep::ForwardPending
+        | IcpswapStep::Completed
+        | IcpswapStep::Refunded
+        | IcpswapStep::OperatorRequired
+        | IcpswapStep::Failed => false,
+    }
+}
+
+/// Returns true when the pool is open. Otherwise the leg keeps its step and counters, and asks again after 60 s.
+/// A failed read also waits, because only an open pool may get the tokens.
+pub(crate) async fn wait_for_open_pool(
+    client: &dyn IcpswapManualClient,
+    store: &dyn IcpswapExecutionStateStore,
+    execution_id: &str,
+    state: &mut IcpswapState,
+    now_nanos: u64,
+) -> Result<bool, String> {
+    let pool = state.plan.pool;
+    let step = state.step;
+    let (reason, read_error) = match client.pool_open(pool).await {
+        Ok(true) => {
+            if let Some(since) = state.pool_closed_since_nanos.take() {
+                let waited_secs = now_nanos.saturating_sub(since) / 1_000_000_000;
+                info!(event = "icpswap_pool_open", execution_id, %pool, ?step, waited_secs, "ICPSwap pool {pool} is open again");
+                state.trade.quote_is_stale = true;
+                state.last_error = None;
+                persist(store, execution_id, state).await?;
+            }
+            return Ok(true);
+        }
+        Ok(false) => (
+            format!("ICPSwap pool {pool} is closed; the leg waits at {step:?}"),
+            None,
+        ),
+        Err(error) => (
+            format!("ICPSwap pool {pool} state is unknown; the leg waits at {step:?}"),
+            Some(error.to_string()),
+        ),
+    };
+    // One warning when the wait starts. The retries that follow only update the state.
+    if state.pool_closed_since_nanos.is_none() {
+        warn!(event = "icpswap_pool_closed", execution_id, %pool, ?step, ?read_error, "{reason}");
+        state.pool_closed_since_nanos = Some(now_nanos);
+    }
+    state.next_attempt_at_nanos = Some(now_nanos.saturating_add(POOL_CLOSED_RETRY_NANOS));
+    state.last_error = Some(reason);
+    persist(store, execution_id, state).await?;
+    Ok(false)
 }
 
 /// The pool deposit account the saved transfer paid into.

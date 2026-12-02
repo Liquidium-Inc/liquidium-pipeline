@@ -47,6 +47,7 @@ impl IcpswapState {
             operator_answer: None,
             last_error: None,
             next_attempt_at_nanos: None,
+            pool_closed_since_nanos: None,
             plan,
             identity,
             funding,
@@ -65,6 +66,7 @@ impl IcpswapState {
                 swap_args: None,
                 gross_output_amount: None,
                 swap_protocol_error: None,
+                quote_is_stale: false,
             },
             withdraw: IcpswapWithdrawState::default(),
             recovery: IcpswapRecoveryState::default(),
@@ -144,6 +146,9 @@ pub const MAX_DEPOSIT_SUBMISSION_RETRIES: u32 = 3;
 
 /// Delay between ambiguous-deposit balance observations.
 pub const DEPOSIT_OBSERVATION_RETRY_NANOS: u64 = 2_000_000_000;
+
+/// Delay before a leg asks a closed pool again. A maintenance can last hours.
+pub const POOL_CLOSED_RETRY_NANOS: u64 = 60_000_000_000;
 
 /// Number of confirmed-slippage widening steps between the initial tolerance
 /// and the configured hard cap. This is independent of the general retry
