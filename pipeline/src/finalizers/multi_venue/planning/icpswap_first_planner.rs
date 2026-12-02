@@ -30,6 +30,8 @@ mod planner_config;
 mod planner_error;
 #[path = "icpswap_first_planner/quotes/quote_checks.rs"]
 mod quote_checks;
+#[path = "icpswap_first_planner/quotes/safe_amount_search.rs"]
+mod safe_amount_search;
 #[path = "icpswap_first_planner/routing/test_splits.rs"]
 mod test_splits;
 

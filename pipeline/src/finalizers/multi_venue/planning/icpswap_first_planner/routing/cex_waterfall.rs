@@ -1,15 +1,12 @@
 //! The CEX side of a plan is an ordered waterfall: each exchange takes what it
 //! can quote within the CEX impact ceiling, and the next one takes the rest.
 //! The forced test split, which can replace the waterfall, is in `test_splits.rs`.
-use std::cmp::max;
-
 use candid::Nat;
 use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 use tracing::info;
 
 use super::{
-    BPS_DENOMINATOR, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID,
-    MEXC_VENUE_ID, RIFT_VENUE_ID,
+    IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID, MEXC_VENUE_ID, RIFT_VENUE_ID,
 };
 use crate::finalizers::multi_venue::{VenueRoutePreview, planning::venue_registry::VenuePreviewOutcome};
 
@@ -635,40 +632,19 @@ impl IcpswapFirstPlanner {
             .ok_or_else(|| IcpswapFirstPlannerError::InvalidInput(format!("{venue_id} preview is missing")))
     }
 
-    /// Binary-searches the largest allocation one exchange quotes within the
-    /// ceiling. A quote failure counts as unsafe, like the ICPSwap search.
+    /// Searches the largest allocation that one exchange quotes within the ceiling.
+    /// A quote failure counts as unsafe, and a result below the CEX minimum is no leg.
     async fn search_safe_cex_allocation(
         &self,
         input: &IcpswapFirstPlanInput,
         venue_id: &str,
         pay_value: Nat,
     ) -> Result<Option<VenueRoutePreview>, IcpswapFirstPlannerError> {
-        let mut lower = Nat::from(0u8);
-        let mut upper = pay_value.clone();
-        let proportional_tolerance = pay_value / Nat::from(BPS_DENOMINATOR);
-        let tolerance = max(Nat::from(1u8), max(input.total_pay.token.fee(), proportional_tolerance));
-        let mut last_safe = None;
-
-        for _ in 0..self.config.max_search_iterations {
-            let range = upper.clone() - lower.clone();
-            if range <= tolerance {
-                break;
-            }
-            let midpoint = (lower.clone() + upper.clone()) / Nat::from(2u8);
-            if midpoint == lower || midpoint == upper {
-                break;
-            }
-            let request = input.request_for(venue_id, midpoint.clone());
-            match self.preview_exact(input, venue_id, &request).await {
-                Ok(preview) if self.is_safe_cex(&preview) => {
-                    lower = midpoint;
-                    last_safe = Some(preview);
-                }
-                Ok(_) | Err(_) => upper = midpoint,
-            }
-        }
-
-        Ok(last_safe
+        let search = self
+            .search_safe_amount(input, venue_id, pay_value, |preview| self.is_safe_cex(preview))
+            .await;
+        Ok(search
+            .last_safe
             .filter(|preview| input.meets_cex_minimum(&preview.request.pay_amount, self.config.cex_min_exec_usd)))
     }
 

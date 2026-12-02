@@ -1,9 +1,5 @@
 //! The search for the largest ICPSwap amount within the price-impact limit, and the limits that a quote answers to.
-use std::cmp::max;
-
-use candid::Nat;
-
-use super::{BPS_DENOMINATOR, ICPSWAP_VENUE_ID, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError};
+use super::{ICPSWAP_VENUE_ID, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError};
 use crate::finalizers::multi_venue::VenueRoutePreview;
 
 /// What the search for a safe ICPSwap amount found.
@@ -17,62 +13,21 @@ pub(super) enum IcpswapSearch {
 }
 
 impl IcpswapFirstPlanner {
-    // Binary-searches for the largest amount whose confirmed ICPSwap impact
-    // remains strictly below the configured limit. Quote failures are unsafe.
+    /// Searches the largest amount whose confirmed ICPSwap impact is strictly below the configured limit.
     pub(super) async fn search_safe_icpswap(
         &self,
         input: &IcpswapFirstPlanInput,
     ) -> Result<IcpswapSearch, IcpswapFirstPlannerError> {
-        // `lower` is always zero or an amount backed by a confirmed safe quote.
-        // `upper` is the smallest amount currently known to be unsafe or
-        // unquotable. We never return `upper` as an allocation.
-        let mut lower = Nat::from(0u8);
-        let mut upper = input.total_pay.value.clone();
-
-        // Searching more precisely than one ledger fee is not executable, and
-        // total_pay / 10_000 caps relative allocation error at one basis point.
-        let proportional_tolerance = input.total_pay.value.clone() / Nat::from(BPS_DENOMINATOR);
-        let tolerance = max(Nat::from(1u8), max(input.total_pay.token.fee(), proportional_tolerance));
-
-        // Keep the complete quote, not only its amount, so the returned lower
-        // bound is always the last amount that was positively confirmed safe.
-        let mut last_safe = None;
-        let mut failure: Option<String> = None;
-
-        for _ in 0..self.config.max_search_iterations {
-            let range = upper.clone() - lower.clone();
-            if range <= tolerance {
-                break;
-            }
-
-            // Halve the remaining interval. The equality guard prevents a
-            // non-progressing loop when integer division rounds to a bound.
-            let midpoint = (lower.clone() + upper.clone()) / Nat::from(2u8);
-            if midpoint == lower || midpoint == upper {
-                break;
-            }
-            let request = input.request_for(ICPSWAP_VENUE_ID, midpoint.clone());
-            match self.preview_exact(input, ICPSWAP_VENUE_ID, &request).await {
-                Ok(preview) if self.is_safe_icpswap(&preview) => {
-                    // Safe midpoint: retain its quote and search higher.
-                    lower = midpoint;
-                    last_safe = Some(preview);
-                }
-                // Unsafe impact, an unavailable quote, or a malformed quote all
-                // mean this midpoint is not confirmed safe; continue below it.
-                Ok(_) => upper = midpoint,
-                Err(error) => {
-                    failure.get_or_insert_with(|| error.to_string());
-                    upper = midpoint;
-                }
-            }
-        }
-
+        let search = self
+            .search_safe_amount(input, ICPSWAP_VENUE_ID, input.total_pay.value.clone(), |preview| {
+                self.is_safe_icpswap(preview)
+            })
+            .await;
         // A failed quote may hide a safe amount, so without a safe amount the result is `Unpriced`.
-        Ok(match (last_safe, failure) {
+        Ok(match (search.last_safe, search.failure) {
             (Some(preview), _) => IcpswapSearch::Safe(Box::new(preview)),
             (None, Some(error)) => IcpswapSearch::Unpriced(format!("ICPSwap safe-amount search failed ({error})")),
-            (None, None) if upper - lower <= tolerance => IcpswapSearch::NoSafeAmount,
+            (None, None) if search.reached_tolerance => IcpswapSearch::NoSafeAmount,
             (None, None) => {
                 IcpswapSearch::Unpriced("ICPSwap safe-amount search stopped before its tolerance".to_string())
             }
