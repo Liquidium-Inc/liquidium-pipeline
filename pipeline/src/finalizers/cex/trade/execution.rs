@@ -600,9 +600,12 @@ fn oracle_symbol(symbol: &str) -> &str {
     }
 }
 
-/// The oracle price of `symbol` in its quote currency, which prices at 1.
+/// The quote currency of the exchange markets priced in dollars, for example Kraken's `ICP_USD`.
+const FIAT_USD: &str = "USD";
+
+/// Returns the oracle price of `symbol` in USDT. USDT and USD both price at 1, because the oracle has no live USD price.
 async fn oracle_price(oracle: &dyn PriceOracle, symbol: &str) -> Result<f64, String> {
-    if symbol == USD_QUOTE_CURRENCY {
+    if symbol == USD_QUOTE_CURRENCY || symbol == FIAT_USD {
         return Ok(1.0);
     }
     let (price_ray, _) = oracle.get_price(symbol, USD_QUOTE_CURRENCY).await?;

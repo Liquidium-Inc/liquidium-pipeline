@@ -357,12 +357,12 @@ async fn a_route_the_oracle_cannot_price_is_not_admitted() {
         .await
         .expect("a same-asset market needs no oracle price");
     let error = finalizer
-        .preview_resolved_trade_route(&[leg("CKBTC_BTC"), leg("BTC_USD")], 1.0, RouteStage::Admission)
+        .preview_resolved_trade_route(&[leg("CKBTC_BTC"), leg("SOL_USD")], 1.0, RouteStage::Admission)
         .await
         .err()
-        .expect("the oracle has no BTC or USD price");
+        .expect("the oracle has no SOL price");
 
-    assert!(error.contains("price oracle cannot bound BTC_USD"), "{error}");
+    assert!(error.contains("price oracle cannot bound SOL_USD"), "{error}");
 
     // A leg execution would hold (5% under the oracle) is refused too.
     let (finalizer, _) = finalizer_with_bid(0.95);
@@ -412,4 +412,25 @@ async fn a_buy_bound_prices_the_market_from_both_assets() {
         .unwrap()
         .unwrap();
     assert!((bound - 10.0 / (0.975 / 0.99)).abs() < 1e-9, "{bound}");
+}
+
+#[tokio::test]
+async fn a_usd_market_is_bounded_with_usdt_prices_only() {
+    // The lending canisters keep only `<ASSET>_USDT` prices fresh, and have no `USD_USDT`, as this oracle.
+    let finalizer = finalizer_with_bid(1.0)
+        .0
+        .with_price_oracle(oracle(&[("ICP", 197)]), DISCOUNT_BPS);
+    let sell = TradeLeg {
+        market: "ICP_USD".to_string(),
+        side: "sell".to_string(),
+    };
+
+    let (price, bound) = finalizer
+        .oracle_price_bound(&sell, 1.0)
+        .await
+        .expect("USD prices at 1 USDT")
+        .expect("an oracle is set");
+
+    assert!((price - 1.97).abs() < 1e-9, "{price}");
+    assert!((bound - 1.97 * 0.975).abs() < 1e-9, "{bound}");
 }
