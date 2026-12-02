@@ -10,7 +10,7 @@ use thiserror::Error;
 use tracing::{debug, warn};
 
 use crate::{
-    finalizers::multi_venue::{MultiVenueAdapter, VenueAmountError, VenuePlanningContext, VenueRoutePreview},
+    finalizers::multi_venue::{MultiVenueAdapter, VenuePlanningContext, VenueRoutePreview},
     liquidation::{collateral_service::USD_QUOTE_CURRENCY, liquidation_math::oracle_implied_output},
     persistance::{
         MultiVenueAllocationReason, MultiVenueExecutionOutcome, MultiVenueExecutionPlan, MultiVenueExecutionState,
@@ -31,7 +31,7 @@ use super::{
 
 #[path = "icpswap_first_planner/cex_waterfall.rs"]
 mod cex_waterfall;
-use cex_waterfall::cex_policy_order;
+use cex_waterfall::{OverflowMiss, cex_policy_order};
 
 pub const ICPSWAP_FIRST_STRATEGY_ID: &str = "icpswap_first";
 pub const ICPSWAP_VENUE_ID: &str = "icpswap";
@@ -476,9 +476,52 @@ pub enum IcpswapFirstPlannerError {
     NotInProfit(String),
 }
 
-/// Returns ICPSwap's refusal when its exact re-quote of a split leg failed. A later try can work.
-fn exact_quote_refusal(error: &IcpswapFirstPlannerError) -> VenueAmountError {
-    VenueAmountError::Unavailable(format!("ICPSwap exact quote rejected ({error})"))
+/// Returns ICPSwap's refusal text when its exact re-quote of a split leg failed. A later try can work.
+fn exact_quote_rejected(error: &IcpswapFirstPlannerError) -> String {
+    format!("ICPSwap exact quote rejected ({error})")
+}
+
+/// What ICPSwap answered before the whole amount went to the overflow venues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IcpswapEvidence {
+    /// ICPSwap does not carry the pair, or it is not enabled.
+    NotCarried,
+    /// The search found no ICPSwap amount within the impact limit.
+    NoSafeAmount,
+    /// ICPSwap refused the whole amount as below its minimum. A later try cannot change it.
+    BelowMinimum(String),
+    /// The ICPSwap plan has a price, but it is below the profit floor.
+    BelowFloor(String),
+    /// ICPSwap gave no usable price, or its plan failed another check. A later try can work.
+    Unpriced(String),
+}
+
+/// Returns the planner error when the overflow venues found no route, with what ICPSwap answered.
+/// Only a minimum from every venue, ICPSwap included, ends in `BelowVenueMinimum`.
+fn miss_error(miss: OverflowMiss, icpswap: &IcpswapEvidence) -> IcpswapFirstPlannerError {
+    match (miss, icpswap) {
+        (miss, IcpswapEvidence::NotCarried | IcpswapEvidence::NoSafeAmount) => miss.into_error(),
+        (OverflowMiss::BelowMinimum(summary), IcpswapEvidence::BelowMinimum(reason)) => {
+            IcpswapFirstPlannerError::BelowVenueMinimum(format!("{reason}; {summary}"))
+        }
+        (
+            OverflowMiss::BelowMinimum(summary) | OverflowMiss::Inconclusive(summary),
+            IcpswapEvidence::BelowMinimum(reason)
+            | IcpswapEvidence::BelowFloor(reason)
+            | IcpswapEvidence::Unpriced(reason),
+        ) => IcpswapFirstPlannerError::NoViableRoute(format!("{reason}; {summary}")),
+    }
+}
+
+/// The combined output of a candidate plan, after side costs, against the debt that it repays.
+struct PlanEdge {
+    estimated_receive: ChainTokenAmount,
+    conservative_receive: ChainTokenAmount,
+    side_cost: Nat,
+    net_receive: ChainTokenAmount,
+    combined_net_edge_bps: f64,
+    required_edge_bps: i32,
+    clears_floor: bool,
 }
 
 pub struct IcpswapFirstPlanner {
@@ -610,12 +653,12 @@ impl IcpswapFirstPlanner {
             }
             VenuePreviewOutcome::Quoted(_) => self.plan_split_or_fallback(input, quoted_at).await,
             VenuePreviewOutcome::BelowMinimum(error) => {
-                let refusal = VenueAmountError::BelowMinimum(format!("ICPSwap amount below minimum ({error})"));
-                self.plan_full_overflow_without_icpswap(input, quoted_at, refusal).await
+                let icpswap = IcpswapEvidence::BelowMinimum(format!("ICPSwap amount below minimum ({error})"));
+                self.plan_full_overflow(input, quoted_at, icpswap).await
             }
             VenuePreviewOutcome::Unavailable(error) | VenuePreviewOutcome::Invalid(error) => {
-                let refusal = VenueAmountError::Unavailable(format!("ICPSwap quote rejected ({error})"));
-                self.plan_full_overflow_without_icpswap(input, quoted_at, refusal).await
+                let icpswap = IcpswapEvidence::Unpriced(format!("ICPSwap quote rejected ({error})"));
+                self.plan_full_overflow(input, quoted_at, icpswap).await
             }
         }
     }
@@ -685,7 +728,7 @@ impl IcpswapFirstPlanner {
             )));
         }
         let mut previews = vec![icpswap];
-        previews.extend(overflow_result?);
+        previews.extend(overflow_result?.map_err(OverflowMiss::into_error)?);
 
         self.build_state(input, previews, MultiVenueAllocationReason::PriceImpactSplit, quoted_at)
     }
@@ -762,9 +805,8 @@ impl IcpswapFirstPlanner {
         let icpswap = match self.preview_exact(input, ICPSWAP_VENUE_ID, &icpswap_request).await {
             Ok(icpswap) => icpswap,
             Err(error) => {
-                return self
-                    .plan_full_overflow_without_icpswap(input, quoted_at, exact_quote_refusal(&error))
-                    .await;
+                let icpswap = IcpswapEvidence::Unpriced(exact_quote_rejected(&error));
+                return self.plan_full_overflow(input, quoted_at, icpswap).await;
             }
         };
         if self.is_safe_dust_fallback_icpswap(&icpswap) {
@@ -784,10 +826,10 @@ impl IcpswapFirstPlanner {
         let overflow = self
             .full_amount_overflow(
                 input,
-                Some(VenueAmountError::Unavailable(
+                &IcpswapEvidence::Unpriced(
                     "full ICPSwap quote exceeds the dust-fallback price-impact limit and the below-minimum remainder cannot be split"
                         .to_string(),
-                )),
+                ),
             )
             .await?;
         let mut skipped_venue_ids = vec![ICPSWAP_VENUE_ID.to_string()];
@@ -806,35 +848,28 @@ impl IcpswapFirstPlanner {
         self.build_state(input, overflow, reason, quoted_at)
     }
 
-    // Runs the complete allocation down the CEX waterfall; `icpswap_refusal` says why ICPSwap took no part.
-    // Only an ICPSwap `BelowMinimum`, with every other venue too small or absent, ends in `BelowVenueMinimum`; any other refusal ends in `NoViableRoute`, which retries.
+    // Runs the complete allocation down the CEX waterfall; `icpswap` says why ICPSwap took no part.
+    // The error comes from `miss_error`, which decides between a retry and a sweep.
     async fn full_amount_overflow(
         &self,
         input: &IcpswapFirstPlanInput,
-        icpswap_refusal: Option<VenueAmountError>,
+        icpswap: &IcpswapEvidence,
     ) -> Result<Vec<VenueRoutePreview>, IcpswapFirstPlannerError> {
         // With no other venue that carries the pair, ICPSwap's own minimum is the answer of every venue.
         let no_other_venue = !self
             .overflow_venue_ids
             .iter()
             .any(|venue_id| self.carries(input, venue_id, &input.total_pay.value));
-        if no_other_venue && let Some(VenueAmountError::BelowMinimum(reason)) = icpswap_refusal {
-            return Err(IcpswapFirstPlannerError::BelowVenueMinimum(reason));
+        if no_other_venue && let IcpswapEvidence::BelowMinimum(reason) = icpswap {
+            return Err(IcpswapFirstPlannerError::BelowVenueMinimum(reason.clone()));
         }
-        self.ordered_overflow_previews(input, input.total_pay.value.clone())
-            .await
-            .map_err(|error| match (error, icpswap_refusal) {
-                // Every venue, ICPSwap included, said that the amount is too small.
-                (IcpswapFirstPlannerError::BelowVenueMinimum(summary), Some(VenueAmountError::BelowMinimum(reason))) => {
-                    IcpswapFirstPlannerError::BelowVenueMinimum(format!("{reason}; {summary}"))
-                }
-                (
-                    IcpswapFirstPlannerError::BelowVenueMinimum(summary)
-                    | IcpswapFirstPlannerError::NoViableRoute(summary),
-                    Some(refusal),
-                ) => IcpswapFirstPlannerError::NoViableRoute(format!("{refusal}; {summary}")),
-                (error, _) => error,
-            })
+        match self
+            .ordered_overflow_previews(input, input.total_pay.value.clone())
+            .await?
+        {
+            Ok(legs) => Ok(legs),
+            Err(miss) => Err(miss_error(miss, icpswap)),
+        }
     }
 
     /// One CEX leg keeps the reason its caller names; a waterfall of two or
@@ -861,13 +896,17 @@ impl IcpswapFirstPlanner {
                 "no enabled venue can accept this collateral asset".to_string(),
             ));
         }
-        let overflow = self
+        // ICPSwap does not carry this asset. Thus the overflow venues are all the venues.
+        let overflow = match self
             .forced_or_ordered_overflow_previews(input, input.total_pay.value.clone())
-            .await?;
+            .await?
+        {
+            Ok(legs) => legs,
+            Err(miss) => return Err(miss_error(miss, &IcpswapEvidence::NotCarried)),
+        };
         let reason = Self::overflow_reason(&overflow, |venue_id| MultiVenueAllocationReason::SingleVenue {
             venue_id,
         });
-        // ICPSwap does not carry this asset. Thus the overflow venues are all the venues.
         self.build_state_final(input, overflow, reason, quoted_at)
     }
 
@@ -888,10 +927,15 @@ impl IcpswapFirstPlanner {
             Err(IcpswapFirstPlannerError::NotInProfit(reason)) if has_overflow => (reason, true),
             built => return built,
         };
-        let error = IcpswapFirstPlannerError::NoViableRoute(rejected.clone());
+        let refusal = exact_quote_rejected(&IcpswapFirstPlannerError::NoViableRoute(rejected.clone()));
         // Held collateral goes to recovery only when both plans have a price and neither is in profit.
         // If the first plan failed for another reason, a new try can still find a route.
-        self.plan_full_overflow(input, quoted_at, exact_quote_refusal(&error), first_not_in_profit)
+        let icpswap = if first_not_in_profit {
+            IcpswapEvidence::BelowFloor(refusal)
+        } else {
+            IcpswapEvidence::Unpriced(refusal)
+        };
+        self.plan_full_overflow(input, quoted_at, icpswap)
             .await
             .map_err(|fallback| match fallback {
                 IcpswapFirstPlannerError::NoViableRoute(reason) => {
@@ -904,36 +948,22 @@ impl IcpswapFirstPlanner {
             })
     }
 
-    // Re-plans the complete amount on overflow venues when ICPSwap's final
-    // exact quote cannot be used. The earlier remainder quotes are discarded
-    // because they do not cover the amount that must now be allocated.
-    async fn plan_full_overflow_without_icpswap(
-        &self,
-        input: &IcpswapFirstPlanInput,
-        quoted_at: i64,
-        refusal: VenueAmountError,
-    ) -> Result<MultiVenueExecutionState, IcpswapFirstPlannerError> {
-        // ICPSwap gave no usable price here. Thus a held row below its floor gets a new try.
-        self.plan_full_overflow(input, quoted_at, refusal, false).await
-    }
-
-    /// Plans the whole amount on the overflow venues.
-    /// A held row below its floor goes to recovery only when `every_venue_priced` is true, else it gets a new try.
+    /// Plans the whole amount on the overflow venues, for example when ICPSwap's final exact quote cannot be used.
+    /// A held row below its floor goes to recovery only when the ICPSwap plan was priced below the floor too.
     async fn plan_full_overflow(
         &self,
         input: &IcpswapFirstPlanInput,
         quoted_at: i64,
-        refusal: VenueAmountError,
-        every_venue_priced: bool,
+        icpswap: IcpswapEvidence,
     ) -> Result<MultiVenueExecutionState, IcpswapFirstPlannerError> {
-        let overflow = self.full_amount_overflow(input, Some(refusal)).await?;
+        let overflow = self.full_amount_overflow(input, &icpswap).await?;
         let reason = Self::overflow_reason(&overflow, |selected_venue_id| {
             MultiVenueAllocationReason::VenueUnavailable {
                 selected_venue_id,
                 unavailable_venue_ids: vec![ICPSWAP_VENUE_ID.to_string()],
             }
         });
-        if every_venue_priced {
+        if matches!(icpswap, IcpswapEvidence::BelowFloor(_)) {
             self.build_state_final(input, overflow, reason, quoted_at)
         } else {
             self.build_state(input, overflow, reason, quoted_at)
@@ -961,7 +991,7 @@ impl IcpswapFirstPlanner {
         }
 
         if safe_value == Nat::from(0u8) {
-            let overflow = self.full_amount_overflow(input, None).await?;
+            let overflow = self.full_amount_overflow(input, &IcpswapEvidence::NoSafeAmount).await?;
             let reason = Self::overflow_reason(&overflow, |venue_id| MultiVenueAllocationReason::SingleVenue {
                 venue_id,
             });
@@ -976,9 +1006,8 @@ impl IcpswapFirstPlanner {
         let icpswap = match icpswap_result {
             Ok(icpswap) => icpswap,
             Err(error) => {
-                return self
-                    .plan_full_overflow_without_icpswap(input, quoted_at, exact_quote_refusal(&error))
-                    .await;
+                let icpswap = IcpswapEvidence::Unpriced(exact_quote_rejected(&error));
+                return self.plan_full_overflow(input, quoted_at, icpswap).await;
             }
         };
         if !self.is_safe_icpswap(&icpswap) {
@@ -994,13 +1023,12 @@ impl IcpswapFirstPlanner {
                 icpswap.quote.estimated_price_impact_bps,
                 self.icpswap_limit_bps(&icpswap)
             ));
-            return self
-                .plan_full_overflow_without_icpswap(input, quoted_at, exact_quote_refusal(&error))
-                .await;
+            let icpswap = IcpswapEvidence::Unpriced(exact_quote_rejected(&error));
+            return self.plan_full_overflow(input, quoted_at, icpswap).await;
         }
 
         let mut previews = vec![icpswap];
-        previews.extend(overflow_result?);
+        previews.extend(overflow_result?.map_err(OverflowMiss::into_error)?);
 
         self.build_or_overflow(input, previews, MultiVenueAllocationReason::PriceImpactSplit, quoted_at)
             .await
@@ -1367,16 +1395,12 @@ impl IcpswapFirstPlanner {
             })
     }
 
-    // Converts selected previews into persisted legs, enforces the combined
-    // conservative edge, and validates the complete execution state.
-    // For a held row below its floor, it returns `NotInProfit`, which sends the row to recovery.
-    fn build_state_final(
+    /// Returns the combined edge of a candidate plan, after side costs, and whether it clears the floor of the row.
+    fn plan_edge(
         &self,
         input: &IcpswapFirstPlanInput,
-        previews: Vec<VenueRoutePreview>,
-        allocation_reason: MultiVenueAllocationReason,
-        quoted_at: i64,
-    ) -> Result<MultiVenueExecutionState, IcpswapFirstPlannerError> {
+        previews: &[VenueRoutePreview],
+    ) -> Result<PlanEdge, IcpswapFirstPlannerError> {
         if let Some(unpriced) = previews
             .iter()
             .find(|preview| preview.priced_side_costs.is_none() && !preview.side_costs.is_empty())
@@ -1389,8 +1413,7 @@ impl IcpswapFirstPlanner {
         let side_cost = previews
             .iter()
             .fold(Nat::from(0u8), |total, preview| total + side_cost_total(preview));
-        let market_outputs: Vec<_> = previews.iter().map(|preview| preview.market_receive.clone()).collect();
-        let legs: Vec<VenueLegState> = previews.into_iter().map(preview_to_leg).collect();
+        let legs: Vec<VenueLegState> = previews.iter().cloned().map(preview_to_leg).collect();
         let estimated_receive = sum_leg_outputs(&legs, false)?;
         let conservative_receive = sum_leg_outputs(&legs, true)?;
         // Costs paid from other balances still come out of the liquidation's result.
@@ -1403,8 +1426,41 @@ impl IcpswapFirstPlanner {
         // Every quote is still held to the oracle by `validate_venue_preview`.
         // A held row uses the same floor as other rows, because its debt is already repaid.
         let required_edge_bps = self.config.required_edge_bps(input.buy_bad_debt);
+        let clears_floor = meets_minimum_edge(&net_receive, &input.debt_repaid, required_edge_bps)?;
+        Ok(PlanEdge {
+            estimated_receive,
+            conservative_receive,
+            side_cost,
+            net_receive,
+            combined_net_edge_bps,
+            required_edge_bps,
+            clears_floor,
+        })
+    }
 
-        if !meets_minimum_edge(&net_receive, &input.debt_repaid, required_edge_bps)? {
+    // Converts selected previews into persisted legs, enforces the combined
+    // conservative edge, and validates the complete execution state.
+    // For a held row below its floor, it returns `NotInProfit`, which sends the row to recovery.
+    fn build_state_final(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        previews: Vec<VenueRoutePreview>,
+        allocation_reason: MultiVenueAllocationReason,
+        quoted_at: i64,
+    ) -> Result<MultiVenueExecutionState, IcpswapFirstPlannerError> {
+        let PlanEdge {
+            estimated_receive,
+            conservative_receive,
+            side_cost,
+            net_receive,
+            combined_net_edge_bps,
+            required_edge_bps,
+            clears_floor,
+        } = self.plan_edge(input, &previews)?;
+        let market_outputs: Vec<_> = previews.iter().map(|preview| preview.market_receive.clone()).collect();
+        let legs: Vec<VenueLegState> = previews.into_iter().map(preview_to_leg).collect();
+
+        if !clears_floor {
             warn!(
                 liq_id = %input.liquidation_id,
                 debt_repaid = %input.debt_repaid.formatted(),

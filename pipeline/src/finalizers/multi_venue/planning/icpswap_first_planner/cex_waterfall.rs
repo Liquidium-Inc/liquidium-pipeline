@@ -29,11 +29,38 @@ pub(super) fn cex_policy_order(mut venue_ids: Vec<String>) -> Vec<String> {
     venue_ids
 }
 
-/// Why one exchange did not take its share. A permanent refusal is one the
-/// amount alone decides, so a retry cannot change it.
+/// Why one exchange did not take its share.
 struct Refusal {
     reason: String,
-    permanent: bool,
+    kind: RefusalKind,
+}
+
+/// What a refusal says about a later try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalKind {
+    /// The amount is below the venue minimum. The amount alone decides this, so a retry cannot change it.
+    Minimum,
+    /// An outage, a rejected quote, a thin book or a missing price. A later try can work.
+    Transient,
+}
+
+/// Why the waterfall found no CEX route for its amount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OverflowMiss {
+    /// Every exchange that answered refused the amount as below its minimum.
+    BelowMinimum(String),
+    /// At least one exchange gave no usable answer, so a later try can find a route.
+    Inconclusive(String),
+}
+
+impl OverflowMiss {
+    /// Returns the planner error of a miss when no ICPSwap answer takes part.
+    pub(super) fn into_error(self) -> IcpswapFirstPlannerError {
+        match self {
+            OverflowMiss::BelowMinimum(summary) => IcpswapFirstPlannerError::BelowVenueMinimum(summary),
+            OverflowMiss::Inconclusive(summary) => IcpswapFirstPlannerError::NoViableRoute(summary),
+        }
+    }
 }
 
 impl IcpswapFirstPlanner {
@@ -43,11 +70,11 @@ impl IcpswapFirstPlanner {
         &self,
         input: &IcpswapFirstPlanInput,
         pay_value: Nat,
-    ) -> Result<Vec<VenueRoutePreview>, IcpswapFirstPlannerError> {
+    ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
         if self.overflow_venue_ids.is_empty() {
-            return Err(IcpswapFirstPlannerError::NoViableRoute(
+            return Ok(Err(OverflowMiss::Inconclusive(
                 "no enabled venue can accept this collateral asset".to_string(),
-            ));
+            )));
         }
         // Dust never reaches an exchange: fixed fees would make a fair quote
         // read as an oracle failure, and no exchange executes it anyway.
@@ -59,7 +86,7 @@ impl IcpswapFirstPlanner {
                 .map(|venue_id| format!("{} amount is below its minimum", venue_id.to_uppercase()))
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Err(IcpswapFirstPlannerError::BelowVenueMinimum(summary));
+            return Ok(Err(OverflowMiss::BelowMinimum(summary)));
         }
         // A venue that can never carry the pair is no second exchange: it must
         // not switch the ceiling on, and it has no quote to give.
@@ -88,7 +115,7 @@ impl IcpswapFirstPlanner {
                 VenuePreviewOutcome::Quoted(preview) if !ceiling_applies || self.is_safe_cex(&preview) => {
                     legs.push(preview);
                     if !capped {
-                        return Ok(legs);
+                        return Ok(Ok(legs));
                     }
                     // A capped slice is open too: the rest can be under the next venue's minimum.
                     open_partial = Some(slice.clone());
@@ -116,7 +143,7 @@ impl IcpswapFirstPlanner {
                     }
                     Refusal {
                         reason,
-                        permanent: false,
+                        kind: RefusalKind::Transient,
                     }
                 }
                 VenuePreviewOutcome::BelowMinimum(reason) => {
@@ -126,7 +153,7 @@ impl IcpswapFirstPlanner {
                     let Some(partial_value) = open_partial.clone() else {
                         refusals.push(Refusal {
                             reason: below,
-                            permanent: true,
+                            kind: RefusalKind::Minimum,
                         });
                         continue;
                     };
@@ -151,7 +178,7 @@ impl IcpswapFirstPlanner {
                             legs.push(preview);
                             open_partial = None;
                             if whole_slice == whole {
-                                return Ok(legs);
+                                return Ok(Ok(legs));
                             }
                             remainder = whole - whole_slice;
                             continue;
@@ -159,17 +186,17 @@ impl IcpswapFirstPlanner {
                         // The reason is kept: without it the row reports only the minimum.
                         Err(whole_refusal) => Refusal {
                             reason: format!("{below}; its quote for the whole amount failed: {}", whole_refusal.reason),
-                            permanent: whole_refusal.permanent,
+                            kind: whole_refusal.kind,
                         },
                     }
                 }
                 VenuePreviewOutcome::Unavailable(error) => Refusal {
                     reason: format!("{} unavailable ({error})", venue_id.to_uppercase()),
-                    permanent: false,
+                    kind: RefusalKind::Transient,
                 },
                 VenuePreviewOutcome::Invalid(error) => Refusal {
                     reason: format!("{} quote rejected ({error})", venue_id.to_uppercase()),
-                    permanent: false,
+                    kind: RefusalKind::Transient,
                 },
             };
             refusals.push(refusal);
@@ -186,14 +213,17 @@ impl IcpswapFirstPlanner {
             .join("; ");
         // Only an amount every exchange refused as too small is a dead end; an
         // outage or a thin book can clear by the next cycle (audit L17).
-        if legs.is_empty() && !refusals.is_empty() && refusals.iter().all(|refusal| refusal.permanent) {
-            return Err(IcpswapFirstPlannerError::BelowVenueMinimum(summary));
+        if legs.is_empty()
+            && !refusals.is_empty()
+            && refusals.iter().all(|refusal| refusal.kind == RefusalKind::Minimum)
+        {
+            return Ok(Err(OverflowMiss::BelowMinimum(summary)));
         }
-        Err(IcpswapFirstPlannerError::NoViableRoute(summary))
+        Ok(Err(OverflowMiss::Inconclusive(summary)))
     }
 
     /// The venue's quote for `whole`, when an earlier partial gives way to it,
-    /// or why the venue cannot take it. Only a minimum is a permanent refusal.
+    /// or why the venue cannot take it. Only a minimum cannot change on a later try.
     async fn whole_amount_quote(
         &self,
         input: &IcpswapFirstPlanInput,
@@ -206,7 +236,7 @@ impl IcpswapFirstPlanner {
             Ok(whole_slice) => whole_slice,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let (reason, permanent) = match self.preview_cex(input, venue_id, whole_slice.clone()).await? {
+        let (reason, kind) = match self.preview_cex(input, venue_id, whole_slice.clone()).await? {
             VenuePreviewOutcome::Quoted(preview) if !ceiling_applies || self.is_safe_cex(&preview) => {
                 return Ok(Ok((whole_slice, preview)));
             }
@@ -215,13 +245,13 @@ impl IcpswapFirstPlanner {
                     "quote impact {:.2} bps exceeds {:.2} bps",
                     preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
                 ),
-                false,
+                RefusalKind::Transient,
             ),
-            VenuePreviewOutcome::BelowMinimum(reason) => (format!("below minimum ({reason})"), true),
-            VenuePreviewOutcome::Unavailable(error) => (format!("unavailable ({error})"), false),
-            VenuePreviewOutcome::Invalid(error) => (format!("quote rejected ({error})"), false),
+            VenuePreviewOutcome::BelowMinimum(reason) => (format!("below minimum ({reason})"), RefusalKind::Minimum),
+            VenuePreviewOutcome::Unavailable(error) => (format!("unavailable ({error})"), RefusalKind::Transient),
+            VenuePreviewOutcome::Invalid(error) => (format!("quote rejected ({error})"), RefusalKind::Transient),
         };
-        Ok(Err(Refusal { reason, permanent }))
+        Ok(Err(Refusal { reason, kind }))
     }
 
     /// False only when the venue is registered and can never carry this pair, whatever the amount.
@@ -245,7 +275,7 @@ impl IcpswapFirstPlanner {
             )),
             _ => Err(Refusal {
                 reason: "RIFT order cap cannot be sized without a reference price".to_string(),
-                permanent: false,
+                kind: RefusalKind::Transient,
             }),
         }
     }
@@ -268,7 +298,7 @@ impl IcpswapFirstPlanner {
                             venue_id.to_uppercase(),
                             self.config.rift_max_order_usd
                         ),
-                        permanent: false,
+                        kind: RefusalKind::Transient,
                     });
                 }
                 let left = remainder.clone() - cap.clone();
@@ -393,7 +423,7 @@ impl IcpswapFirstPlanner {
         &self,
         input: &IcpswapFirstPlanInput,
         cex_value: Nat,
-    ) -> Result<Vec<VenueRoutePreview>, IcpswapFirstPlannerError> {
+    ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
         let Some(mexc_target_usd) = self.config.mexc_test_allocation_usd else {
             return self.ordered_overflow_previews(input, cex_value).await;
         };
@@ -428,7 +458,7 @@ impl IcpswapFirstPlanner {
         let kraken_value = cex_value.clone() - mexc_value.clone();
         let abandoned = match self.preview_safe_cex(input, MEXC_VENUE_ID, mexc_value).await {
             Ok(mexc) => match self.preview_safe_cex(input, KRAKEN_VENUE_ID, kraken_value).await {
-                Ok(kraken) => return Ok(vec![mexc, kraken]),
+                Ok(kraken) => return Ok(Ok(vec![mexc, kraken])),
                 Err(error) => format!("{KRAKEN_VENUE_ID} could not quote its remainder ({error})"),
             },
             Err(error) => format!("{MEXC_VENUE_ID} could not quote its forced ${mexc_target_usd:.2} leg ({error})"),

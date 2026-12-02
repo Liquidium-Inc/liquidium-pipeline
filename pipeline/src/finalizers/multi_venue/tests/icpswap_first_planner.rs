@@ -427,6 +427,35 @@ fn exchange_without_the_pair() -> PlannerAdapter {
     }
 }
 
+/// An ICPSwap quote within its impact cap that fails the profit floor.
+fn unprofitable_icpswap() -> PlannerAdapter {
+    let call_count = Arc::new(Mutex::new(0u32));
+    mock_adapter(ICPSWAP_VENUE_ID, Arc::new(Mutex::new(Vec::new())), move |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("u64 pay");
+        let mut count = call_count.lock().expect("count lock");
+        *count += 1;
+        let impact = if pay == TOTAL_PAY && *count > 1 {
+            50.0
+        } else {
+            pay as f64 / 900_000.0
+        };
+        Ok(preview(request, ICPSWAP_VENUE_ID, impact, 180_000_000, 180_000_000))
+    })
+}
+
+fn held_input() -> IcpswapFirstPlanInput {
+    IcpswapFirstPlanInput {
+        held_as_shares: true,
+        ..input_with_pay_token(native_icp())
+    }
+}
+
+fn mexc_below_the_floor() -> PlannerAdapter {
+    mock_adapter(MEXC_VENUE_ID, Arc::new(Mutex::new(Vec::new())), |request| {
+        Ok(preview(request, MEXC_VENUE_ID, 0.0, 180_000_000, 180_000_000))
+    })
+}
+
 // Input construction
 
 #[test]
@@ -1537,22 +1566,6 @@ async fn safe_value_zero_quotes_mexc_once_after_binary_search() {
     assert_eq!(*call_count.lock().expect("count lock"), 1);
 }
 
-/// An ICPSwap quote within its impact cap that fails the profit floor.
-fn unprofitable_icpswap() -> PlannerAdapter {
-    let call_count = Arc::new(Mutex::new(0u32));
-    mock_adapter(ICPSWAP_VENUE_ID, Arc::new(Mutex::new(Vec::new())), move |request| {
-        let pay = request.pay_amount.value.0.to_u64().expect("u64 pay");
-        let mut count = call_count.lock().expect("count lock");
-        *count += 1;
-        let impact = if pay == TOTAL_PAY && *count > 1 {
-            50.0
-        } else {
-            pay as f64 / 900_000.0
-        };
-        Ok(preview(request, ICPSWAP_VENUE_ID, impact, 180_000_000, 180_000_000))
-    })
-}
-
 /// Audit L11: a profit rejection rejects that route, not the liquidation. A
 /// profitable MEXC route under the same checks still settles the collateral.
 #[tokio::test]
@@ -1596,19 +1609,6 @@ async fn unprofitable_icpswap_and_mexc_report_both_rejections() {
         2,
         "{error}"
     );
-}
-
-fn held_input() -> IcpswapFirstPlanInput {
-    IcpswapFirstPlanInput {
-        held_as_shares: true,
-        ..input_with_pay_token(native_icp())
-    }
-}
-
-fn mexc_below_the_floor() -> PlannerAdapter {
-    mock_adapter(MEXC_VENUE_ID, Arc::new(Mutex::new(Vec::new())), |request| {
-        Ok(preview(request, MEXC_VENUE_ID, 0.0, 180_000_000, 180_000_000))
-    })
 }
 
 /// Held collateral leaves the swap path only when every venue gave a price and none was in profit.
