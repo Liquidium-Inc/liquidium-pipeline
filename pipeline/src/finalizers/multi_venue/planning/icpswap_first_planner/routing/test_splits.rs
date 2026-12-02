@@ -5,13 +5,20 @@ use tracing::warn;
 
 use super::{
     ICPSWAP_VENUE_ID, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID,
-    MEXC_VENUE_ID, ORACLE_GUARD_MIN_TEST_ALLOCATION_USD,
-    cex_waterfall::{OverflowMiss, OverflowSearch},
+    MEXC_VENUE_ID, ORACLE_GUARD_MIN_TEST_ALLOCATION_USD, cex_waterfall::OverflowSearch,
 };
 use crate::{
     finalizers::multi_venue::{VenueRoutePreview, planning::venue_registry::VenuePreviewOutcome},
     persistance::{MultiVenueAllocationReason, MultiVenueExecutionState},
 };
+
+/// The result of the forced MEXC and Kraken test split.
+enum ForcedPair {
+    /// Both legs have a quote, and their plan clears the floor.
+    Quoted(Vec<VenueRoutePreview>),
+    /// The pair is not used, with the reason. The ordered waterfall runs in its place.
+    NotUsed(String),
+}
 
 impl IcpswapFirstPlanner {
     /// Test-only deterministic split used to exercise concurrent venue status
@@ -77,10 +84,13 @@ impl IcpswapFirstPlanner {
                 self.icpswap_limit_bps(&icpswap)
             )));
         }
-        let overflow = self
+        let overflow = match self
             .forced_or_ordered_overflow_previews(input, remainder_value, std::slice::from_ref(&icpswap))
             .await?
-            .map_err(OverflowMiss::into_retry)?;
+        {
+            OverflowSearch::Legs(legs) => legs,
+            OverflowSearch::Miss(miss) => return Err(miss.into_retry()),
+        };
         let mut previews = vec![icpswap];
         previews.extend(overflow);
 
@@ -169,9 +179,9 @@ impl IcpswapFirstPlanner {
     ) -> Result<OverflowSearch, IcpswapFirstPlannerError> {
         if let Some(mexc_target_usd) = self.config.mexc_test_allocation_usd {
             match self.forced_cex_pair(input, &cex_value, prefix, mexc_target_usd).await? {
-                Ok(pair) => return Ok(Ok(pair)),
+                ForcedPair::Quoted(pair) => return Ok(OverflowSearch::Legs(pair)),
                 // Loudly, because the run does not test the split it was configured for.
-                Err(why) => warn!(
+                ForcedPair::NotUsed(why) => warn!(
                     "[multi-venue] liq_id={} forced CEX split {why}; the ordered CEX waterfall runs",
                     input.liquidation_id
                 ),
@@ -188,18 +198,20 @@ impl IcpswapFirstPlanner {
         cex_value: &Nat,
         prefix: &[VenueRoutePreview],
         mexc_target_usd: f64,
-    ) -> Result<Result<Vec<VenueRoutePreview>, String>, IcpswapFirstPlannerError> {
+    ) -> Result<ForcedPair, IcpswapFirstPlannerError> {
         // Without Kraken the MEXC test leg splits against ICPSwap, which cannot take this amount.
         if !self.venues.contains(KRAKEN_VENUE_ID) {
-            return Ok(Err("skipped: Kraken is not enabled".to_string()));
+            return Ok(ForcedPair::NotUsed("skipped: Kraken is not enabled".to_string()));
         }
         let Some(reference_price) = input.pay_reference_price_usd else {
-            return Ok(Err("skipped: no collateral reference price".to_string()));
+            return Ok(ForcedPair::NotUsed(
+                "skipped: no collateral reference price".to_string(),
+            ));
         };
         let mexc_value =
             ChainTokenAmount::from_formatted(input.total_pay.token.clone(), mexc_target_usd / reference_price).value;
         if mexc_value == 0u8 || mexc_value >= *cex_value {
-            return Ok(Err(format!(
+            return Ok(ForcedPair::NotUsed(format!(
                 "skipped: ${mexc_target_usd:.2} to MEXC leaves no Kraken remainder"
             )));
         }
@@ -211,7 +223,7 @@ impl IcpswapFirstPlanner {
         let mexc = match self.preview_safe_cex(input, MEXC_VENUE_ID, mexc_value).await {
             Ok(mexc) => mexc,
             Err(error) => {
-                return Ok(Err(format!(
+                return Ok(ForcedPair::NotUsed(format!(
                     "abandoned: {MEXC_VENUE_ID} could not quote its forced ${mexc_target_usd:.2} leg ({error})"
                 )));
             }
@@ -219,7 +231,7 @@ impl IcpswapFirstPlanner {
         let kraken = match self.preview_safe_cex(input, KRAKEN_VENUE_ID, kraken_value).await {
             Ok(kraken) => kraken,
             Err(error) => {
-                return Ok(Err(format!(
+                return Ok(ForcedPair::NotUsed(format!(
                     "abandoned: {KRAKEN_VENUE_ID} could not quote its remainder ({error})"
                 )));
             }
@@ -227,8 +239,8 @@ impl IcpswapFirstPlanner {
         // The forced pair is held to the same floor as every other plan.
         Ok(
             match self.candidate_floor_miss(input, prefix, std::slice::from_ref(&mexc), &kraken)? {
-                None => Ok(vec![mexc, kraken]),
-                Some(miss) => Err(format!("abandoned: the forced pair {miss}")),
+                None => ForcedPair::Quoted(vec![mexc, kraken]),
+                Some(miss) => ForcedPair::NotUsed(format!("abandoned: the forced pair {miss}")),
             },
         )
     }

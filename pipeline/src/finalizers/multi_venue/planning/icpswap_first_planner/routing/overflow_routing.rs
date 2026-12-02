@@ -5,7 +5,10 @@ use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 
 use super::{
     ICPSWAP_VENUE_ID, IcpswapEvidence, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError,
-    cex_waterfall::{OverflowMiss, OverflowSearch},
+    cex_waterfall::{
+        OverflowMiss,
+        OverflowSearch::{self, Legs, Miss},
+    },
     icpswap_search::IcpswapSearch,
     planner_error::{exact_quote_rejected, miss_error},
 };
@@ -89,8 +92,8 @@ impl IcpswapFirstPlanner {
             .ordered_overflow_previews(input, input.total_pay.value.clone(), &[])
             .await?
         {
-            Ok(legs) => Ok(legs),
-            Err(miss) => Err(miss_error(miss, icpswap)),
+            Legs(legs) => Ok(legs),
+            Miss(miss) => Err(miss_error(miss, icpswap)),
         }
     }
 
@@ -123,8 +126,8 @@ impl IcpswapFirstPlanner {
             .forced_or_ordered_overflow_previews(input, input.total_pay.value.clone(), &[])
             .await?
         {
-            Ok(legs) => legs,
-            Err(miss) => return Err(miss_error(miss, &IcpswapEvidence::NotCarried)),
+            Legs(legs) => legs,
+            Miss(miss) => return Err(miss_error(miss, &IcpswapEvidence::NotCarried)),
         };
         let reason = Self::overflow_reason(&overflow, |venue_id| MultiVenueAllocationReason::SingleVenue {
             venue_id,
@@ -240,17 +243,17 @@ impl IcpswapFirstPlanner {
             .final_remainder(input, &icpswap, remainder_value, overflow_result?)
             .await?
         {
-            Ok(legs) => legs,
+            Legs(legs) => legs,
             // Every split with the final ICPSwap quote is below the floor, so the whole amount goes to the exchanges.
-            Err(OverflowMiss::BelowFloor(reason)) => {
+            Miss(OverflowMiss::BelowFloor(reason)) => {
                 let icpswap =
                     IcpswapEvidence::Unpriced(format!("every split with ICPSwap is below the floor ({reason})"));
                 return self.plan_full_overflow(input, quoted_at, icpswap).await;
             }
             // A remainder below every exchange minimum says nothing about the whole amount.
             // Thus the row takes the path of a remainder that cannot be split.
-            Err(OverflowMiss::BelowMinimum(_)) => return self.plan_below_minimum_remainder(input, quoted_at).await,
-            Err(miss) => return Err(miss.into_retry()),
+            Miss(OverflowMiss::BelowMinimum(_)) => return self.plan_below_minimum_remainder(input, quoted_at).await,
+            Miss(miss) => return Err(miss.into_retry()),
         };
         let mut previews = vec![icpswap];
         previews.extend(overflow);
@@ -266,20 +269,20 @@ impl IcpswapFirstPlanner {
         input: &IcpswapFirstPlanInput,
         icpswap: &VenueRoutePreview,
         remainder_value: Nat,
-        first: Result<Vec<VenueRoutePreview>, OverflowMiss>,
+        first: OverflowSearch,
     ) -> Result<OverflowSearch, IcpswapFirstPlannerError> {
         let final_prefix = std::slice::from_ref(icpswap);
         match first {
-            Ok(legs) => {
+            Legs(legs) => {
                 let previews: Vec<VenueRoutePreview> = final_prefix.iter().chain(&legs).cloned().collect();
                 if self.floor_miss(input, &previews)?.is_none() {
-                    return Ok(Ok(legs));
+                    return Ok(Legs(legs));
                 }
             }
             // Rechecks priced routes against the final prefix even when another venue was unavailable.
-            Err(OverflowMiss::BelowFloor(_) | OverflowMiss::Inconclusive(_)) => {}
+            Miss(OverflowMiss::BelowFloor(_) | OverflowMiss::Inconclusive(_)) => {}
             // Keeps minimum refusals because they do not depend on ICPSwap's quote.
-            Err(miss @ OverflowMiss::BelowMinimum(_)) => return Ok(Err(miss)),
+            Miss(miss @ OverflowMiss::BelowMinimum(_)) => return Ok(Miss(miss)),
         }
         self.ordered_overflow_previews(input, remainder_value, final_prefix)
             .await

@@ -2,8 +2,21 @@
 use super::IcpswapFirstPlannerError;
 use crate::finalizers::multi_venue::VenueRoutePreview;
 
-/// The CEX legs of a plan, or why the exchanges found no route for the amount.
-pub(super) type OverflowSearch = Result<Vec<VenueRoutePreview>, OverflowMiss>;
+/// What the search of the exchanges found for one amount.
+pub(super) enum OverflowSearch {
+    /// The CEX legs of a plan that takes the whole amount and clears the floor.
+    Legs(Vec<VenueRoutePreview>),
+    /// No route, with the reason.
+    Miss(OverflowMiss),
+}
+
+/// One venue's answer when it is asked for a whole amount.
+pub(super) enum VenueAnswer<T> {
+    /// The venue takes the amount, with what it quoted.
+    Taken(T),
+    /// The venue does not take the amount, with the reason.
+    Refused(Refusal),
+}
 
 /// Why one exchange did not take its share.
 pub(super) struct Refusal {

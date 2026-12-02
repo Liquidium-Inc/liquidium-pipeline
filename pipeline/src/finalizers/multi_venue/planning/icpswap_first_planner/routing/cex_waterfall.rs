@@ -6,6 +6,10 @@ use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 use tracing::info;
 
 pub(super) use super::overflow_refusals::{OverflowMiss, OverflowSearch};
+use super::overflow_refusals::{
+    OverflowSearch::{Legs, Miss},
+    VenueAnswer::{self, Refused, Taken},
+};
 use super::{
     IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID, MEXC_VENUE_ID,
     RIFT_VENUE_ID,
@@ -119,7 +123,7 @@ impl IcpswapFirstPlanner {
         prefix: &[VenueRoutePreview],
     ) -> Result<OverflowSearch, IcpswapFirstPlannerError> {
         if self.overflow_venue_ids.is_empty() {
-            return Ok(Err(OverflowMiss::Inconclusive(
+            return Ok(Miss(OverflowMiss::Inconclusive(
                 "no enabled venue can accept this collateral asset".to_string(),
             )));
         }
@@ -133,7 +137,7 @@ impl IcpswapFirstPlanner {
                 .map(|venue_id| format!("{} amount is below its minimum", venue_id.to_uppercase()))
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Ok(Err(OverflowMiss::BelowMinimum(summary)));
+            return Ok(Miss(OverflowMiss::BelowMinimum(summary)));
         }
         // A venue that can never carry the pair is no second exchange: it must
         // not switch the ceiling on, and it has no quote to give.
@@ -151,7 +155,7 @@ impl IcpswapFirstPlanner {
                 .walk_venue(input, &mut walk, venue_id, is_last, ceiling_applies)
                 .await?;
             if let Step::Done(legs) = step {
-                return Ok(Ok(legs));
+                return Ok(Legs(legs));
             }
         }
         // Second pass: a venue that answered only for a part is asked alone for the whole amount.
@@ -161,13 +165,13 @@ impl IcpswapFirstPlanner {
                 continue;
             }
             match self.quote_alone(input, venue_id, &walk, ceiling_applies).await? {
-                Ok(preview) => return Ok(Ok(vec![preview])),
-                Err(refusal) => walk.refuse(venue_id, refusal, true),
+                Taken(preview) => return Ok(Legs(vec![preview])),
+                Refused(refusal) => walk.refuse(venue_id, refusal, true),
             }
         }
         // Only an amount every exchange refused as too small is a dead end; an
         // outage, a thin book or a price can clear by the next cycle (audit L17).
-        Ok(Err(walk.into_miss(&absent)))
+        Ok(Miss(walk.into_miss(&absent)))
     }
 
     /// Asks one venue for its slice of the remainder, and applies its answer to the walk.
@@ -288,9 +292,9 @@ impl IcpswapFirstPlanner {
             .whole_amount_quote(input, venue_id, is_last, &joined, ceiling_applies)
             .await?
         {
-            Ok(quoted) => quoted,
+            Taken(quoted) => quoted,
             // The reason is kept: without it the row reports only the minimum.
-            Err(joined_refusal) => {
+            Refused(joined_refusal) => {
                 let refusal = Refusal {
                     reason: format!(
                         "{below}; its quote for the whole amount failed: {}",
@@ -347,21 +351,21 @@ impl IcpswapFirstPlanner {
         is_last: bool,
         whole: &Nat,
         ceiling_applies: bool,
-    ) -> Result<Result<(Nat, VenueRoutePreview), Refusal>, IcpswapFirstPlannerError> {
+    ) -> Result<VenueAnswer<(Nat, VenueRoutePreview)>, IcpswapFirstPlannerError> {
         let whole_slice = match self.venue_slice(input, venue_id, is_last, whole) {
             Ok(whole_slice) => whole_slice,
-            Err(refusal) => return Ok(Err(refusal)),
+            Err(refusal) => return Ok(Refused(refusal)),
         };
         let (reason, kind) = match self
             .cex_quote(input, venue_id, whole_slice.clone(), ceiling_applies)
             .await?
         {
-            CexQuote::Safe(preview) => return Ok(Ok((whole_slice, preview))),
+            CexQuote::Safe(preview) => return Ok(Taken((whole_slice, preview))),
             CexQuote::OverCeiling(preview) => (self.over_ceiling_text(&preview), RefusalKind::Transient),
             CexQuote::BelowMinimum(reason) => (format!("below minimum ({reason})"), RefusalKind::Minimum),
             CexQuote::Failed(why) => (why, RefusalKind::Transient),
         };
-        Ok(Err(Refusal { reason, kind }))
+        Ok(Refused(Refusal { reason, kind }))
     }
 
     /// Quotes one venue alone for the whole amount, after the walk found no candidate.
@@ -372,11 +376,11 @@ impl IcpswapFirstPlanner {
         venue_id: &str,
         walk: &Walk<'_>,
         ceiling_applies: bool,
-    ) -> Result<Result<VenueRoutePreview, Refusal>, IcpswapFirstPlannerError> {
+    ) -> Result<VenueAnswer<VenueRoutePreview>, IcpswapFirstPlannerError> {
         // A slice below the whole amount is the order cap. The cap still gives way to a dust leftover.
         match self.venue_slice(input, venue_id, false, &walk.whole) {
-            Err(refusal) => return Ok(Err(refusal)),
-            Ok(slice) if slice != walk.whole => return Ok(Err(self.order_cap_refusal(venue_id))),
+            Err(refusal) => return Ok(Refused(refusal)),
+            Ok(slice) if slice != walk.whole => return Ok(Refused(self.order_cap_refusal(venue_id))),
             Ok(_) => {}
         }
         let (reason, kind) = match self
@@ -384,7 +388,7 @@ impl IcpswapFirstPlanner {
             .await?
         {
             CexQuote::Safe(preview) => match self.candidate_floor_miss(input, walk.prefix, &[], &preview)? {
-                None => return Ok(Ok(preview)),
+                None => return Ok(Taken(preview)),
                 Some(miss) => (format!("alone for the whole amount: {miss}"), RefusalKind::BelowFloor),
             },
             // A quote over the ceiling that also misses the floor cannot help, so it counts as a floor miss.
@@ -398,6 +402,6 @@ impl IcpswapFirstPlanner {
             CexQuote::BelowMinimum(reason) => (format!("amount below minimum ({reason})"), RefusalKind::Minimum),
             CexQuote::Failed(why) => (why, RefusalKind::Transient),
         };
-        Ok(Err(Refusal::of(venue_id, reason, kind)))
+        Ok(Refused(Refusal::of(venue_id, reason, kind)))
     }
 }
