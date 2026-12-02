@@ -377,6 +377,7 @@ mod tests {
         OpenWithdraw::Submitting {
             amount: Nat::from(40_000u64),
             shares_before: Nat::from(777u64),
+            expiry_timestamp: Some(61),
             after_index: 5,
             at: 1,
         }

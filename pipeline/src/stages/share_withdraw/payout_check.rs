@@ -75,15 +75,16 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         self.save(entry).await
     }
 
-    /// Parks a withdraw with an unknown outcome when the share count changed, and clears it when the count is the same
-    /// after the request expired. Interest does not change the count, and the canister refuses an expired request.
+    /// Clears an unknown withdraw when a read that started after its expiry finds the same share count.
+    /// Parks the row when the count changed, or when the intent has no expiry.
     pub(super) async fn resolve_unknown_withdraw(
         &self,
         entry: &mut HeldRow,
         amount: Nat,
         shares_before: Nat,
-        at: i64,
+        expiry_timestamp: Option<u64>,
     ) -> Result<(), String> {
+        let read_started_at = now_ts().max(0) as u64;
         let position = self
             .positions
             .position(entry.holding.profile, entry.holding.pool)
@@ -96,8 +97,18 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             );
             return self.park(entry, "withdraw", note).await;
         }
-        // Before its expiry, the request can still run, so an equal count proves nothing yet.
-        if now_ts() - at <= WITHDRAW_EXPIRY_SECS + CLOCK_MARGIN_SECS {
+        let Some(expiry_timestamp) = expiry_timestamp else {
+            return self
+                .park(
+                    entry,
+                    "withdraw",
+                    "the unknown withdraw has no saved signed expiry; its outcome needs operator reconciliation"
+                        .to_string(),
+                )
+                .await;
+        };
+        // Keeps an unchanged read that began too early, even when its reply arrived after the deadline.
+        if read_started_at <= expiry_timestamp.saturating_add(CLOCK_MARGIN_SECS as u64) {
             return Ok(());
         }
         entry.holding.open = None;

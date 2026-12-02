@@ -185,9 +185,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             Some(OpenWithdraw::Submitting {
                 amount,
                 shares_before,
-                at,
+                expiry_timestamp,
                 ..
-            }) => self.resolve_unknown_withdraw(entry, amount, shares_before, at).await,
+            }) => {
+                self.resolve_unknown_withdraw(entry, amount, shares_before, expiry_timestamp)
+                    .await
+            }
             None if pools.busy.contains(&pool) => Ok(()),
             None => {
                 let started = self.start_withdraw(entry, pools.only_row(pool)).await;

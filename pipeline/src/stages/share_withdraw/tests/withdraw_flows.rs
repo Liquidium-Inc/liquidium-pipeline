@@ -24,6 +24,20 @@ fn failing_lookup() -> MockSharePositions {
     positions
 }
 
+/// Stores an unknown withdraw with its signed expiry and the original start time.
+async fn with_submitting_withdraw(fixture: &Fixture, expiry_timestamp: Option<u64>, at: i64) {
+    let (mut row, mut wrapper) = fixture.row("7").await;
+    wrapper.share_holding.as_mut().unwrap().open = Some(OpenWithdraw::Submitting {
+        amount: Nat::from(SEIZED),
+        shares_before: Nat::from(SHARES),
+        expiry_timestamp,
+        after_index: 500,
+        at,
+    });
+    encode_meta(&mut row, &wrapper).unwrap();
+    fixture.wal.upsert_result(row).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_held_row_is_withdrawn_and_enqueued_with_the_arrived_amount() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
@@ -99,7 +113,7 @@ async fn a_rejected_withdraw_is_tried_again_later() {
     positions
         .expect_withdraw()
         .times(1)
-        .returning(|_, _, _, _| Err(WithdrawFailure::NotExecuted("canister trapped".to_string())));
+        .returning(|_, _, _, _, _| Err(WithdrawFailure::NotExecuted("canister trapped".to_string())));
     fixture.tick(positions).await;
 
     let holding = fixture.holding("7").await;
@@ -122,7 +136,7 @@ async fn a_refusal_that_can_pass_waits_and_another_one_goes_to_an_operator() {
     positions
         .expect_withdraw()
         .times(1)
-        .returning(|_, _, _, _| Err(WithdrawFailure::Refused(ProtocolError::PoolFrozen)));
+        .returning(|_, _, _, _, _| Err(WithdrawFailure::Refused(ProtocolError::PoolFrozen)));
     fixture.tick(positions).await;
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
     assert_eq!(fixture.holding("7").await.open, None);
@@ -132,7 +146,7 @@ async fn a_refusal_that_can_pass_waits_and_another_one_goes_to_an_operator() {
     positions
         .expect_withdraw()
         .times(1)
-        .returning(|_, _, _, _| Err(WithdrawFailure::Refused(ProtocolError::InvalidTargetPrincipal)));
+        .returning(|_, _, _, _, _| Err(WithdrawFailure::Refused(ProtocolError::InvalidTargetPrincipal)));
     fixture.tick(positions).await;
     let (row, _) = fixture.row("7").await;
     assert_eq!(row.status, ResultStatus::OperatorRequired);
@@ -205,7 +219,7 @@ async fn an_unknown_outcome_is_retried_only_with_proof_that_the_call_did_not_run
     positions
         .expect_withdraw()
         .times(1)
-        .returning(|_, _, _, _| Err(WithdrawFailure::Ambiguous("timeout".to_string())));
+        .returning(|_, _, _, _, _| Err(WithdrawFailure::Ambiguous("timeout".to_string())));
     fixture.tick(positions).await;
     assert!(matches!(
         fixture.holding("7").await.open,
@@ -237,6 +251,113 @@ async fn an_unknown_outcome_is_retried_only_with_proof_that_the_call_did_not_run
     assert_eq!(fixture.holding("7").await.open, None);
 }
 
+/// Sends the exact expiry already stored in the durable intent, even when the reply is lost.
+#[tokio::test]
+async fn the_signed_expiry_is_saved_before_the_withdraw_call() {
+    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
+    let wal = fixture.wal.clone();
+    let mut positions = liquid_pool(1_000_000, SEIZED);
+    positions
+        .expect_withdraw()
+        .times(1)
+        .returning(move |_, _, _, _, expiry| {
+            let rows = wal.list_recent(10).unwrap();
+            let wrapper = decode_receipt_wrapper(&rows[0]).unwrap().unwrap();
+            let Some(OpenWithdraw::Submitting { expiry_timestamp, .. }) = wrapper.share_holding.unwrap().open else {
+                panic!("the intent must be durable before submission");
+            };
+            assert_eq!(expiry_timestamp, Some(expiry));
+            assert!(expiry > now_ts() as u64);
+            Err(WithdrawFailure::Ambiguous("reply lost".to_string()))
+        });
+
+    fixture.tick(positions).await;
+
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Submitting {
+            expiry_timestamp: Some(_),
+            ..
+        })
+    ));
+}
+
+/// Keeps the row and its pool locked when the saved start is old but the signed request is still valid.
+#[tokio::test]
+async fn an_old_start_does_not_expire_a_newer_signed_request() {
+    let fixture = Fixture::with_rows(vec![
+        held_record("7", SEIZED, 100, true),
+        held_record("8", SEIZED, 200, true),
+    ])
+    .await;
+    with_submitting_withdraw(&fixture, Some((now_ts() + 30) as u64), now_ts() - 181).await;
+    let mut positions = MockSharePositions::new();
+    positions
+        .expect_position()
+        .times(1)
+        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+    positions.expect_withdraw().times(0);
+
+    fixture.tick(positions).await;
+
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Submitting { .. })
+    ));
+    assert!(fixture.holding("8").await.open.is_none());
+}
+
+/// Keeps an unchanged read that began before the deadline, then clears the intent after a fresh read.
+#[tokio::test]
+async fn an_unchanged_reply_after_the_deadline_does_not_make_an_early_read_safe() {
+    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
+    let deadline = now_ts() + 2;
+    with_submitting_withdraw(&fixture, Some((deadline - CLOCK_MARGIN_SECS) as u64), now_ts() - 181).await;
+    let mut early = MockSharePositions::new();
+    early.expect_position().times(1).returning(move |_, _| {
+        assert!(now_ts() <= deadline, "the position read must start before the deadline");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(now_ts() > deadline, "the reply must arrive after the deadline");
+        Ok(position(SEIZED, SHARES))
+    });
+    early.expect_withdraw().times(0);
+
+    fixture.tick(early).await;
+
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Submitting { .. })
+    ));
+    let mut fresh = MockSharePositions::new();
+    fresh
+        .expect_position()
+        .times(1)
+        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+    fresh.expect_withdraw().times(0);
+    fixture.tick(fresh).await;
+    assert!(fixture.holding("7").await.open.is_none());
+}
+
+/// Parks a legacy intent without guessing its signed expiry, and keeps its open withdraw.
+#[tokio::test]
+async fn an_unknown_withdraw_without_a_saved_expiry_needs_an_operator() {
+    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
+    with_submitting_withdraw(&fixture, None, now_ts() - 8 * 86_400).await;
+    let mut positions = MockSharePositions::new();
+    positions
+        .expect_position()
+        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+    positions.expect_withdraw().times(0);
+
+    fixture.tick(positions).await;
+
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::OperatorRequired);
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Submitting { .. })
+    ));
+}
+
 #[tokio::test]
 async fn an_unknown_outcome_with_a_smaller_position_goes_to_an_operator() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
@@ -244,7 +365,7 @@ async fn an_unknown_outcome_with_a_smaller_position_goes_to_an_operator() {
     positions
         .expect_withdraw()
         .times(1)
-        .returning(|_, _, _, _| Err(WithdrawFailure::Ambiguous("timeout".to_string())));
+        .returning(|_, _, _, _, _| Err(WithdrawFailure::Ambiguous("timeout".to_string())));
     fixture.tick(positions).await;
 
     let mut emptied = MockSharePositions::new();
@@ -264,7 +385,7 @@ async fn interest_does_not_hide_a_withdraw_that_ran() {
     positions
         .expect_withdraw()
         .times(1)
-        .returning(|_, _, _, _| Err(WithdrawFailure::Ambiguous("timeout".to_string())));
+        .returning(|_, _, _, _, _| Err(WithdrawFailure::Ambiguous("timeout".to_string())));
     fixture.tick(positions).await;
 
     let mut grown = MockSharePositions::new();
@@ -340,7 +461,7 @@ async fn a_row_without_a_swap_withdraws_to_the_main_account() {
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
     let mut positions = liquid_pool(1_000_000, SEIZED);
-    positions.expect_withdraw().returning(move |_, _, _, destination| {
+    positions.expect_withdraw().returning(move |_, _, _, destination, _| {
         assert_eq!(destination, liquidator());
         seen.fetch_add(1, Ordering::SeqCst);
         Ok(WithdrawAccepted {

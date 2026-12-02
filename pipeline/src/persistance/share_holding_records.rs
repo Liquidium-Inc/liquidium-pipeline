@@ -11,8 +11,12 @@ pub enum OpenWithdraw {
     Submitting {
         /// The amount that the call asks for.
         amount: Nat,
-        /// The share count of the position before the call. The same count later proves that the call did not run.
+        /// The share count of the position before the call.
+        /// The same count after the expiry proves that the call did not run.
         shares_before: Nat,
+        /// The expiry of the signed request, in Unix seconds. None for an intent saved before this field.
+        #[serde(default)]
+        expiry_timestamp: Option<u64>,
         after_index: u64,
         at: i64,
     },
@@ -120,6 +124,28 @@ mod tests {
             json.as_object_mut().unwrap().remove(field);
         }
         assert_eq!(serde_json::from_value::<ShareHolding>(json).unwrap(), holding);
+    }
+
+    /// Reads an older pending withdraw without inventing a signed expiry.
+    #[test]
+    fn a_submitting_withdraw_saved_without_its_expiry_still_reads() {
+        let pending = OpenWithdraw::Submitting {
+            amount: Nat::from(5u8),
+            shares_before: Nat::from(7u8),
+            expiry_timestamp: Some(60),
+            after_index: 3,
+            at: 0,
+        };
+        let mut json = serde_json::to_value(pending).unwrap();
+        json["Submitting"].as_object_mut().unwrap().remove("expiry_timestamp");
+        let pending: OpenWithdraw = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            pending,
+            OpenWithdraw::Submitting {
+                expiry_timestamp: None,
+                ..
+            }
+        ));
     }
 
     /// A row from before the share payout has no request flag and no result field.

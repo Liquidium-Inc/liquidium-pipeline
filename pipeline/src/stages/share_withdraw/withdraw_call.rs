@@ -7,6 +7,7 @@ use crate::liquidation::share_position_adapter::SharePosition;
 struct SavedIntent {
     amount: Nat,
     destination: Principal,
+    expiry_timestamp: u64,
     /// The newest ledger transaction of the destination before the call.
     after_index: u64,
     at: i64,
@@ -69,9 +70,11 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         let destination = self.destination(entry);
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
         let after_index = self.positions.newest_index(token, destination).await?;
+        let expiry_timestamp = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
         entry.holding.open = Some(OpenWithdraw::Submitting {
             amount: amount.clone(),
             shares_before,
+            expiry_timestamp: Some(expiry_timestamp),
             after_index,
             at,
         });
@@ -79,6 +82,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         Ok(SavedIntent {
             amount,
             destination,
+            expiry_timestamp,
             after_index,
             at,
         })
@@ -93,6 +97,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 entry.holding.pool,
                 intent.amount.clone(),
                 intent.destination,
+                intent.expiry_timestamp,
             )
             .await;
         match call {

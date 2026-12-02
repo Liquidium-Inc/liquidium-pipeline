@@ -13,7 +13,6 @@ use liquidium_pipeline_core::types::protocol_types::{
 };
 
 use crate::liquidation::ledger_party_utils::{has_nonzero_subaccount, is_default_account, is_owned_by};
-use crate::utils::now_ts;
 
 /// How many of the newest transactions of the destination one arrival check reads.
 const ARRIVAL_SCAN_DEPTH: u64 = 100;
@@ -70,13 +69,15 @@ pub trait SharePositions: Send + Sync {
     async fn available_liquidity(&self, pool: Principal) -> Result<Nat, String>;
     /// Returns the supply position, or zeros when there is none.
     async fn position(&self, profile: Principal, pool: Principal) -> Result<SharePosition, String>;
-    /// Withdraws `amount` to `destination`. The canister pays at most the whole position.
+    /// Withdraws `amount` to `destination` with the exact saved expiry in Unix seconds.
+    /// The canister pays at most the whole position.
     async fn withdraw(
         &self,
         profile: Principal,
         pool: Principal,
         amount: Nat,
         destination: Principal,
+        expiry_timestamp: u64,
     ) -> Result<WithdrawAccepted, WithdrawFailure>;
     /// Returns the index of the newest transaction of `destination` on the token's ledger, or 0 when it has none.
     async fn newest_index(&self, token: ChainToken, destination: Principal) -> Result<u64, String>;
@@ -170,10 +171,11 @@ impl<A: PipelineAgent> SharePositions for LendingSharePositions<A> {
         pool: Principal,
         amount: Nat,
         destination: Principal,
+        expiry_timestamp: u64,
     ) -> Result<WithdrawAccepted, WithdrawFailure> {
         let request = SignedLendingWithdraw {
             data: LendingWithdrawRequest {
-                expiry_timestamp: (now_ts() + WITHDRAW_EXPIRY_SECS) as u64,
+                expiry_timestamp,
                 account: WithdrawDestination::Native(destination),
                 pool_id: pool,
                 amount,
@@ -239,6 +241,8 @@ mod tests {
     use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 
     use crate::liquidation::ledger_party_utils::default_account_id_hex;
+
+    const SIGNED_EXPIRY: u64 = 1_800_000_000;
 
     fn p(text: &str) -> Principal {
         Principal::from_text(text).unwrap()
@@ -376,6 +380,7 @@ mod tests {
                 query().pool,
                 Nat::from(1u8),
                 query().destination,
+                SIGNED_EXPIRY,
             )
             .await
             .unwrap_err();
@@ -394,6 +399,7 @@ mod tests {
                 query().pool,
                 Nat::from(1u8),
                 query().destination,
+                SIGNED_EXPIRY,
             )
             .await
             .unwrap_err();
@@ -409,6 +415,7 @@ mod tests {
             assert_eq!(profile, Principal::management_canister());
             assert_eq!(request.data.account, WithdrawDestination::Native(query().destination));
             assert_eq!(request.data.amount, Nat::from(0u8));
+            assert_eq!(request.data.expiry_timestamp, SIGNED_EXPIRY);
             assert_eq!(
                 request.signature_info,
                 LendingSignature::IcpCaller(IcpCallerAuth {
@@ -428,6 +435,7 @@ mod tests {
                 query().pool,
                 Nat::from(0u8),
                 query().destination,
+                SIGNED_EXPIRY,
             )
             .await
             .unwrap();
@@ -448,6 +456,7 @@ mod tests {
                 query().pool,
                 Nat::from(1u8),
                 query().destination,
+                SIGNED_EXPIRY,
             )
             .await
             .unwrap_err();

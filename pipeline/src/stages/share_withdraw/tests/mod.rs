@@ -159,7 +159,15 @@ impl Fixture {
     async fn age_open_withdraw(&self, id: &str, secs: i64) {
         let (mut row, mut wrapper) = self.row(id).await;
         match wrapper.share_holding.as_mut().unwrap().open.as_mut().unwrap() {
-            OpenWithdraw::Submitting { at, .. } | OpenWithdraw::Accepted { at, .. } => *at -= secs,
+            OpenWithdraw::Submitting {
+                at, expiry_timestamp, ..
+            } => {
+                *at -= secs;
+                if let Some(expiry) = expiry_timestamp {
+                    *expiry = expiry.saturating_sub(secs as u64);
+                }
+            }
+            OpenWithdraw::Accepted { at, .. } => *at -= secs,
         }
         encode_meta(&mut row, &wrapper).unwrap();
         self.wal.upsert_result(row).await.unwrap();
@@ -193,7 +201,7 @@ fn accept(positions: &mut MockSharePositions, expected_ask: u64, amount: u64, ou
     positions
         .expect_withdraw()
         .times(1)
-        .returning(move |profile, withdraw_pool, ask, destination| {
+        .returning(move |profile, withdraw_pool, ask, destination, _| {
             assert_eq!(profile, liquidator());
             assert_eq!(withdraw_pool, pool());
             assert_eq!(ask, Nat::from(expected_ask));
