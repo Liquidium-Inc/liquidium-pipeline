@@ -5,7 +5,7 @@ use tracing::warn;
 
 use super::{
     ICPSWAP_VENUE_ID, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, MEXC_VENUE_ID,
-    ORACLE_GUARD_MIN_TEST_ALLOCATION_USD, cex_waterfall::OverflowMiss,
+    ORACLE_GUARD_MIN_TEST_ALLOCATION_USD, cex_waterfall::OverflowMiss, plan_build::HeldBelowFloor,
 };
 use crate::persistance::{MultiVenueAllocationReason, MultiVenueExecutionState};
 
@@ -77,7 +77,13 @@ impl IcpswapFirstPlanner {
         let mut previews = vec![icpswap];
         previews.extend(overflow_result?.map_err(OverflowMiss::into_error)?);
 
-        self.build_state(input, previews, MultiVenueAllocationReason::PriceImpactSplit, quoted_at)
+        self.build_state(
+            input,
+            previews,
+            MultiVenueAllocationReason::PriceImpactSplit,
+            quoted_at,
+            HeldBelowFloor::Retry,
+        )
     }
 
     /// Test-only split without Kraken: MEXC takes the fixed USD amount and
@@ -127,6 +133,7 @@ impl IcpswapFirstPlanner {
                 vec![icpswap, mexc],
                 MultiVenueAllocationReason::PriceImpactSplit,
                 quoted_at,
+                HeldBelowFloor::Retry,
             ) {
                 Ok(state) => return Some(state),
                 Err(error) => format!("the split plan was rejected ({error})"),

@@ -7,6 +7,7 @@ use super::{
     ICPSWAP_VENUE_ID, IcpswapEvidence, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError,
     cex_waterfall::OverflowMiss,
     icpswap_search::IcpswapSearch,
+    plan_build::HeldBelowFloor,
     planner_error::{exact_quote_rejected, miss_error},
 };
 use crate::{
@@ -72,7 +73,7 @@ impl IcpswapFirstPlanner {
                 selected_venue_id,
             }
         });
-        self.build_state(input, overflow, reason, quoted_at)
+        self.build_state(input, overflow, reason, quoted_at, HeldBelowFloor::Retry)
     }
 
     // Runs the complete allocation down the CEX waterfall; `icpswap` says why ICPSwap took no part.
@@ -144,7 +145,7 @@ impl IcpswapFirstPlanner {
             venue_id,
         });
         // The waterfall checked the floor of a held row, so only `miss_error` sends a row to recovery.
-        self.build_state(input, overflow, reason, quoted_at)
+        self.build_state(input, overflow, reason, quoted_at, HeldBelowFloor::Retry)
     }
 
     /// Builds the plan from a candidate that includes ICPSwap. If its profit or
@@ -158,12 +159,12 @@ impl IcpswapFirstPlanner {
         quoted_at: i64,
     ) -> Result<MultiVenueExecutionState, IcpswapFirstPlannerError> {
         let has_overflow = !self.overflow_venue_ids.is_empty();
-        let (rejected, first_not_in_profit) = match self.build_state_final(input, previews, allocation_reason, quoted_at)
-        {
-            Err(IcpswapFirstPlannerError::NoViableRoute(reason)) if has_overflow => (reason, false),
-            Err(IcpswapFirstPlannerError::NotInProfit(reason)) if has_overflow => (reason, true),
-            built => return built,
-        };
+        let (rejected, first_not_in_profit) =
+            match self.build_state(input, previews, allocation_reason, quoted_at, HeldBelowFloor::Recover) {
+                Err(IcpswapFirstPlannerError::NoViableRoute(reason)) if has_overflow => (reason, false),
+                Err(IcpswapFirstPlannerError::NotInProfit(reason)) if has_overflow => (reason, true),
+                built => return built,
+            };
         let refusal = exact_quote_rejected(&IcpswapFirstPlannerError::NoViableRoute(rejected.clone()));
         // Held collateral goes to recovery only when both plans have a price and neither is in profit.
         // If the first plan failed for another reason, a new try can still find a route.
@@ -201,7 +202,7 @@ impl IcpswapFirstPlanner {
             }
         });
         // The waterfall checked the floor of a held row, so this build does not send a row to recovery.
-        self.build_state(input, overflow, reason, quoted_at)
+        self.build_state(input, overflow, reason, quoted_at, HeldBelowFloor::Retry)
     }
 
     // Finds the largest safe ICPSwap leg, then either sends the remainder to
@@ -235,7 +236,7 @@ impl IcpswapFirstPlanner {
                 let reason = Self::overflow_reason(&overflow, |venue_id| MultiVenueAllocationReason::SingleVenue {
                     venue_id,
                 });
-                return self.build_state(input, overflow, reason, quoted_at);
+                return self.build_state(input, overflow, reason, quoted_at, HeldBelowFloor::Retry);
             }
         };
 
