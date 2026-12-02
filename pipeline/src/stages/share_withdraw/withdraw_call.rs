@@ -16,15 +16,16 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             remaining: entry.holding.remaining(),
             min_withdraw: Self::min_withdraw(entry),
             liquidity,
-            deposited: position.native.clone(),
+            position_value: position.native.clone(),
             only_row,
         });
         let amount = match step {
             WithdrawStep::Release => return self.release(entry).await,
             WithdrawStep::Wait(reason) => return self.wait(entry, reason, RETRY_SECS).await,
-            WithdrawStep::ParkEmptyPosition => {
+            WithdrawStep::ParkShortPosition => {
                 let note = format!(
-                    "the position is empty, but the row still expects {}",
+                    "the position holds {}, not more than the least withdraw, but the row still expects {}",
+                    Self::shown(entry, &position.native),
                     Self::shown(entry, &entry.holding.remaining())
                 );
                 return self.park(entry, "withdraw", note).await;

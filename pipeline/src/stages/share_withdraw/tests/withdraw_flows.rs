@@ -1,6 +1,29 @@
 //! Flow tests of the withdraw step on a real SQLite store.
 use super::*;
 
+/// Stores row 7 with an accepted withdraw that started `age_secs` ago.
+async fn with_accepted_withdraw(fixture: &Fixture, age_secs: i64) {
+    let (mut row, mut wrapper) = fixture.row("7").await;
+    let holding = wrapper.share_holding.as_mut().unwrap();
+    holding.withdrawn = Nat::from(SEIZED);
+    holding.open = Some(OpenWithdraw::Accepted {
+        outflow_id: "withdraw_1".to_string(),
+        amount: Nat::from(SEIZED),
+        after_index: 500,
+        at: now_ts() - age_secs,
+    });
+    encode_meta(&mut row, &wrapper).unwrap();
+    fixture.wal.upsert_result(row).await.unwrap();
+}
+
+fn failing_lookup() -> MockSharePositions {
+    let mut positions = MockSharePositions::new();
+    positions
+        .expect_arrived()
+        .returning(|_| Err("ledger index unreachable".to_string()));
+    positions
+}
+
 #[tokio::test]
 async fn a_held_row_is_withdrawn_and_enqueued_with_the_arrived_amount() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
@@ -315,23 +338,62 @@ async fn a_row_without_a_swap_withdraws_to_the_main_account() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// One row for each case of the payout check: the lookup finds nothing or fails, before or after an hour.
+/// An old withdraw goes to an operator in both cases, and the withdraw always stays open.
 #[tokio::test]
-async fn a_payout_that_never_shows_goes_to_an_operator() {
-    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
+async fn the_payout_check_waits_an_hour_for_a_missing_or_unreadable_payout() {
+    let old = PAYOUT_PARK_SECS + 1;
+    #[rustfmt::skip]
+    let cases = [
+        // (name, lookup fails, age in seconds, status, text of the operator note)
+        ("absent, young", false, 60, ResultStatus::HeldAsShares, None),
+        ("absent, old", false, old, ResultStatus::OperatorRequired, Some("withdraw_1")),
+        ("lookup fails, young", true, 60, ResultStatus::HeldAsShares, None),
+        ("lookup fails, old", true, old, ResultStatus::OperatorRequired, Some("ledger index unreachable")),
+    ];
+    for (name, lookup_fails, age, status, note) in cases {
+        let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
+        with_accepted_withdraw(&fixture, age).await;
+
+        fixture
+            .tick(if lookup_fails { failing_lookup() } else { payout(None) })
+            .await;
+
+        let (row, wrapper) = fixture.row("7").await;
+        assert_eq!(row.status, status, "{name}");
+        if let Some(text) = note {
+            let error = row.last_error.unwrap_or_default();
+            assert!(error.contains(text), "{name}: {error}");
+        }
+        assert!(
+            matches!(wrapper.share_holding.unwrap().open, Some(OpenWithdraw::Accepted { .. })),
+            "{name}: the withdraw stays open"
+        );
+    }
+}
+
+/// The older row waits out a retry. A newer row of the same pool withdraws in that tick.
+#[tokio::test]
+async fn a_row_that_waits_leaves_the_pool_to_the_next_row() {
+    let fixture = Fixture::with_rows(vec![
+        held_record("7", SEIZED, 100, true),
+        held_record("8", SEIZED, 200, true),
+    ])
+    .await;
     let (mut row, mut wrapper) = fixture.row("7").await;
-    let holding = wrapper.share_holding.as_mut().unwrap();
-    holding.withdrawn = Nat::from(SEIZED);
-    holding.open = Some(OpenWithdraw::Accepted {
-        outflow_id: "withdraw_1".to_string(),
-        amount: Nat::from(SEIZED),
-        after_index: 500,
-        at: now_ts() - PAYOUT_PARK_SECS - 1,
-    });
+    wrapper.share_holding.as_mut().unwrap().next_try_at = now_ts() + 3_600;
     encode_meta(&mut row, &wrapper).unwrap();
     fixture.wal.upsert_result(row).await.unwrap();
 
-    fixture.tick(payout(None)).await;
-    let (row, _) = fixture.row("7").await;
-    assert_eq!(row.status, ResultStatus::OperatorRequired);
-    assert!(row.last_error.unwrap().contains("withdraw_1"));
+    let mut positions = liquid_pool(1_000_000, 2 * SEIZED);
+    accept(&mut positions, SEIZED, SEIZED, "withdraw_8");
+    fixture.tick(positions).await;
+
+    let (_, waiting) = fixture.row("7").await;
+    assert!(waiting.share_holding.unwrap().open.is_none());
+    let (_, withdrawing) = fixture.row("8").await;
+    assert!(matches!(
+        withdrawing.share_holding.unwrap().open,
+        Some(OpenWithdraw::Accepted { .. })
+    ));
 }

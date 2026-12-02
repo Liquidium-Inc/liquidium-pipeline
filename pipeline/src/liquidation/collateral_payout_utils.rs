@@ -1,6 +1,6 @@
 //! Classifies collateral payouts using the requested profile and the canister result.
 use candid::Principal;
-use liquidium_pipeline_core::types::protocol_types::LiquidationResult;
+use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, TransferStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,17 @@ pub fn classify_collateral_payout(
         (Some(_), Some(credited)) => Ok(CollateralPayout::Shares(credited)),
         (Some(_), None) if result.amounts.paid_nothing() => Ok(CollateralPayout::NoCollateral),
         (Some(_), None) => Err(CollateralPayoutError::MissingShareProfile),
+    }
+}
+
+/// True when the collateral of `result` needs no further transfer.
+/// That is a share payout, no collateral, or a token transfer that succeeded.
+/// A payout that does not fit the request is never landed.
+pub fn collateral_landed(requested: Option<Principal>, result: &LiquidationResult) -> bool {
+    match classify_collateral_payout(requested, result) {
+        Ok(CollateralPayout::Shares(_) | CollateralPayout::NoCollateral) => true,
+        Ok(CollateralPayout::Underlying) => matches!(result.collateral_tx.status, TransferStatus::Success),
+        Err(_) => false,
     }
 }
 

@@ -12,7 +12,7 @@ use liquidium_pipeline_core::types::protocol_types::{
     SignedLendingWithdraw, WithdrawDestination,
 };
 
-use crate::liquidation::ledger_party_utils::{has_subaccount, is_default_account, is_owned_by};
+use crate::liquidation::ledger_party_utils::{has_nonzero_subaccount, is_default_account, is_owned_by};
 use crate::utils::now_ts;
 
 /// How many of the newest transactions of the destination one arrival check reads.
@@ -128,7 +128,7 @@ fn payout_amount(query: &PayoutQuery, transfer: &LedgerTransfer) -> Option<Nat> 
     }
     let memo = payout_memo(&query.outflow_id);
     let direct = transfer.memo.as_deref() == Some(memo.as_slice());
-    let two_step = has_subaccount(&transfer.from)
+    let two_step = has_nonzero_subaccount(&transfer.from)
         && transfer.index > query.after_index
         && transfer.amount >= query.min_amount
         && transfer.amount <= query.max_amount;
@@ -298,6 +298,19 @@ mod tests {
     #[test]
     fn a_two_step_payout_is_found_after_the_withdraw() {
         let found = payout_amount(&query(), &transfer(501, Some([7; 32]), None, 9_980));
+        assert_eq!(found, Some(Nat::from(9_980u64)));
+    }
+
+    /// A history can write the default account as a subaccount of zeros.
+    /// That must not turn a normal payout into a two-step one.
+    #[test]
+    fn a_transfer_from_the_default_account_written_as_zeros_is_no_two_step_payout() {
+        assert_eq!(
+            payout_amount(&query(), &transfer(501, Some([0; 32]), None, 9_980)),
+            None
+        );
+        // The direct payout still matches by its memo in both forms of the default account.
+        let found = payout_amount(&query(), &transfer(501, Some([0; 32]), Some("withdraw_7"), 9_980));
         assert_eq!(found, Some(Nat::from(9_980u64)));
     }
 

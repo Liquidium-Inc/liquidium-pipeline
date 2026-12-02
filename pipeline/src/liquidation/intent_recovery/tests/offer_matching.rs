@@ -93,9 +93,22 @@ fn two_transfers_with_one_id_are_one_candidate() {
 
 #[test]
 fn choose_offer_needs_exactly_one_open_candidate() {
-    assert_eq!(choose_offer(&[]), OfferTransfer::NotFound);
-    assert_eq!(choose_offer(&[1833]), OfferTransfer::Found(1833));
-    assert_eq!(choose_offer(&[1833, 1834]), OfferTransfer::Ambiguous);
+    let none = std::collections::HashSet::new();
+    assert_eq!(choose_offer(&[], &none), OfferTransfer::NotFound);
+    assert_eq!(choose_offer(&[1833], &none), OfferTransfer::Found(1833));
+    assert_eq!(choose_offer(&[1833, 1834], &none), OfferTransfer::Ambiguous);
+    // The one candidate also fits another entry.
+    let shared = std::collections::HashSet::from([1833]);
+    assert_eq!(choose_offer(&[1833], &shared), OfferTransfer::Shared(1833));
+}
+
+#[test]
+fn an_id_is_shared_when_more_than_one_entry_lists_it() {
+    let lists = [vec![1833], vec![1833, 1834], vec![1835], Vec::new()];
+
+    let shared = shared_ids(lists.iter().map(Vec::as_slice));
+
+    assert_eq!(shared, std::collections::HashSet::from([1833]));
 }
 
 /// One row for each reason that a canister result fits, or does not fit, the saved request.

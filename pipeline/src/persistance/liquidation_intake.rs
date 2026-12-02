@@ -281,6 +281,18 @@ impl LiquidationIntentStore for SqliteWalStore {
         .transpose()
     }
 
+    async fn intent_for_liquidation(&self, liquidation_id: &str) -> Result<Option<LiquidationIntentRecord>> {
+        let mut conn = self.get_conn()?;
+        diesel::sql_query(
+            "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
+             created_at, updated_at FROM liquidation_intents WHERE liquidation_id = ? LIMIT 1",
+        )
+        .bind::<Text, _>(liquidation_id)
+        .get_result::<IntentSqlRow>(&mut conn)
+        .optional()?
+        .map(TryInto::try_into)
+        .transpose()
+    }
 }
 
 pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {

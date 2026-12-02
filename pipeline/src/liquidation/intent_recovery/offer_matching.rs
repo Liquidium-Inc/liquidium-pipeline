@@ -1,4 +1,6 @@
 //! The pure decisions of the recovery: which ledger transfer is the offer of a journal entry, and whether a canister result fits it.
+use std::collections::HashSet;
+
 use candid::{Nat, Principal};
 use liquidium_pipeline_connectors::backend::ledger_history_backend::LedgerTransfer;
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
@@ -35,6 +37,8 @@ pub(super) enum OfferTransfer {
     NotFound,
     /// More than one transfer fits, so the bot cannot tell which one belongs to the entry.
     Ambiguous,
+    /// One transfer fits, but it also fits another open entry, so the bot cannot tell which entry it belongs to.
+    Shared(u128),
 }
 
 /// The reason that a canister result does not fit a journal entry.
@@ -71,12 +75,27 @@ pub(super) fn offer_candidates(query: &OfferQuery, transfers: &[LedgerTransfer])
 }
 
 /// Returns the one id that belongs to the entry, from the candidates that no row and no other entry has yet.
-pub(super) fn choose_offer(open_candidates: &[u128]) -> OfferTransfer {
+/// An id in `shared` also fits another open entry, so it belongs to neither.
+pub(super) fn choose_offer(open_candidates: &[u128], shared: &HashSet<u128>) -> OfferTransfer {
     match open_candidates {
         [] => OfferTransfer::NotFound,
+        [id] if shared.contains(id) => OfferTransfer::Shared(*id),
         [id] => OfferTransfer::Found(*id),
         _ => OfferTransfer::Ambiguous,
     }
+}
+
+/// Returns the ids that are a candidate of more than one entry.
+/// For example, the one transfer of two entries with the same offer.
+pub(super) fn shared_ids<'a>(candidates_by_entry: impl IntoIterator<Item = &'a [u128]>) -> HashSet<u128> {
+    let mut seen = HashSet::new();
+    let mut shared = HashSet::new();
+    for id in candidates_by_entry.into_iter().flatten() {
+        if !seen.insert(*id) {
+            shared.insert(*id);
+        }
+    }
+    shared
 }
 
 fn is_asset_of(asset: &AssetType, token: &ChainToken) -> bool {

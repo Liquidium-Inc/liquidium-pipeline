@@ -65,6 +65,15 @@ impl Fixture {
         .unwrap()
     }
 
+    /// Adds one more entry with an unknown outcome, as after another stop during a call.
+    async fn interrupt(&self, intent_id: &str) {
+        self.store.create_submitting(intent_id, &request(false)).await.unwrap();
+        self.store
+            .recover_submitting_as_ambiguous("process restarted")
+            .await
+            .unwrap();
+    }
+
     async fn intent_status(&self, intent_id: &str) -> LiquidationIntentStatus {
         self.store.get_intent(intent_id).await.unwrap().unwrap().status
     }
@@ -91,37 +100,38 @@ fn open(count: usize) -> RecoverySummary {
     }
 }
 
-/// Liquidation 1833 on staging: the bot stopped during the call, and the canister paid shares.
+/// Liquidation 1833 on staging: the bot stopped during the call.
+/// A share payout gets a held row, and a token payout gets a row for the swap.
 #[tokio::test]
-async fn an_interrupted_share_payout_gets_its_held_row() {
-    let fixture = Fixture::with_interrupted(vec![("intent-1", request(true))]).await;
+async fn an_interrupted_liquidation_gets_the_row_of_its_payout() {
     let profile = p("g4oj7-diaaa-aaaaa-aaaaa-aaaaa-aaaaa-phai");
+    let seized = Nat::from(6_554_695_335_714_284u64);
+    for (name, shares, status) in [
+        ("share payout", true, ResultStatus::HeldAsShares),
+        ("token payout", false, ResultStatus::Enqueued),
+    ] {
+        let fixture = Fixture::with_interrupted(vec![("intent-1", request(shares))]).await;
+        let credited = shares.then_some(profile);
 
-    let summary = fixture
-        .recover(vec![fresh_offer(1833)], vec![result(1833, Some(profile))])
-        .await;
+        let summary = fixture
+            .recover(vec![fresh_offer(1833)], vec![result(1833, credited)])
+            .await;
 
-    assert_eq!(summary, recovered(1));
-    assert_eq!(
-        fixture.intent_status("intent-1").await,
-        LiquidationIntentStatus::Accepted
-    );
-    let row = fixture.store.get_result("1833").await.unwrap().unwrap();
-    assert_eq!(row.status, ResultStatus::HeldAsShares);
-    let holding = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding.unwrap();
-    assert_eq!(holding.profile, profile);
-    assert_eq!(holding.seized, Nat::from(6_554_695_335_714_284u64));
-}
-
-#[tokio::test]
-async fn an_interrupted_token_payout_gets_a_row_for_the_swap() {
-    let fixture = Fixture::with_interrupted(vec![("intent-1", request(false))]).await;
-
-    let summary = fixture.recover(vec![fresh_offer(1833)], vec![result(1833, None)]).await;
-
-    assert_eq!(summary, recovered(1));
-    let row = fixture.store.get_result("1833").await.unwrap().unwrap();
-    assert_eq!(row.status, ResultStatus::Enqueued);
+        assert_eq!(summary, recovered(1), "{name}");
+        assert_eq!(
+            fixture.intent_status("intent-1").await,
+            LiquidationIntentStatus::Accepted,
+            "{name}"
+        );
+        let row = fixture.store.get_result("1833").await.unwrap().unwrap();
+        assert_eq!(row.status, status, "{name}");
+        let holding = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding;
+        assert_eq!(
+            holding.map(|holding| (holding.profile, holding.seized)),
+            credited.map(|profile| (profile, seized.clone())),
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -218,16 +228,7 @@ async fn an_offer_transfer_of_a_liquidation_with_a_row_is_not_taken_again() {
     let fixture = Fixture::with_interrupted(vec![("intent-1", request(false))]).await;
     fixture.recover(vec![fresh_offer(1833)], vec![result(1833, None)]).await;
     // A new interrupted call with the same offer amount.
-    fixture
-        .store
-        .create_submitting("intent-2", &request(false))
-        .await
-        .unwrap();
-    fixture
-        .store
-        .recover_submitting_as_ambiguous("process restarted")
-        .await
-        .unwrap();
+    fixture.interrupt("intent-2").await;
 
     let summary = fixture.recover(vec![fresh_offer(1833)], vec![result(1833, None)]).await;
 
@@ -238,18 +239,59 @@ async fn an_offer_transfer_of_a_liquidation_with_a_row_is_not_taken_again() {
     );
 }
 
+/// Two entries with the same offer stay open, with one fitting transfer or with two.
+/// The canister result does not name the borrower, so the bot cannot tell which entry a transfer belongs to.
 #[tokio::test]
-async fn two_entries_with_the_same_offer_and_two_transfers_stay_open() {
-    let fixture = Fixture::with_interrupted(vec![("intent-1", request(false)), ("intent-2", request(false))]).await;
+async fn two_entries_with_the_same_offer_stay_open() {
+    for ids in [vec![1833u128], vec![1833, 1834]] {
+        let fixture = Fixture::with_interrupted(vec![("intent-1", request(false)), ("intent-2", request(false))]).await;
+        let offers = ids.iter().map(|id| fresh_offer(*id)).collect();
+        let results = ids.iter().map(|id| result(*id, None)).collect();
+
+        let summary = fixture.recover(offers, results).await;
+
+        assert_eq!(summary, open(2), "{ids:?}");
+        for id in &ids {
+            let row = fixture.store.get_result(&id.to_string()).await.unwrap();
+            assert!(row.is_none(), "{ids:?}");
+        }
+        for intent_id in ["intent-1", "intent-2"] {
+            assert_eq!(
+                fixture.intent_status(intent_id).await,
+                LiquidationIntentStatus::Ambiguous,
+                "{ids:?}"
+            );
+        }
+    }
+}
+
+/// A failed liquidation has no row, but its entry keeps the id.
+/// A later entry with the same offer takes only its own transfer.
+#[tokio::test]
+async fn an_id_that_a_failed_entry_holds_is_no_candidate() {
+    let fixture = Fixture::with_interrupted(vec![("intent-1", request(false))]).await;
+    let mut failed = result(1833, None);
+    failed.status = LiquidationStatus::FailedLiquidation("NoLiquidity".to_string());
+    assert_eq!(
+        fixture
+            .recover(vec![fresh_offer(1833)], vec![failed.clone()])
+            .await
+            .failed,
+        1
+    );
+    fixture.interrupt("intent-2").await;
 
     let summary = fixture
         .recover(
             vec![fresh_offer(1833), fresh_offer(1834)],
-            vec![result(1833, None), result(1834, None)],
+            vec![failed, result(1834, None)],
         )
         .await;
 
-    assert_eq!(summary, open(2));
-    assert!(fixture.store.get_result("1833").await.unwrap().is_none());
-    assert!(fixture.store.get_result("1834").await.unwrap().is_none());
+    assert_eq!(summary, recovered(1));
+    assert_eq!(
+        fixture.intent_status("intent-2").await,
+        LiquidationIntentStatus::Accepted
+    );
+    assert!(fixture.store.get_result("1834").await.unwrap().is_some());
 }

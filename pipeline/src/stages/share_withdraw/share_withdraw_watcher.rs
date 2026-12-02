@@ -148,8 +148,13 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 }) => self.resolve_unknown_withdraw(&mut entry, amount, shares_before).await,
                 None if busy_pools.contains(&pool) => Ok(()),
                 None => {
-                    busy_pools.insert(pool);
-                    self.start_withdraw(&mut entry, only_row).await
+                    let started = self.start_withdraw(&mut entry, only_row).await;
+                    // Only a row whose withdraw started takes the pool.
+                    // A row that waits leaves the pool to the next row.
+                    if entry.holding.open.is_some() {
+                        busy_pools.insert(pool);
+                    }
+                    started
                 }
             };
             if let Err(error) = result {

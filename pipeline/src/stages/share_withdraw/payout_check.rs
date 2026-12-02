@@ -17,7 +17,8 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         } else {
             Nat::from(1u8)
         };
-        let found = self
+        let overdue = now_ts() - at > PAYOUT_PARK_SECS;
+        let lookup = self
             .positions
             .arrived(PayoutQuery {
                 token,
@@ -28,9 +29,25 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 min_amount,
                 max_amount: amount.clone(),
             })
-            .await?;
+            .await;
+        let found = match lookup {
+            Ok(found) => found,
+            // A lookup that keeps failing goes to an operator at the same time as a payout that does not show.
+            // The withdraw stays open.
+            Err(error) if overdue => {
+                let note = format!(
+                    "the ledger lookup for the payout of withdraw {outflow_id} of {} still fails \
+                     after {} minutes: {error}; \
+                     the withdraw stays open; release the row to look again",
+                    Self::shown(entry, &amount),
+                    PAYOUT_PARK_SECS / 60
+                );
+                return self.park(entry, "payout", note).await;
+            }
+            Err(error) => return Err(error),
+        };
         let Some(arrived) = found else {
-            if now_ts() - at > PAYOUT_PARK_SECS {
+            if overdue {
                 let note = format!(
                     "withdraw {outflow_id} of {} left the position, but its payout is not on the ledger after {} minutes; \
                      release the row to wait again",

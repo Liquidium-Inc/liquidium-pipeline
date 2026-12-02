@@ -19,7 +19,7 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 
 #[path = "offer_matching.rs"]
 mod offer_matching;
-use offer_matching::{OfferQuery, OfferTransfer, choose_offer, confirms, offer_candidates};
+use offer_matching::{OfferQuery, OfferTransfer, choose_offer, confirms, offer_candidates, shared_ids};
 
 /// How many of the newest transactions of the liquidator one search reads.
 const OFFER_SCAN_DEPTH: u64 = 200;
@@ -42,6 +42,13 @@ enum Resolution {
     Recovered,
     Failed,
     Open,
+}
+
+/// One journal entry and the ids that can be its offer, before the recovery picks one.
+struct Searched<'a> {
+    entry: &'a LiquidationIntentRecord,
+    request: ExecutorRequest,
+    candidates: Vec<u128>,
 }
 
 pub struct IntentRecovery<A: PipelineAgent, D: LiquidationIntentStore + WalStore> {
@@ -81,25 +88,38 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
     pub async fn resolve_ambiguous(&self) -> Result<RecoverySummary, String> {
         let entries = self.store.list_ambiguous().await.map_err(|error| error.to_string())?;
         let mut summary = RecoverySummary::default();
-        // An id that one entry took in this run is not free for the next entry.
-        let mut taken: HashSet<u128> = HashSet::new();
-        for entry in entries {
-            match self.resolve(&entry, &mut taken).await {
-                Ok(Resolution::Recovered) => summary.recovered += 1,
-                Ok(Resolution::Failed) => summary.failed += 1,
-                Ok(Resolution::Open) => summary.open += 1,
+        // Every entry is searched before any is closed, so that a transfer that fits two entries goes to neither.
+        let mut searched = Vec::new();
+        for entry in &entries {
+            match self.search(entry).await {
+                Ok(Some(found)) => searched.push(found),
+                Ok(None) => summary.open += 1,
                 Err(error) => {
                     summary.open += 1;
                     warn!(intent_id = %entry.intent_id, "[recovery] entry stays open: {error}");
                 }
             }
         }
+        let shared = shared_ids(searched.iter().map(|found| found.candidates.as_slice()));
+        for found in searched {
+            let intent_id = found.entry.intent_id.clone();
+            match self.resolve(found, &shared).await {
+                Ok(Resolution::Recovered) => summary.recovered += 1,
+                Ok(Resolution::Failed) => summary.failed += 1,
+                Ok(Resolution::Open) => summary.open += 1,
+                Err(error) => {
+                    summary.open += 1;
+                    warn!(intent_id = %intent_id, "[recovery] entry stays open: {error}");
+                }
+            }
+        }
         Ok(summary)
     }
 
-    async fn resolve(&self, entry: &LiquidationIntentRecord, taken: &mut HashSet<u128>) -> Result<Resolution, String> {
+    /// Returns the request of the entry and the ids that can be its offer, or `None` for an entry too old to recover.
+    async fn search<'a>(&self, entry: &'a LiquidationIntentRecord) -> Result<Option<Searched<'a>>, String> {
         if now_ts() - entry.created_at > MAX_ENTRY_AGE_SECS {
-            return Ok(Resolution::Open);
+            return Ok(None);
         }
         let request: ExecutorRequest = serde_json::from_str(&entry.request_json)
             .map_err(|error| format!("the saved request cannot be read: {error}"))?;
@@ -120,26 +140,59 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
             offer: request.liquidation.debt_amount.clone(),
             created_at: entry.created_at,
         };
-        let mut open_candidates = Vec::new();
+        let mut candidates = Vec::new();
         for id in offer_candidates(&query, &transfers) {
-            let has_row = self
-                .store
-                .get_result(&id.to_string())
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some();
-            if !has_row && !taken.contains(&id) {
-                open_candidates.push(id);
+            if !self.is_held_elsewhere(id, entry).await? {
+                candidates.push(id);
             }
         }
-        let id = match choose_offer(&open_candidates) {
+        Ok(Some(Searched {
+            entry,
+            request,
+            candidates,
+        }))
+    }
+
+    /// True when a row or another journal entry already holds liquidation `id`.
+    /// A failed liquidation has no row, but its entry keeps the id.
+    async fn is_held_elsewhere(&self, id: u128, entry: &LiquidationIntentRecord) -> Result<bool, String> {
+        let id = id.to_string();
+        if self
+            .store
+            .get_result(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let holder = self
+            .store
+            .intent_for_liquidation(&id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(holder.is_some_and(|holder| holder.intent_id != entry.intent_id))
+    }
+
+    async fn resolve(&self, found: Searched<'_>, shared: &HashSet<u128>) -> Result<Resolution, String> {
+        let Searched {
+            entry,
+            request,
+            candidates,
+        } = found;
+        let id = match choose_offer(&candidates, shared) {
             OfferTransfer::Found(id) => id,
             // The index can be behind, so a missing transfer closes nothing.
             OfferTransfer::NotFound => return Ok(Resolution::Open),
             OfferTransfer::Ambiguous => {
                 return Err(format!(
-                    "{} offer transfers fit this entry: {open_candidates:?}",
-                    open_candidates.len()
+                    "{} offer transfers fit this entry: {candidates:?}",
+                    candidates.len()
+                ));
+            }
+            OfferTransfer::Shared(id) => {
+                return Err(format!(
+                    "the offer transfer of liquidation {id} also fits another open entry"
                 ));
             }
         };
@@ -148,7 +201,6 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         let result = get_liquidation(self.agent.as_ref(), &self.lending_canister, id).await?;
         confirms(&request, id, &result)
             .map_err(|mismatch| format!("liquidation {id} does not fit the saved request: {mismatch:?}"))?;
-        taken.insert(id);
 
         let receipt = ExecutionReceipt::from_result(request, result);
         if let ExecutionStatus::FailedLiquidation(error) = &receipt.status {

@@ -8,8 +8,9 @@ pub(super) enum WithdrawStep {
     Release,
     /// The pool cannot pay now. The step tries again later, for this reason.
     Wait(&'static str),
-    /// The position is empty, but the row still expects tokens. An operator must look at the row.
-    ParkEmptyPosition,
+    /// The position holds no more than the least withdraw, but the row still expects more.
+    /// An operator must look at the row.
+    ParkShortPosition,
     /// The step withdraws this amount.
     Withdraw(Nat),
 }
@@ -23,13 +24,12 @@ pub(super) struct WithdrawInputs {
     /// What the pool can pay now.
     pub(super) liquidity: Nat,
     /// The value of the whole position now. Other held rows of the pool can have shares in it too.
-    pub(super) deposited: Nat,
+    pub(super) position_value: Nat,
     /// True when no other held row of the pool has shares left.
     pub(super) only_row: bool,
 }
 
 pub(super) const NO_FREE_LIQUIDITY: &str = "the pool has no free liquidity";
-pub(super) const BELOW_LEAST_WITHDRAW: &str = "the free liquidity is below the least withdraw";
 
 /// Returns the next step for a row without an open withdraw.
 /// The rules go in order, and the first rule that matches decides.
@@ -38,7 +38,7 @@ pub(super) fn next_withdraw(input: &WithdrawInputs) -> WithdrawStep {
         remaining,
         min_withdraw,
         liquidity,
-        deposited,
+        position_value,
         only_row,
     } = input;
 
@@ -46,27 +46,24 @@ pub(super) fn next_withdraw(input: &WithdrawInputs) -> WithdrawStep {
     if remaining <= min_withdraw {
         return WithdrawStep::Release;
     }
-    // Rule 2: the pool cannot pay the least withdraw.
+    // Rule 2: the position cannot pay the least withdraw, but the row still expects more. More liquidity does not help.
+    // The step runs only while the pool has no open withdraw, so the position is not between two withdraws.
+    if position_value <= min_withdraw {
+        return WithdrawStep::ParkShortPosition;
+    }
+    // Rule 3: the pool cannot pay the least withdraw.
     if liquidity <= min_withdraw {
         return WithdrawStep::Wait(NO_FREE_LIQUIDITY);
-    }
-    // Rule 3: the position is empty, but the row still expects tokens.
-    if *deposited == 0u8 {
-        return WithdrawStep::ParkEmptyPosition;
     }
     // Rule 4: the last held row of the pool takes the whole position, with the supply interest.
     // The position must be at most 5% above the row amount, because a larger surplus belongs to other rows.
     let interest_limit = remaining.clone() * Nat::from(10_000 + MAX_INTEREST_BPS) / Nat::from(10_000u32);
-    if *only_row && liquidity >= deposited && *deposited <= interest_limit {
-        return WithdrawStep::Withdraw(deposited.clone());
+    if *only_row && liquidity >= position_value && *position_value <= interest_limit {
+        return WithdrawStep::Withdraw(position_value.clone());
     }
     // Rule 5: other rows take their own amount, as far as the pool and the position allow.
-    let part = remaining.clone().min(liquidity.clone()).min(deposited.clone());
-    // Rule 6: a part that is not more than the least withdraw waits.
-    if part <= *min_withdraw {
-        return WithdrawStep::Wait(BELOW_LEAST_WITHDRAW);
-    }
-    WithdrawStep::Withdraw(part)
+    // Rules 1 to 3 make each of the three amounts more than the least withdraw, so the part is too.
+    WithdrawStep::Withdraw(remaining.clone().min(liquidity.clone()).min(position_value.clone()))
 }
 
 /// What the withdraw step does after a call that the canister did not accept.

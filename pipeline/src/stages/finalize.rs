@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult};
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::finalizers::profit_calculator::ProfitCalculator;
+use crate::liquidation::collateral_payout_utils::collateral_landed;
 use crate::liquidation::lending_queries::get_liquidation;
 
 use crate::persistance::{LiqMetaWrapper, LiqResultRecord, ResultStatus, WalProfitSnapshot, WalStore};
@@ -293,7 +294,9 @@ where
             .as_ref()
             .ok_or_else(|| "missing liquidation_result in receipt".to_string())?;
         let liq_id = liq.id;
-        let refreshed = !matches!(liq.collateral_tx.status, TransferStatus::Success);
+        // A share payout, or a share request that seized nothing, has no collateral transfer to wait for.
+        let share_receiver = receipt.request.liquidation.collateral_share_receiver;
+        let refreshed = !collateral_landed(share_receiver, liq);
         if refreshed {
             self.refresh_liquidation(&row.id, liq_id, &mut receipt).await;
         }
@@ -302,7 +305,7 @@ where
             .liquidation_result
             .as_ref()
             .ok_or_else(|| "missing liquidation_result in receipt".to_string())?;
-        if !matches!(liq.collateral_tx.status, TransferStatus::Success) {
+        if !collateral_landed(share_receiver, liq) {
             info!(
                 "[finalize] ⏳ collateral_tx status={:?} liq_id={}",
                 liq.collateral_tx.status, liq_id
@@ -1601,6 +1604,55 @@ mod tests {
         let outcomes = stage.process(&()).await.expect("process should succeed");
         assert_eq!(outcomes.len(), 1, "should finalize after collateral success");
         assert!(matches!(outcomes[0].status, ExecutionStatus::Success));
+    }
+
+    /// A share request that seized nothing has no collateral transfer, so the row does not wait for one.
+    #[tokio::test]
+    async fn finalize_does_not_wait_for_a_transfer_when_a_share_request_seized_nothing() {
+        let liq_id = 78u128;
+        let mut request = make_request();
+        request.liquidation.collateral_share_receiver = Some(Principal::management_canister());
+        let mut liq = make_liq_result(liq_id, TransferStatus::Pending, 0);
+        liq.amounts.collateral_received = Nat::from(0u8);
+        liq.amounts.collateral_received_as_shares_native = None;
+        liq.collateral_share_receiver = None;
+        let receipt = ExecutionReceipt {
+            request,
+            liquidation_result: Some(liq),
+            status: ExecutionStatus::Success,
+            change_received: true,
+        };
+        let row = make_row(liq_id, receipt);
+        let row_pending = row.clone();
+        let liq_id_str = liq_id.to_string();
+
+        let mut wal = MockWalStore::new();
+        wal.expect_get_pending()
+            .with(eq(100usize))
+            .times(1)
+            .returning(move |_| Ok(vec![row_pending.clone()]));
+        wal.expect_get_result().returning(move |_| Ok(Some(row.clone())));
+        wal.expect_upsert_result().returning(|_| Ok(()));
+        wal.expect_update_status()
+            .withf(move |id, status, _| id == liq_id_str.as_str() && *status == ResultStatus::Succeeded)
+            .times(1)
+            .returning(|_, _, _| Ok(()));
+
+        // The agent has no expectation: a refresh of the liquidation would fail the test.
+        let stage = FinalizeStage::new(
+            Arc::new(wal),
+            Arc::new(NoopFinalizer {
+                calls: Arc::new(Mutex::new(0)),
+            }),
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(MockPipelineAgent::new()),
+            Principal::anonymous(),
+            5,
+            120,
+        );
+
+        let outcomes = stage.process(&()).await.expect("process should succeed");
+        assert_eq!(outcomes.len(), 1, "the row finishes without a collateral transfer");
     }
 
     /// A row whose collateral settled at once never passes the settlement

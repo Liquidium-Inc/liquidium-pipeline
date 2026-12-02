@@ -9,7 +9,9 @@ use tracing::{debug, info, warn};
 use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
     liquidation::{
-        collateral_payout_utils::{CollateralPayout, CollateralPayoutError, classify_collateral_payout},
+        collateral_payout_utils::{
+            CollateralPayout, CollateralPayoutError, classify_collateral_payout, collateral_landed,
+        },
         lending_queries::get_liquidation_inflow,
         share_profile_adapter::{ShareProfileError, liquidation_profile_error, verify_share_profile},
     },
@@ -104,12 +106,7 @@ impl ExecutionReceipt {
         {
             fresh.amounts.collateral_received = current.amounts.collateral_received.clone();
         }
-        let collateral_landed =
-            match classify_collateral_payout(self.request.liquidation.collateral_share_receiver, &fresh) {
-                Ok(CollateralPayout::Shares(_) | CollateralPayout::NoCollateral) => true,
-                Ok(CollateralPayout::Underlying) => matches!(fresh.collateral_tx.status, TransferStatus::Success),
-                Err(_) => false,
-            };
+        let collateral_landed = collateral_landed(self.request.liquidation.collateral_share_receiver, &fresh);
         let change_received = matches!(fresh.change_tx.status, TransferStatus::Success);
         let mut changed = false;
         if self.change_received != change_received {
@@ -134,7 +131,7 @@ impl<'a, A: PipelineAgent, D: LiquidationIntentStore> PipelineStage<'a, Vec<Exec
 {
     #[instrument(name = "executor.process", skip_all, err, fields(request_count = executor_requests.len()))]
     async fn process(&self, executor_requests: &'a Vec<ExecutorRequest>) -> Result<Vec<ExecutionReceipt>, String> {
-        if self.share_profile_failed.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.submissions_stopped() {
             return Err(
                 "liquidation setup stopped after a profile error; verify default ICP profile setup and restart"
                     .to_string(),
@@ -167,6 +164,13 @@ impl<'a, A: PipelineAgent, D: LiquidationIntentStore> PipelineStage<'a, Vec<Exec
                     .create_submitting(&intent_id, &executor_request)
                     .await
                     .map_err(|error| format!("failed to persist liquidation intent {intent_id}: {error}"))?;
+
+                // Another request of this batch can stop the submissions while this one writes its intent.
+                if self.submissions_stopped() {
+                    let error = "not submitted: a profile error in this batch stopped new liquidations".to_string();
+                    receipt.status = ExecutionStatus::FailedLiquidation(error.clone());
+                    return self.save_failed(&intent_id, None, receipt, &error).await;
+                }
 
                 let liq_call = match self
                     .agent
@@ -286,6 +290,11 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 details,
             })
             .await;
+    }
+
+    /// True after a profile error stopped new liquidations, until the bot restarts.
+    fn submissions_stopped(&self) -> bool {
+        self.share_profile_failed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Stops new submissions and records the setup error while preserving the liquidation result.

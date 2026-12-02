@@ -12,6 +12,9 @@ use crate::utils::now_ts;
 
 /// One liquidity read serves the candidates of one strategy cycle.
 const LIQUIDITY_CACHE_SECS: i64 = 5;
+/// How long a chosen token payout holds its part of the liquidity.
+/// That is longer than a cycle and the liquidation that it starts; after it, the liquidity read shows the payout.
+const RESERVATION_SECS: i64 = 30;
 
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
@@ -29,7 +32,10 @@ pub fn pool_cannot_pay(available: &Nat, expected_seized: &Nat, margin_bps: u32) 
 pub struct LiquidityPayoutPolicy {
     positions: Arc<dyn SharePositions>,
     margin_bps: u32,
+    /// The last chain read of each pool, with its time. A reservation never changes it.
     cache: Mutex<HashMap<Principal, (i64, Nat)>>,
+    /// The token payouts chosen in the last `RESERVATION_SECS`, with their time, by pool.
+    reservations: Mutex<HashMap<Principal, Vec<(i64, Nat)>>>,
 }
 
 impl LiquidityPayoutPolicy {
@@ -38,10 +44,23 @@ impl LiquidityPayoutPolicy {
             positions,
             margin_bps,
             cache: Mutex::new(HashMap::new()),
+            reservations: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Returns the pool's liquidity minus the token payouts that the strategy chose.
+    /// Only payouts that the chain does not show yet count.
     async fn liquidity(&self, pool: Principal) -> Result<Nat, String> {
+        let chain = self.chain_liquidity(pool).await?;
+        let reserved = self.reserved(pool);
+        Ok(if chain > reserved {
+            chain - reserved
+        } else {
+            Nat::from(0u8)
+        })
+    }
+
+    async fn chain_liquidity(&self, pool: Principal) -> Result<Nat, String> {
         let now = now_ts();
         if let Some((at, liquidity)) = self.cache.lock().expect("liquidity cache").get(&pool)
             && now - *at < LIQUIDITY_CACHE_SECS
@@ -55,17 +74,24 @@ impl LiquidityPayoutPolicy {
             .insert(pool, (now, liquidity.clone()));
         Ok(liquidity)
     }
-}
 
-impl LiquidityPayoutPolicy {
+    /// Returns the sum of the pool's reservations that are younger than `RESERVATION_SECS`, and drops the older ones.
+    fn reserved(&self, pool: Principal) -> Nat {
+        let now = now_ts();
+        let mut reservations = self.reservations.lock().expect("liquidity reservations");
+        let held = reservations.entry(pool).or_default();
+        held.retain(|(at, _)| now - *at < RESERVATION_SECS);
+        held.iter()
+            .fold(Nat::from(0u8), |sum, (_, amount)| sum + amount.clone())
+    }
+
     fn reserve(&self, pool: Principal, amount: &Nat) {
-        if let Some((_, liquidity)) = self.cache.lock().expect("liquidity cache").get_mut(&pool) {
-            *liquidity = if *liquidity > *amount {
-                liquidity.clone() - amount.clone()
-            } else {
-                Nat::from(0u8)
-            };
-        }
+        self.reservations
+            .lock()
+            .expect("liquidity reservations")
+            .entry(pool)
+            .or_default()
+            .push((now_ts(), amount.clone()));
     }
 }
 
@@ -99,6 +125,16 @@ mod tests {
         Nat::from(value)
     }
 
+    /// A policy whose pool reports `liquidity`, read exactly `reads` times.
+    fn policy_with(liquidity: u64, reads: usize) -> LiquidityPayoutPolicy {
+        let mut positions = MockSharePositions::new();
+        positions
+            .expect_available_liquidity()
+            .times(reads)
+            .returning(move |_| Ok(Nat::from(liquidity)));
+        LiquidityPayoutPolicy::new(Arc::new(positions), 500)
+    }
+
     #[test]
     fn the_margin_decides_at_the_boundary() {
         assert!(pool_cannot_pay(&nat(0), &nat(100), 500));
@@ -109,12 +145,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_pool_gets_a_share_payout_and_a_liquid_pool_does_not() {
-        let mut positions = MockSharePositions::new();
-        positions
-            .expect_available_liquidity()
-            .times(1)
-            .returning(|_| Ok(Nat::from(50u8)));
-        let policy = LiquidityPayoutPolicy::new(Arc::new(positions), 500);
+        let policy = policy_with(50, 1);
         assert!(policy.wants_shares(Principal::anonymous(), nat(100)).await);
         // The second check uses the saved figure.
         assert!(!policy.wants_shares(Principal::anonymous(), nat(40)).await);
@@ -123,14 +154,25 @@ mod tests {
     /// Two borrowers with the same collateral in one cycle: the pool can pay the first one only.
     #[tokio::test]
     async fn a_token_payout_uses_up_the_liquidity_for_the_next_candidate() {
-        let mut positions = MockSharePositions::new();
-        positions
-            .expect_available_liquidity()
-            .times(1)
-            .returning(|_| Ok(Nat::from(100u8)));
-        let policy = LiquidityPayoutPolicy::new(Arc::new(positions), 500);
+        let policy = policy_with(100, 1);
         assert!(!policy.wants_shares(Principal::anonymous(), nat(60)).await);
         assert!(policy.wants_shares(Principal::anonymous(), nat(60)).await);
+    }
+
+    /// A reservation lasts across a new chain read that does not show its payout yet, and it ends after its time.
+    #[tokio::test]
+    async fn a_reservation_outlives_a_new_read_and_ends_after_its_time() {
+        let policy = policy_with(100, 2);
+        assert!(!policy.wants_shares(Principal::anonymous(), nat(60)).await);
+        // The cache time runs out before the chain shows the payout.
+        policy.cache.lock().unwrap().clear();
+        assert!(policy.wants_shares(Principal::anonymous(), nat(60)).await);
+
+        for (at, _) in policy.reservations.lock().unwrap().values_mut().flatten() {
+            *at -= RESERVATION_SECS;
+        }
+
+        assert!(!policy.wants_shares(Principal::anonymous(), nat(60)).await);
     }
 
     #[tokio::test]

@@ -23,6 +23,31 @@ async fn profile_refusals_stop_future_submissions_without_parsing_messages() {
     }
 }
 
+/// A profile refusal in the first request stops the second request of the same batch before its call.
+#[tokio::test]
+async fn a_profile_refusal_stops_the_next_request_of_the_same_batch() {
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_update::<Result<LiquidationResult, ProtocolError>>()
+        .times(1)
+        .returning(|_, _, _| Ok(Err(ProtocolError::ProfileNotFound)));
+    let mut intents = MockLiquidationIntentStore::new();
+    intents.expect_create_submitting().times(2).returning(|_, _| Ok(()));
+    intents.expect_mark_failed().times(2).returning(|_, id, _, _| {
+        assert_eq!(id, None, "no call ran, so no liquidation id exists");
+        Ok(())
+    });
+    let executor = test_executor(agent, intents);
+    let mut request = icp_request();
+    request.liquidation.collateral_share_receiver = Some(Principal::management_canister());
+
+    let receipts = executor.process(&vec![request.clone(), request]).await.unwrap();
+
+    assert!(matches!(receipts[0].status, ExecutionStatus::ShareProfileSetupError(_)));
+    assert!(matches!(&receipts[1].status, ExecutionStatus::FailedLiquidation(_)));
+    assert!(receipts[1].liquidation_result.is_none());
+}
+
 #[tokio::test]
 async fn ownership_change_after_repayment_stops_submissions_and_keeps_refund_result() {
     let mut agent = MockPipelineAgent::new();
