@@ -394,10 +394,7 @@ async fn init(
         info!(%profile, %caller, "Share payout profile ready; collateral shares credit this lending position without a token transfer");
         strategy.with_share_payout(
             profile,
-            Arc::new(LiquidityPayoutPolicy::new(
-                share_positions(&ctx),
-                config.share_payout_liquidity_margin_bps,
-            )),
+            LiquidityPayoutPolicy::new(share_positions(&ctx), config.share_payout_liquidity_margin_bps),
         )
     } else {
         strategy

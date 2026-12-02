@@ -49,6 +49,8 @@ struct Searched<'a> {
     entry: &'a LiquidationIntentRecord,
     request: ExecutorRequest,
     candidates: Vec<u128>,
+    /// True for an entry older than `MAX_ENTRY_AGE_SECS`. Its candidates still count, but the recovery never closes it.
+    expired: bool,
 }
 
 pub struct IntentRecovery<A: PipelineAgent, D: LiquidationIntentStore + WalStore> {
@@ -84,25 +86,44 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         self
     }
 
-    /// Tries to close each journal entry with an unknown outcome. An entry that it cannot prove stays as it is.
+    /// Tries to close each journal entry with an unknown outcome, and leaves open each entry that it cannot prove.
+    /// A failed search also leaves open each entry that can have the same offer transfer, except one that holds its id.
     pub async fn resolve_ambiguous(&self) -> Result<RecoverySummary, String> {
         let entries = self.store.list_ambiguous().await.map_err(|error| error.to_string())?;
-        let mut summary = RecoverySummary::default();
-        // Every entry is searched before any is closed, so that a transfer that fits two entries goes to neither.
-        let mut searched = Vec::new();
+        let mut searched = Vec::with_capacity(entries.len());
+        let mut unsearched_requests = Vec::new();
         for entry in &entries {
             match self.search(entry).await {
-                Ok(Some(found)) => searched.push(found),
-                Ok(None) => summary.open += 1,
+                Ok(found) => searched.push(found),
                 Err(error) => {
-                    summary.open += 1;
                     warn!(intent_id = %entry.intent_id, "[recovery] entry stays open: {error}");
+                    unsearched_requests.push(serde_json::from_str::<ExecutorRequest>(&entry.request_json).ok());
                 }
             }
         }
         let shared = shared_ids(searched.iter().map(|found| found.candidates.as_slice()));
+        let mut summary = RecoverySummary {
+            open: unsearched_requests.len(),
+            ..RecoverySummary::default()
+        };
         for found in searched {
             let intent_id = found.entry.intent_id.clone();
+            // The id of an entry comes from the answer of its call, so an unsearched entry cannot have that transfer.
+            let holds_id = found.entry.liquidation_id.is_some();
+            let competing_unsearched = unsearched_requests.iter().any(|request| {
+                request.as_ref().is_none_or(|request| {
+                    request.liquidation.debt_pool_id == found.request.liquidation.debt_pool_id
+                        && request.liquidation.debt_amount == found.request.liquidation.debt_amount
+                })
+            });
+            if !holds_id && competing_unsearched {
+                summary.open += 1;
+                warn!(
+                    intent_id = %intent_id,
+                    "[recovery] entry stays open: a possible competing entry has no search result"
+                );
+                continue;
+            }
             match self.resolve(found, &shared).await {
                 Ok(Resolution::Recovered) => summary.recovered += 1,
                 Ok(Resolution::Failed) => summary.failed += 1,
@@ -116,15 +137,33 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         Ok(summary)
     }
 
-    /// Returns the request of the entry and the ids that can be its offer, or `None` for an entry too old to recover.
-    async fn search<'a>(&self, entry: &'a LiquidationIntentRecord) -> Result<Option<Searched<'a>>, String> {
-        if now_ts() - entry.created_at > MAX_ENTRY_AGE_SECS {
-            return Ok(None);
-        }
+    /// Returns the request of the entry and the ids that can be its offer.
+    /// An entry that already holds an id, because its row write failed, has only that id.
+    async fn search<'a>(&self, entry: &'a LiquidationIntentRecord) -> Result<Searched<'a>, String> {
         let request: ExecutorRequest = serde_json::from_str(&entry.request_json)
             .map_err(|error| format!("the saved request cannot be read: {error}"))?;
+        let expired = now_ts() - entry.created_at > MAX_ENTRY_AGE_SECS;
+        let searched = |candidates| Searched {
+            entry,
+            request: request.clone(),
+            candidates,
+            expired,
+        };
+        if let Some(held) = &entry.liquidation_id {
+            let id: u128 = held
+                .parse()
+                .map_err(|error| format!("the saved liquidation id {held} cannot be read: {error}"))?;
+            // A row for the id means that the answer was saved after all, so there is nothing to recover.
+            let candidates = if self.is_held_elsewhere(id, entry).await? {
+                Vec::new()
+            } else {
+                vec![id]
+            };
+            return Ok(searched(candidates));
+        }
         let ChainToken::Icp { ledger, .. } = &request.debt_asset else {
-            return Err("the debt asset is not on an ICP ledger".to_string());
+            // No offer transfer of this entry can be on an ICP ledger, so it competes for none.
+            return Ok(searched(Vec::new()));
         };
         let account = Account {
             owner: self.liquidator,
@@ -146,11 +185,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                 candidates.push(id);
             }
         }
-        Ok(Some(Searched {
-            entry,
-            request,
-            candidates,
-        }))
+        Ok(searched(candidates))
     }
 
     /// True when a row or another journal entry already holds liquidation `id`.
@@ -179,7 +214,12 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
             entry,
             request,
             candidates,
+            expired,
         } = found;
+        // An operator possibly moved the collateral of an old entry by hand, so the recovery makes no row for it.
+        if expired {
+            return Ok(Resolution::Open);
+        }
         let id = match choose_offer(&candidates, shared) {
             OfferTransfer::Found(id) => id,
             // The index can be behind, so a missing transfer closes nothing.

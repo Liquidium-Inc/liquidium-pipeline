@@ -6,7 +6,7 @@ use std::{
 use crate::config::ConfigTrait;
 use crate::constants::repay_buffer_native_units;
 use crate::executors::executor::ExecutorRequest;
-use crate::liquidation::share_payout_policy::SharePayoutPolicy;
+use crate::liquidation::share_payout_policy::{LiquidityBudget, LiquidityPayoutPolicy};
 
 use crate::approval_state::ApprovalState;
 use crate::liquidation::collateral_service::CollateralServiceTrait;
@@ -104,7 +104,7 @@ fn collateral_covers_repay(
 
 struct SharePayoutConfig {
     profile: Principal,
-    policy: Arc<dyn SharePayoutPolicy>,
+    policy: LiquidityPayoutPolicy,
 }
 
 pub struct SimpleLiquidationStrategy<C, R, U>
@@ -152,7 +152,7 @@ where
     }
 
     /// Turns on the share payout for pools that cannot pay the seized collateral.
-    pub fn with_share_payout(mut self, profile: Principal, policy: Arc<dyn SharePayoutPolicy>) -> Self {
+    pub fn with_share_payout(mut self, profile: Principal, policy: LiquidityPayoutPolicy) -> Self {
         self.share_payout = Some(SharePayoutConfig { profile, policy });
         self
     }
@@ -169,9 +169,17 @@ where
     }
 
     /// Returns the configured profile when the collateral pool cannot pay `seized` as tokens.
-    async fn collateral_share_receiver(&self, pool: Principal, token: &ChainToken, seized: &Nat) -> Option<Principal> {
-        let payout = self.share_payout.as_ref()?;
-        if *seized == 0u8 || !payout.policy.wants_shares(pool, seized.clone()).await {
+    async fn collateral_share_receiver(
+        &self,
+        liquidity: Option<&mut LiquidityBudget<'_>>,
+        pool: Principal,
+        token: &ChainToken,
+        seized: &Nat,
+    ) -> Option<Principal> {
+        let (Some(payout), Some(liquidity)) = (&self.share_payout, liquidity) else {
+            return None;
+        };
+        if *seized == 0u8 || !liquidity.wants_shares(pool, seized).await {
             return None;
         }
         let amount = ChainTokenAmount::from_raw(token.clone(), seized.clone());
@@ -556,6 +564,8 @@ where
 {
     async fn process(&self, users: &'a Vec<LiquidatebleUser>) -> Result<Vec<ExecutorRequest>, String> {
         let mut result: Vec<ExecutorRequest> = Vec::new();
+        // The liquidations of the last pass ran before this one, so this budget starts from the chain.
+        let mut pool_liquidity = self.share_payout.as_ref().map(|payout| payout.policy.start_pass());
 
         // Prefetch balances for all debt assets we might need
         let mut balances = self.prefetch_balances_for_users(users).await?;
@@ -913,6 +923,7 @@ where
 
             let collateral_share_receiver = self
                 .collateral_share_receiver(
+                    pool_liquidity.as_mut(),
                     collateral_position.pool_id,
                     &collateral_token,
                     &gross_estimated_collateral,
@@ -984,7 +995,7 @@ mod tests {
     use crate::approval_state::ApprovalState;
     use crate::config::MockConfigTrait;
     use crate::liquidation::collateral_service::{LiquidationEstimation, MockCollateralServiceTrait};
-    use crate::liquidation::share_payout_policy::MockSharePayoutPolicy;
+    use crate::liquidation::share_position_adapter::MockSharePositions;
     use candid::{Nat, Principal};
     use liquidium_pipeline_core::account::actions::MockAccountInfo;
     use liquidium_pipeline_core::tokens::token_registry::MockTokenRegistryTrait;
@@ -1065,6 +1076,23 @@ mod tests {
             health_factor: Nat::from(hf),
             weighted_liquidation_threshold: Nat::from(8500u64),
         }
+    }
+
+    /// Returns a policy that fails the test when it reads a pool.
+    fn never_asked_policy() -> LiquidityPayoutPolicy {
+        let mut positions = MockSharePositions::new();
+        positions.expect_available_liquidity().times(0);
+        LiquidityPayoutPolicy::new(Arc::new(positions), 500)
+    }
+
+    /// Returns a policy with no margin, whose collateral pool `en2mt` has `liquidity` in one chain read.
+    fn policy_with_liquidity(liquidity: u64) -> LiquidityPayoutPolicy {
+        let mut positions = MockSharePositions::new();
+        positions.expect_available_liquidity().times(1).returning(move |pool| {
+            assert_eq!(pool, p("en2mt-fyaaa-aaaae-qkefq-cai"));
+            Ok(Nat::from(liquidity))
+        });
+        LiquidityPayoutPolicy::new(Arc::new(positions), 0)
     }
 
     // Happy path: same asset for debt and collateral, no swap needed, one ExecutorRequest emitted.
@@ -1395,12 +1423,6 @@ mod tests {
         );
     }
 
-    fn never_asked_policy() -> MockSharePayoutPolicy {
-        let mut policy = MockSharePayoutPolicy::new();
-        policy.expect_wants_shares().times(0);
-        policy
-    }
-
     /// A ckUSDC debt with ICP collateral, which needs a swap. The trader and the liquidator are different accounts.
     fn swap_case() -> (
         SimpleLiquidationStrategy<MockConfigTrait, MockTokenRegistryTrait, MockCollateralServiceTrait>,
@@ -1497,19 +1519,11 @@ mod tests {
     #[tokio::test]
     async fn a_share_payout_request_names_the_resolved_profile() {
         let (strategy, user) = swap_case();
-        let mut policy = MockSharePayoutPolicy::new();
-        policy
-            .expect_wants_shares()
-            .times(1)
-            .returning(|pool, expected_seized| {
-                assert_eq!(pool, p("en2mt-fyaaa-aaaae-qkefq-cai"));
-                // The seized amount before the ledger fee.
-                assert_eq!(expected_seized, Nat::from(200_000_000u64));
-                true
-            });
+        // The pool is 1 unit short of the seized amount before the ledger fee.
+        let policy = policy_with_liquidity(199_999_999);
 
         let res = strategy
-            .with_share_payout(Principal::management_canister(), Arc::new(policy))
+            .with_share_payout(Principal::management_canister(), policy)
             .process(&vec![user])
             .await
             .unwrap();
@@ -1532,11 +1546,11 @@ mod tests {
     #[tokio::test]
     async fn a_pool_that_can_pay_keeps_the_token_payout_to_the_trader() {
         let (strategy, user) = swap_case();
-        let mut policy = MockSharePayoutPolicy::new();
-        policy.expect_wants_shares().times(1).returning(|_, _| false);
+        // The pool can pay exactly the seized amount before the ledger fee.
+        let policy = policy_with_liquidity(200_000_000);
 
         let res = strategy
-            .with_share_payout(Principal::management_canister(), Arc::new(policy))
+            .with_share_payout(Principal::management_canister(), policy)
             .process(&vec![user])
             .await
             .unwrap();
@@ -2156,7 +2170,7 @@ mod tests {
             balance_service,
             Arc::new(ApprovalState::new()),
         )
-        .with_share_payout(Principal::management_canister(), Arc::new(never_asked_policy()));
+        .with_share_payout(Principal::management_canister(), never_asked_policy());
 
         let pool = p("mxzaz-hqaaa-aaaar-qaada-cai");
         let borrower = p("user-pure-bad-debt");

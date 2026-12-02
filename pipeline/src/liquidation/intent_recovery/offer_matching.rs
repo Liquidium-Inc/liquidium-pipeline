@@ -12,7 +12,7 @@ use crate::liquidation::ledger_party_utils::{is_default_account, is_owned_by};
 
 /// The canister writes the liquidation id into the memo of the offer transfer, as 16 bytes.
 const LIQUIDATION_MEMO_BYTES: usize = 16;
-/// A transfer can be this much older than the journal entry, for a difference between the two clocks.
+/// Allows an offer transfer to precede its journal entry by this many seconds when the clocks differ.
 const CLOCK_TOLERANCE_SECS: i64 = 120;
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -57,7 +57,7 @@ pub(super) fn liquidation_id_from_memo(memo: &[u8]) -> Option<u128> {
 }
 
 /// Returns the liquidation ids of the transfers that can be the offer of `query`.
-/// Such a transfer goes from the liquidator to the debt pool, has the exact offer amount, is not older than the entry, and has an id as memo.
+/// Includes delayed transfers because the canister's funding call has no deadline.
 pub(super) fn offer_candidates(query: &OfferQuery, transfers: &[LedgerTransfer]) -> Vec<u128> {
     let earliest_nanos = (query.created_at - CLOCK_TOLERANCE_SECS).max(0) as u64 * NANOS_PER_SEC;
     let mut ids: Vec<u128> = transfers
@@ -65,7 +65,7 @@ pub(super) fn offer_candidates(query: &OfferQuery, transfers: &[LedgerTransfer])
         .filter(|transfer| is_default_account(&transfer.from, query.liquidator))
         .filter(|transfer| is_owned_by(&transfer.to, query.debt_pool))
         .filter(|transfer| transfer.amount == query.offer)
-        // A transfer without a time cannot be placed after the entry, so it does not count.
+        // Requires a time no earlier than the entry's clock tolerance, without a completion deadline.
         .filter(|transfer| transfer.timestamp_nanos.is_some_and(|time| time >= earliest_nanos))
         .filter_map(|transfer| transfer.memo.as_deref().and_then(liquidation_id_from_memo))
         .collect();

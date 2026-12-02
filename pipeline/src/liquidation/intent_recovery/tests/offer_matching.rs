@@ -71,6 +71,13 @@ fn offer_candidates_follow_each_condition() {
             vec![1833],
         ),
         ("older than the entry", offer_transfer(1833, OFFER, -121), vec![]),
+        (
+            "funding delayed seventeen minutes",
+            offer_transfer(1833, OFFER, 1_020),
+            vec![1833],
+        ),
+        ("funding delayed twenty minutes", offer_transfer(1833, OFFER, 1_200), vec![1833]),
+        ("funding delayed eight days", offer_transfer(1833, OFFER, 8 * 86_400), vec![1833]),
         ("one unit less", offer_transfer(1833, OFFER - 1, 1), vec![]),
         ("one unit more", offer_transfer(1833, OFFER + 1, 1), vec![]),
         ("another sender", other_sender, vec![]),

@@ -10,6 +10,7 @@ use super::super::{IntentRecovery, RecoverySummary};
 use super::*;
 use crate::persistance::sqlite::SqliteWalStore;
 use crate::persistance::{LiquidationIntentStatus, LiquidationIntentStore, ResultStatus, WalStore};
+use crate::stages::executor::ExecutionReceipt;
 use crate::wal::decode_receipt_wrapper;
 
 struct Fixture {
@@ -34,25 +35,10 @@ impl Fixture {
 
     /// Runs the recovery with the given ledger transfers and canister results.
     async fn recover(&self, transfers: Vec<LedgerTransfer>, results: Vec<LiquidationResult>) -> RecoverySummary {
-        let mut history = MockLedgerHistoryBackend::new();
-        history.expect_recent_transfers().returning(move |ledger, account, _| {
-            assert_eq!(ledger, debt_ledger());
-            assert_eq!(account.owner, liquidator());
-            Ok(transfers.clone())
-        });
-        let mut agent = MockPipelineAgent::new();
-        agent
-            .expect_call_query::<Result<LiquidationResult, ProtocolError>>()
-            .returning(move |_, method, arg| {
-                assert_eq!(method, "get_liquidation");
-                let id = Decode!(&arg, u128).unwrap();
-                results
-                    .iter()
-                    .find(|result| result.id == id)
-                    .cloned()
-                    .map(Ok)
-                    .ok_or_else(|| format!("no liquidation {id}"))
-            });
+        self.recover_with(history_of(transfers), agent_with(results)).await
+    }
+
+    async fn recover_with(&self, history: MockLedgerHistoryBackend, agent: MockPipelineAgent) -> RecoverySummary {
         IntentRecovery::new(
             Arc::new(agent),
             self.store.clone(),
@@ -63,6 +49,37 @@ impl Fixture {
         .resolve_ambiguous()
         .await
         .unwrap()
+    }
+
+    /// Adds an entry whose call answered but whose row write failed, so the entry holds the liquidation id of `result`.
+    async fn lose_row_write(&self, intent_id: &str, result: LiquidationResult) {
+        self.store.create_submitting(intent_id, &request(false)).await.unwrap();
+        let receipt = ExecutionReceipt::from_result(request(false), result);
+        self.store
+            .mark_ambiguous(intent_id, "execution insert failed", Some(receipt))
+            .await
+            .unwrap();
+    }
+
+    /// Sets the time when the bot wrote entry `intent_id`.
+    fn set_created_at(&self, intent_id: &str, created_at: i64) {
+        self.update_entry(intent_id, &format!("created_at = {created_at}"));
+    }
+
+    /// Makes the saved request of entry `intent_id` unreadable, as after a change of its format.
+    fn corrupt_request(&self, intent_id: &str) {
+        self.update_entry(intent_id, "request_json = '{}'");
+    }
+
+    fn update_entry(&self, intent_id: &str, assignment: &str) {
+        use diesel::connection::SimpleConnection;
+        use diesel::{Connection, SqliteConnection};
+        SqliteConnection::establish(self._file.path().to_str().unwrap())
+            .unwrap()
+            .batch_execute(&format!(
+                "UPDATE liquidation_intents SET {assignment} WHERE intent_id = '{intent_id}'"
+            ))
+            .unwrap();
     }
 
     /// Adds one more entry with an unknown outcome, as after another stop during a call.
@@ -79,11 +96,45 @@ impl Fixture {
     }
 }
 
+/// A ledger index that returns `transfers` to each read.
+fn history_of(transfers: Vec<LedgerTransfer>) -> MockLedgerHistoryBackend {
+    let mut history = MockLedgerHistoryBackend::new();
+    history.expect_recent_transfers().returning(move |ledger, account, _| {
+        assert_eq!(ledger, debt_ledger());
+        assert_eq!(account.owner, liquidator());
+        Ok(transfers.clone())
+    });
+    history
+}
+
+/// A lending canister that answers `get_liquidation` from `results`.
+fn agent_with(results: Vec<LiquidationResult>) -> MockPipelineAgent {
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_query::<Result<LiquidationResult, ProtocolError>>()
+        .returning(move |_, method, arg| {
+            assert_eq!(method, "get_liquidation");
+            let id = Decode!(&arg, u128).unwrap();
+            results
+                .iter()
+                .find(|result| result.id == id)
+                .cloned()
+                .map(Ok)
+                .ok_or_else(|| format!("no liquidation {id}"))
+        });
+    agent
+}
+
+/// The offer transfer of liquidation `id`, made at `at` seconds.
+fn offer_at(id: u128, at: i64) -> LedgerTransfer {
+    let mut transfer = offer_transfer(id, OFFER, 0);
+    transfer.timestamp_nanos = Some(at as u64 * 1_000_000_000);
+    transfer
+}
+
 /// The offer transfer of a journal entry that the test wrote now.
 fn fresh_offer(id: u128) -> LedgerTransfer {
-    let mut transfer = offer_transfer(id, OFFER, 0);
-    transfer.timestamp_nanos = Some(crate::utils::now_ts() as u64 * 1_000_000_000);
-    transfer
+    offer_at(id, crate::utils::now_ts())
 }
 
 fn recovered(count: usize) -> RecoverySummary {
@@ -180,25 +231,19 @@ async fn a_result_that_does_not_fit_the_request_leaves_the_entry_open() {
 /// An operator possibly moved the collateral of an old entry by hand, so the recovery does not make a row for it.
 #[tokio::test]
 async fn an_entry_older_than_a_week_stays_for_an_operator() {
-    use diesel::connection::SimpleConnection;
-    use diesel::{Connection, SqliteConnection};
     let fixture = Fixture::with_interrupted(vec![("intent-1", request(false))]).await;
-    let eight_days_ago = crate::utils::now_ts() - 8 * 24 * 3_600;
-    SqliteConnection::establish(fixture._file.path().to_str().unwrap())
-        .unwrap()
-        .batch_execute(&format!("UPDATE liquidation_intents SET created_at = {eight_days_ago}"))
-        .unwrap();
+    let created_at = crate::utils::now_ts() - 8 * 24 * 3_600;
+    fixture.set_created_at("intent-1", created_at);
 
-    // The mocks have no expectation for a ledger read or a canister call, so either one fails the test.
-    let recovery = IntentRecovery::new(
-        Arc::new(MockPipelineAgent::new()),
-        fixture.store.clone(),
-        Arc::new(MockLedgerHistoryBackend::new()),
-        p("nja4y-2yaaa-aaaae-qddxa-cai"),
-        liquidator(),
-    );
+    // The canister mock has no expectation, so a canister call fails the test.
+    let summary = fixture
+        .recover_with(
+            history_of(vec![offer_at(1833, created_at + 5)]),
+            MockPipelineAgent::new(),
+        )
+        .await;
 
-    assert_eq!(recovery.resolve_ambiguous().await.unwrap(), open(1));
+    assert_eq!(summary, open(1));
     assert_eq!(
         fixture.intent_status("intent-1").await,
         LiquidationIntentStatus::Ambiguous
@@ -294,4 +339,170 @@ async fn an_id_that_a_failed_entry_holds_is_no_candidate() {
         LiquidationIntentStatus::Accepted
     );
     assert!(fixture.store.get_result("1834").await.unwrap().is_some());
+}
+
+/// Entry A is just older than a week and entry B just younger, with the same offer. Only A's transfer is on the ledger.
+/// A expired, but its transfer still belongs to it, so B must not take it.
+#[tokio::test]
+async fn an_expired_entry_still_competes_for_its_transfer() {
+    let fixture = Fixture::with_interrupted(vec![("intent-a", request(false)), ("intent-b", request(false))]).await;
+    let week = 7 * 24 * 3_600;
+    let a_at = crate::utils::now_ts() - week - 10;
+    fixture.set_created_at("intent-a", a_at);
+    fixture.set_created_at("intent-b", a_at + 60);
+
+    let summary = fixture
+        .recover(vec![offer_at(1833, a_at + 5)], vec![result(1833, None)])
+        .await;
+
+    assert_eq!(summary, open(2));
+    assert!(fixture.store.get_result("1833").await.unwrap().is_none());
+}
+
+/// The call answered with liquidation 1833, but the row write failed.
+/// A second transfer with the same offer does not make it unclear.
+#[tokio::test]
+async fn an_entry_that_holds_its_id_is_closed_by_that_id() {
+    let fixture = Fixture::with_interrupted(Vec::new()).await;
+    fixture.lose_row_write("intent-1", result(1833, None)).await;
+
+    let summary = fixture
+        .recover(
+            vec![fresh_offer(1833), fresh_offer(1834)],
+            vec![result(1833, None), result(1834, None)],
+        )
+        .await;
+
+    assert_eq!(summary, recovered(1));
+    assert_eq!(
+        fixture.intent_status("intent-1").await,
+        LiquidationIntentStatus::Accepted
+    );
+    assert!(fixture.store.get_result("1833").await.unwrap().is_some());
+    assert!(fixture.store.get_result("1834").await.unwrap().is_none());
+}
+
+/// Keeps an expired entry's competing claim because its funding call can still finish later.
+#[tokio::test]
+async fn an_expired_entry_does_not_release_a_transfer_by_age_alone() {
+    let fixture = Fixture::with_interrupted(vec![("intent-a", request(false)), ("intent-b", request(false))]).await;
+    fixture.set_created_at("intent-a", crate::utils::now_ts() - 8 * 24 * 3_600);
+
+    let summary = fixture.recover(vec![fresh_offer(1833)], vec![result(1833, None)]).await;
+
+    assert_eq!(summary, open(2));
+    assert!(fixture.store.get_result("1833").await.unwrap().is_none());
+    for intent_id in ["intent-a", "intent-b"] {
+        assert_eq!(fixture.intent_status(intent_id).await, LiquidationIntentStatus::Ambiguous);
+    }
+}
+
+/// Recovers a verified saved id despite an unreadable competing request, without assigning unknown ids by age.
+#[tokio::test]
+async fn a_failed_search_holds_only_the_entries_that_can_share_its_offer() {
+    let day_ago = crate::utils::now_ts() - 24 * 3_600;
+    let fixture = Fixture::with_interrupted(vec![
+        ("unreadable", request(false)),
+        ("same-time", request(false)),
+        ("day-old", request(false)),
+    ])
+    .await;
+    fixture.corrupt_request("unreadable");
+    fixture.set_created_at("day-old", day_ago);
+    fixture.lose_row_write("holds-id", result(1835, None)).await;
+
+    let summary = fixture
+        .recover(
+            vec![fresh_offer(1833), offer_at(1834, day_ago + 5)],
+            vec![result(1833, None), result(1834, None), result(1835, None)],
+        )
+        .await;
+
+    assert_eq!(
+        summary,
+        RecoverySummary {
+            recovered: 1,
+            open: 3,
+            ..RecoverySummary::default()
+        }
+    );
+    for (intent_id, status) in [
+        ("unreadable", LiquidationIntentStatus::Ambiguous),
+        ("same-time", LiquidationIntentStatus::Ambiguous),
+        ("day-old", LiquidationIntentStatus::Ambiguous),
+        ("holds-id", LiquidationIntentStatus::Accepted),
+    ] {
+        assert_eq!(fixture.intent_status(intent_id).await, status, "{intent_id}");
+    }
+    assert!(fixture.store.get_result("1833").await.unwrap().is_none());
+    assert!(fixture.store.get_result("1834").await.unwrap().is_none());
+    assert!(fixture.store.get_result("1835").await.unwrap().is_some());
+}
+
+/// Recovers delayed funding only when no other entry can own its transfer.
+#[tokio::test]
+async fn delayed_funding_is_not_given_to_a_newer_entry() {
+    for has_newer_entry in [false, true] {
+        let mut requests = vec![("delayed", request(false))];
+        if has_newer_entry {
+            requests.push(("newer", request(false)));
+        }
+        let fixture = Fixture::with_interrupted(requests).await;
+        fixture.set_created_at("delayed", crate::utils::now_ts() - 20 * 60);
+
+        let summary = fixture.recover(vec![fresh_offer(1833)], vec![result(1833, None)]).await;
+
+        if has_newer_entry {
+            assert_eq!(summary, open(2));
+            assert!(fixture.store.get_result("1833").await.unwrap().is_none());
+            for intent_id in ["delayed", "newer"] {
+                assert_eq!(fixture.intent_status(intent_id).await, LiquidationIntentStatus::Ambiguous);
+            }
+        } else {
+            assert_eq!(summary, recovered(1));
+            assert_eq!(fixture.intent_status("delayed").await, LiquidationIntentStatus::Accepted);
+            assert!(fixture.store.get_result("1833").await.unwrap().is_some());
+        }
+    }
+}
+
+/// Blocks a competing offer when its ledger search fails, even when its entry is old.
+/// Allows an offer from another pool or for another amount to recover independently.
+#[tokio::test]
+async fn a_failed_search_blocks_only_matching_offers_without_a_time_limit() {
+    for (same_pool, same_amount) in [(true, true), (false, true), (true, false)] {
+        let mut unavailable = request(false);
+        if !same_pool {
+            unavailable.liquidation.debt_pool_id = Principal::management_canister();
+        }
+        if !same_amount {
+            unavailable.liquidation.debt_amount += Nat::from(1u8);
+        }
+        let fixture = Fixture::with_interrupted(vec![("unavailable", unavailable), ("newer", request(false))]).await;
+        fixture.set_created_at("unavailable", crate::utils::now_ts() - 20 * 60);
+        let mut history = MockLedgerHistoryBackend::new();
+        let mut reads = mockall::Sequence::new();
+        history
+            .expect_recent_transfers()
+            .times(1)
+            .in_sequence(&mut reads)
+            .returning(|_, _, _| Err("index unavailable".to_string()));
+        history
+            .expect_recent_transfers()
+            .times(1)
+            .in_sequence(&mut reads)
+            .returning(|_, _, _| Ok(vec![fresh_offer(1833)]));
+
+        let summary = fixture.recover_with(history, agent_with(vec![result(1833, None)])).await;
+
+        if same_pool && same_amount {
+            assert_eq!(summary, open(2));
+            assert!(fixture.store.get_result("1833").await.unwrap().is_none());
+        } else {
+            assert_eq!(summary.recovered, 1);
+            assert_eq!(summary.open, 1);
+            assert_eq!(fixture.intent_status("newer").await, LiquidationIntentStatus::Accepted);
+            assert!(fixture.store.get_result("1833").await.unwrap().is_some());
+        }
+    }
 }
