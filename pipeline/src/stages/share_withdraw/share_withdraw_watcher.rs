@@ -73,6 +73,22 @@ struct HeldRow {
     holding: ShareHolding,
 }
 
+/// The pools of one tick: the held rows with shares left in each pool, and the pools with an open withdraw.
+struct PoolSlots {
+    rows_by_pool: HashMap<Principal, usize>,
+    /// A full page can hide more rows of a pool. Then no row counts as the last one.
+    page_is_full: bool,
+    /// Each pool has at most one open withdraw, because a two-step payout has no id to tell two payouts apart.
+    busy: HashSet<Principal>,
+}
+
+impl PoolSlots {
+    /// True when the page shows every held row, and no other held row of `pool` has shares left.
+    fn only_row(&self, pool: Principal) -> bool {
+        !self.page_is_full && self.rows_by_pool.get(&pool).copied().unwrap_or(0) <= 1
+    }
+}
+
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub fn new(wal: Arc<D>, positions: Arc<dyn SharePositions>, trader: Principal, liquidator: Principal) -> Self {
         Self {
@@ -102,7 +118,25 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         if rows.is_empty() {
             return Ok(());
         }
+        let held = self.decode_held(rows).await;
+        self.log_totals(&held);
+        let mut pools = self.pool_slots(&held).await?;
 
+        for mut entry in held {
+            // The worker stops this step at its time limit. Thus the step stops between rows, and not during a withdraw call.
+            if started.elapsed() > TICK_BUDGET {
+                break;
+            }
+            self.announce(&entry).await;
+            if let Err(error) = self.step(&mut entry, &mut pools).await {
+                warn!(liq_id = %entry.row.id, "[shares] step failed: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the held rows with their decoded state. A row without a readable share state goes to an operator.
+    async fn decode_held(&self, rows: Vec<LiqResultRecord>) -> Vec<HeldRow> {
         let mut held = Vec::with_capacity(rows.len());
         for row in rows {
             match decode_receipt_wrapper(&row) {
@@ -114,64 +148,57 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 Err(error) => self.park_unreadable(&row.id, &error).await,
             }
         }
+        held
+    }
 
+    /// Returns the pool slots of this tick, from the held rows and the parked rows.
+    async fn pool_slots(&self, held: &[HeldRow]) -> Result<PoolSlots, String> {
         let mut rows_by_pool: HashMap<Principal, usize> = HashMap::new();
-        // A full page can hide more rows of a pool. Then no row counts as the last one.
-        let page_is_full = held.len() >= HELD_ROWS_PER_TICK;
         for entry in held.iter().filter(|entry| entry.holding.remaining() != 0u8) {
             *rows_by_pool.entry(entry.holding.pool).or_insert(0) += 1;
         }
-        self.log_totals(&held);
-
-        // Each pool has at most one open withdraw, because a two-step payout has no id to tell two payouts apart.
         // A parked row with an open withdraw counts too, because its payout can still arrive.
-        let mut busy_pools = self.parked_pools_with_open_withdraw().await?;
-        busy_pools.extend(
+        let mut busy = self.parked_pools_with_open_withdraw().await?;
+        busy.extend(
             held.iter()
                 .filter(|entry| entry.holding.open.is_some())
                 .map(|entry| entry.holding.pool),
         );
+        Ok(PoolSlots {
+            rows_by_pool,
+            page_is_full: held.len() >= HELD_ROWS_PER_TICK,
+            busy,
+        })
+    }
 
-        for mut entry in held {
-            // The worker stops this step at its time limit. Thus the step stops between rows, and not during a withdraw call.
-            if started.elapsed() > TICK_BUDGET {
-                break;
-            }
-            self.announce(&entry).await;
-            let pool = entry.holding.pool;
-            let only_row = !page_is_full && rows_by_pool.get(&pool).copied().unwrap_or(0) <= 1;
-            let result = match entry.holding.open.clone() {
-                Some(OpenWithdraw::Accepted {
-                    outflow_id,
-                    amount,
-                    after_index,
-                    at,
-                }) => self.check_payout(&mut entry, outflow_id, amount, after_index, at).await,
-                Some(OpenWithdraw::Submitting {
-                    amount,
-                    shares_before,
-                    at,
-                    ..
-                }) => {
-                    self.resolve_unknown_withdraw(&mut entry, amount, shares_before, at)
-                        .await
+    /// Moves one held row one step, by the state of its open withdraw.
+    /// A row without an open withdraw starts one only when no other row of its pool has one.
+    async fn step(&self, entry: &mut HeldRow, pools: &mut PoolSlots) -> Result<(), String> {
+        let pool = entry.holding.pool;
+        match entry.holding.open.clone() {
+            Some(OpenWithdraw::Accepted {
+                outflow_id,
+                amount,
+                after_index,
+                at,
+            }) => self.check_payout(entry, outflow_id, amount, after_index, at).await,
+            Some(OpenWithdraw::Submitting {
+                amount,
+                shares_before,
+                at,
+                ..
+            }) => self.resolve_unknown_withdraw(entry, amount, shares_before, at).await,
+            None if pools.busy.contains(&pool) => Ok(()),
+            None => {
+                let started = self.start_withdraw(entry, pools.only_row(pool)).await;
+                // Only a row whose withdraw started takes the pool.
+                // A row that waits leaves the pool to the next row.
+                if entry.holding.open.is_some() {
+                    pools.busy.insert(pool);
                 }
-                None if busy_pools.contains(&pool) => Ok(()),
-                None => {
-                    let started = self.start_withdraw(&mut entry, only_row).await;
-                    // Only a row whose withdraw started takes the pool.
-                    // A row that waits leaves the pool to the next row.
-                    if entry.holding.open.is_some() {
-                        busy_pools.insert(pool);
-                    }
-                    started
-                }
-            };
-            if let Err(error) = result {
-                warn!(liq_id = %entry.row.id, "[shares] step failed: {error}");
+                started
             }
         }
-        Ok(())
     }
 
     /// Returns the pools in which a row that waits for an operator still has an open withdraw.
