@@ -93,11 +93,22 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         let mut searched = Vec::with_capacity(entries.len());
         let mut unsearched_requests = Vec::new();
         for entry in &entries {
-            match self.search(entry).await {
+            let request = match serde_json::from_str::<ExecutorRequest>(&entry.request_json) {
+                Ok(request) => request,
+                Err(error) => {
+                    warn!(
+                        intent_id = %entry.intent_id,
+                        "[recovery] entry stays open: the saved request cannot be read: {error}"
+                    );
+                    unsearched_requests.push(None);
+                    continue;
+                }
+            };
+            match self.search(entry, &request).await {
                 Ok(found) => searched.push(found),
                 Err(error) => {
                     warn!(intent_id = %entry.intent_id, "[recovery] entry stays open: {error}");
-                    unsearched_requests.push(serde_json::from_str::<ExecutorRequest>(&entry.request_json).ok());
+                    unsearched_requests.push(Some(request));
                 }
             }
         }
@@ -137,11 +148,13 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         Ok(summary)
     }
 
-    /// Returns the request of the entry and the ids that can be its offer.
+    /// Returns the entry with the ids that can be its offer.
     /// An entry that already holds an id, because its row write failed, has only that id.
-    async fn search<'a>(&self, entry: &'a LiquidationIntentRecord) -> Result<Searched<'a>, String> {
-        let request: ExecutorRequest = serde_json::from_str(&entry.request_json)
-            .map_err(|error| format!("the saved request cannot be read: {error}"))?;
+    async fn search<'a>(
+        &self,
+        entry: &'a LiquidationIntentRecord,
+        request: &ExecutorRequest,
+    ) -> Result<Searched<'a>, String> {
         let expired = now_ts() - entry.created_at > MAX_ENTRY_AGE_SECS;
         let searched = |candidates| Searched {
             entry,

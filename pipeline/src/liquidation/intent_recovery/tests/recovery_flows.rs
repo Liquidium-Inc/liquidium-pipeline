@@ -393,7 +393,10 @@ async fn an_expired_entry_does_not_release_a_transfer_by_age_alone() {
     assert_eq!(summary, open(2));
     assert!(fixture.store.get_result("1833").await.unwrap().is_none());
     for intent_id in ["intent-a", "intent-b"] {
-        assert_eq!(fixture.intent_status(intent_id).await, LiquidationIntentStatus::Ambiguous);
+        assert_eq!(
+            fixture.intent_status(intent_id).await,
+            LiquidationIntentStatus::Ambiguous
+        );
     }
 }
 
@@ -456,11 +459,17 @@ async fn delayed_funding_is_not_given_to_a_newer_entry() {
             assert_eq!(summary, open(2));
             assert!(fixture.store.get_result("1833").await.unwrap().is_none());
             for intent_id in ["delayed", "newer"] {
-                assert_eq!(fixture.intent_status(intent_id).await, LiquidationIntentStatus::Ambiguous);
+                assert_eq!(
+                    fixture.intent_status(intent_id).await,
+                    LiquidationIntentStatus::Ambiguous
+                );
             }
         } else {
             assert_eq!(summary, recovered(1));
-            assert_eq!(fixture.intent_status("delayed").await, LiquidationIntentStatus::Accepted);
+            assert_eq!(
+                fixture.intent_status("delayed").await,
+                LiquidationIntentStatus::Accepted
+            );
             assert!(fixture.store.get_result("1833").await.unwrap().is_some());
         }
     }
@@ -493,7 +502,9 @@ async fn a_failed_search_blocks_only_matching_offers_without_a_time_limit() {
             .in_sequence(&mut reads)
             .returning(|_, _, _| Ok(vec![fresh_offer(1833)]));
 
-        let summary = fixture.recover_with(history, agent_with(vec![result(1833, None)])).await;
+        let summary = fixture
+            .recover_with(history, agent_with(vec![result(1833, None)]))
+            .await;
 
         if same_pool && same_amount {
             assert_eq!(summary, open(2));
