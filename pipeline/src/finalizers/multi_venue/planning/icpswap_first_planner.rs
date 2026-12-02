@@ -416,11 +416,7 @@ fn side_cost_total(preview: &VenueRoutePreview) -> Nat {
 
 /// An output after side costs, never below zero.
 fn after_side_costs(output: &Nat, side_costs: &Nat) -> Nat {
-    if output > side_costs {
-        output.clone() - side_costs.clone()
-    } else {
-        Nat::from(0u8)
-    }
+    crate::utils::nat_saturating_sub(output, side_costs)
 }
 
 /// Startup notice that a configured test allocation has switched the oracle

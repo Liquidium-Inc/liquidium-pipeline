@@ -2,6 +2,8 @@
 use candid::{Nat, Principal};
 use serde::{Deserialize, Serialize};
 
+use crate::utils::nat_saturating_sub;
+
 /// A withdraw that is not finished.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum OpenWithdraw {
@@ -70,20 +72,12 @@ impl ShareHolding {
     /// Returns the amount that the row still has in the position.
     pub fn remaining(&self) -> Nat {
         let gone = self.withdrawn.clone() + self.written_off.clone();
-        if self.seized > gone {
-            self.seized.clone() - gone
-        } else {
-            Nat::from(0u8)
-        }
+        nat_saturating_sub(&self.seized, &gone)
     }
 
     /// Returns the supply interest: the amount that the withdraws took above the seized amount.
     pub fn interest(&self) -> Nat {
-        if self.withdrawn > self.seized {
-            self.withdrawn.clone() - self.seized.clone()
-        } else {
-            Nat::from(0u8)
-        }
+        nat_saturating_sub(&self.withdrawn, &self.seized)
     }
 
     /// Returns the seconds between the liquidation and the release to the swap, or until `now` while it is held.

@@ -266,11 +266,7 @@ impl MultiVenueFinalizer {
         let destination = recovery_destination(&collateral.token, &recovery.recovery_account)?;
         // The transfer pays one ledger fee from the collateral.
         let fee = collateral.token.fee();
-        let amount = if collateral.value > fee {
-            collateral.value.clone() - fee
-        } else {
-            Nat::from(0u8)
-        };
+        let amount = crate::utils::nat_saturating_sub(&collateral.value, &fee);
         // Collateral that cannot pay its own fee does not move. Its sweep is complete when it is planned.
         let status = if amount == 0u8 {
             RecoverySweepStatus::Completed

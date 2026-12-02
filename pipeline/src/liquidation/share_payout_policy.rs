@@ -8,7 +8,7 @@ use tracing::warn;
 
 use crate::liquidation::liquidation_math::BPS_ONE;
 use crate::liquidation::share_position_adapter::SharePositions;
-use crate::utils::now_ts;
+use crate::utils::{nat_saturating_sub, now_ts};
 
 /// One liquidity read serves the candidates of one strategy cycle.
 const LIQUIDITY_CACHE_SECS: i64 = 5;
@@ -52,12 +52,7 @@ impl LiquidityPayoutPolicy {
     /// Only payouts that the chain does not show yet count.
     async fn liquidity(&self, pool: Principal) -> Result<Nat, String> {
         let chain = self.chain_liquidity(pool).await?;
-        let reserved = self.reserved(pool);
-        Ok(if chain > reserved {
-            chain - reserved
-        } else {
-            Nat::from(0u8)
-        })
+        Ok(nat_saturating_sub(&chain, &self.reserved(pool)))
     }
 
     async fn chain_liquidity(&self, pool: Principal) -> Result<Nat, String> {

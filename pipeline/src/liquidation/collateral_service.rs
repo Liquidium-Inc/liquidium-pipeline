@@ -7,6 +7,7 @@ use log::debug;
 use crate::{
     liquidation::liquidation_math::{close_cap, compute_liquidation_amounts, max_repay_from_collateral},
     price_oracle::price_oracle::PriceOracle,
+    utils::nat_saturating_sub,
 };
 
 use liquidium_pipeline_core::types::protocol_types::{Asset, Assets, LiquidateblePosition, LiquidatebleUser};
@@ -140,22 +141,14 @@ impl<P: PriceOracle> CollateralServiceTrait for CollateralService<P> {
                 && p.account == collateral_position.account
         }) {
             let total_taken = seized_native.clone() + fee_native.clone();
-            pos.collateral_amount = if pos.collateral_amount > total_taken {
-                pos.collateral_amount.clone() - total_taken
-            } else {
-                Nat::from(0u8)
-            };
+            pos.collateral_amount = nat_saturating_sub(&pos.collateral_amount, &total_taken);
         }
 
         // Reduce debt on the targeted debt position by the repayment amount (saturating at zero)
         if let Some(pos) = user.positions.iter_mut().find(|p| {
             p.pool_id == debt_position.pool_id && p.asset == debt_position.asset && p.account == debt_position.account
         }) {
-            pos.debt_amount = if pos.debt_amount > repay_native {
-                pos.debt_amount.clone() - repay_native.clone()
-            } else {
-                Nat::from(0u8)
-            };
+            pos.debt_amount = nat_saturating_sub(&pos.debt_amount, &repay_native);
         }
 
         // Recompute total collateral and weighted liquidation threshold after applying the seize on the chosen collateral position

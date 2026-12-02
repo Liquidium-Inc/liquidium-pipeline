@@ -9,6 +9,7 @@ use super::{
     transfer_state::{IcpswapLedgerTransferState, IcpswapSettlementKind},
     types::{IcpswapState, IcpswapStep},
 };
+use crate::utils::nat_saturating_sub;
 const FUTURE_TIMESTAMP_RETRY_NANOS: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy)]
@@ -444,11 +445,11 @@ async fn reconcile_aged_transfer(
         DurableTransferKind::Funding => {
             let destination_now = destination_now
                 .map_err(|error| format!("failed reading isolated funding destination balance: {error}"))?;
-            let destination_credit = reconciliation::nat_saturating_sub(&destination_now, &destination_before);
+            let destination_credit = nat_saturating_sub(&destination_now, &destination_before);
             let destination_unchanged = destination_now == destination_before;
             let source_debit = source_now
                 .ok()
-                .map(|source_now| reconciliation::nat_saturating_sub(&source_before, &source_now));
+                .map(|source_now| nat_saturating_sub(&source_before, &source_now));
             (
                 classify_isolated_delta(destination_credit, args.amount.clone(), destination_unchanged),
                 source_debit,
@@ -458,11 +459,11 @@ async fn reconcile_aged_transfer(
         DurableTransferKind::FundingSurplus | DurableTransferKind::Settlement(_) => {
             let source_now =
                 source_now.map_err(|error| format!("failed reading isolated settlement source balance: {error}"))?;
-            let source_debit = reconciliation::nat_saturating_sub(&source_before, &source_now);
+            let source_debit = nat_saturating_sub(&source_before, &source_now);
             let source_unchanged = source_now == source_before;
             let destination_credit = destination_now
                 .ok()
-                .map(|destination_now| reconciliation::nat_saturating_sub(&destination_now, &destination_before));
+                .map(|destination_now| nat_saturating_sub(&destination_now, &destination_before));
             (
                 classify_isolated_delta(source_debit, expected_debit, source_unchanged),
                 destination_credit,
