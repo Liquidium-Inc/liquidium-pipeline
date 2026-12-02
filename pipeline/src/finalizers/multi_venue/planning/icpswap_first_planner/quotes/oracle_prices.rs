@@ -3,7 +3,7 @@ use candid::Nat;
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use tracing::{debug, warn};
 
-use super::{IcpswapFirstPlanInput, IcpswapFirstPlanner, plan_input::positive_price};
+use super::{IcpswapFirstPlanInput, IcpswapFirstPlanner};
 use crate::liquidation::collateral_service::USD_QUOTE_CURRENCY;
 
 /// Maps a ledger token onto the symbol the price oracle is keyed by.
@@ -16,6 +16,11 @@ pub(in crate::finalizers::multi_venue) fn oracle_price_symbol(token: &ChainToken
         Some(underlying) if !underlying.is_empty() => underlying.to_string(),
         _ => symbol,
     }
+}
+
+/// Returns the RAY-scaled price when it is above zero, or `None`.
+pub(super) fn positive_price(price_ray: &Nat) -> Option<Nat> {
+    (price_ray > &Nat::from(0u8)).then(|| price_ray.clone())
 }
 
 impl IcpswapFirstPlanner {

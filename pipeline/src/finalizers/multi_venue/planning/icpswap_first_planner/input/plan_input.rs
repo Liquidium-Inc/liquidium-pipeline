@@ -3,7 +3,7 @@ use candid::Nat;
 use liquidium_pipeline_core::tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount};
 use num_traits::ToPrimitive;
 
-use super::{IcpswapFirstPlannerError, RAY_PRICE_SCALE};
+use super::{IcpswapFirstPlannerError, RAY_PRICE_SCALE, oracle_prices::positive_price};
 use crate::{
     finalizers::multi_venue::VenuePlanningContext,
     stages::executor::{ExecutionReceipt, ExecutionStatus},
@@ -181,8 +181,4 @@ impl IcpswapFirstPlanInput {
 pub(crate) fn reference_price_usd(ref_price_ray: &Nat) -> Option<f64> {
     let price = ref_price_ray.0.to_f64()? / RAY_PRICE_SCALE;
     (price.is_finite() && price > 0.0).then_some(price)
-}
-
-pub(super) fn positive_price(price_ray: &Nat) -> Option<Nat> {
-    (price_ray > &Nat::from(0u8)).then(|| price_ray.clone())
 }

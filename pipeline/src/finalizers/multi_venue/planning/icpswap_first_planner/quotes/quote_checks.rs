@@ -5,7 +5,7 @@ use num_traits::ToPrimitive;
 
 use super::{
     BPS_DENOMINATOR, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, RIFT_VENUE_ID,
-    oracle_price_symbol, plan_input::positive_price,
+    oracle_price_symbol, oracle_prices::positive_price,
 };
 use crate::{
     finalizers::multi_venue::{
