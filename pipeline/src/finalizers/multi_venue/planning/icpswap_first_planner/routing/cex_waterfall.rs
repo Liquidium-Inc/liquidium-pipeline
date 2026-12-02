@@ -99,6 +99,96 @@ fn refusal_summary(refusals: &[Refusal], absent: &[&String]) -> String {
         .join("; ")
 }
 
+/// One venue's answer to a quote request for an exact amount.
+enum CexQuote {
+    /// A quote within the impact ceiling, or any quote when the ceiling does not apply.
+    Safe(VenueRoutePreview),
+    /// A quote above the impact ceiling: the book is too thin for this amount.
+    OverCeiling(VenueRoutePreview),
+    /// The venue refused the amount as below its minimum.
+    BelowMinimum(String),
+    /// The venue gave no usable quote. The text says why, without the venue name.
+    Failed(String),
+}
+
+/// What one step of the walk decided.
+enum Step {
+    /// The legs take the whole amount and their plan clears the floor.
+    Done(Vec<VenueRoutePreview>),
+    /// No complete plan yet, so the walk goes on to the next venue.
+    Next,
+}
+
+/// The books of one walk down the waterfall: what is taken, what is left, and what each venue answered.
+struct Walk<'a> {
+    /// The legs that the plan already has before the exchanges, for example the ICPSwap leg.
+    prefix: &'a [VenueRoutePreview],
+    /// The amount that the exchanges must take in total.
+    whole: Nat,
+    /// The part of `whole` that no leg has taken yet.
+    remainder: Nat,
+    legs: Vec<VenueRoutePreview>,
+    /// The pay amount of a thin-book partial or a capped slice that is still the last leg.
+    /// It gives way when the next venue can only take the amount together with it.
+    open_partial: Option<Nat>,
+    refusals: Vec<Refusal>,
+    /// The answer of each venue for the whole amount. The search is conclusive only with one from every venue.
+    answers: Vec<(String, RefusalKind)>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(prefix: &'a [VenueRoutePreview], whole: Nat) -> Self {
+        Self {
+            prefix,
+            remainder: whole.clone(),
+            whole,
+            legs: Vec::new(),
+            open_partial: None,
+            refusals: Vec::new(),
+            answers: Vec::new(),
+        }
+    }
+
+    /// True when a venue already answered for the whole amount.
+    fn answered(&self, venue_id: &str) -> bool {
+        self.answers.iter().any(|(answered, _)| answered == venue_id)
+    }
+
+    /// Records the answer of a venue for the whole amount, once.
+    fn answer(&mut self, venue_id: &str, kind: RefusalKind) {
+        if !self.answered(venue_id) {
+            self.answers.push((venue_id.to_string(), kind));
+        }
+    }
+
+    /// Records a refusal. With `for_whole`, it is also the venue's answer for the whole amount.
+    fn refuse(&mut self, venue_id: &str, refusal: Refusal, for_whole: bool) {
+        if for_whole {
+            self.answer(venue_id, refusal.kind);
+        }
+        self.refusals.push(refusal);
+    }
+
+    /// Adds a leg that takes only a part, and keeps it open for the next venue.
+    fn take_partial(&mut self, partial: VenueRoutePreview) {
+        let taken = partial.request.pay_amount.value.clone();
+        self.remainder -= taken.clone();
+        self.open_partial = Some(taken);
+        self.legs.push(partial);
+    }
+
+    /// Returns the legs without the open partial, which is the last leg.
+    fn legs_before_open_partial(&self) -> &[VenueRoutePreview] {
+        &self.legs[..self.legs.len() - 1]
+    }
+
+    /// Returns the miss of a walk that found no plan.
+    fn into_miss(self, absent: &[&String]) -> OverflowMiss {
+        let kinds: Vec<RefusalKind> = self.answers.iter().map(|(_, kind)| *kind).collect();
+        overflow_miss(&kinds, refusal_summary(&self.refusals, absent))
+    }
+}
+
 impl IcpswapFirstPlanner {
     /// Allocates one CEX amount in policy order. With one exchange enabled the
     /// ceiling does not apply, so the plan accepts what that exchange quotes.
@@ -133,192 +223,241 @@ impl IcpswapFirstPlanner {
             .iter()
             .partition(|venue_id| self.carries(input, venue_id, &pay_value));
         let ceiling_applies = venue_ids.len() > 1;
-        let whole_value = pay_value.clone();
-        let mut legs = Vec::new();
-        let mut remainder = pay_value;
-        let mut refusals = Vec::new();
-        // The answer of each venue for the whole amount. The search is conclusive only with one from every venue.
-        let mut answers: Vec<(&String, RefusalKind)> = Vec::new();
-        // The pay amount of a thin-book partial or a capped slice that is still the
-        // last leg. The $ floor that kept it ignores each later venue's own minimum.
-        let mut open_partial: Option<Nat> = None;
-        for (index, venue_id) in venue_ids.iter().copied().enumerate() {
+        let mut walk = Walk::new(prefix, pay_value);
+
+        // First pass: each venue takes what it can of the remainder, in policy order.
+        for (index, venue_id) in venue_ids.iter().enumerate() {
             let is_last = index + 1 == venue_ids.len();
-            let slice = match self.venue_slice(input, venue_id, is_last, &remainder) {
-                Ok(slice) => slice,
-                Err(refusal) => {
-                    // The cap and a missing price refuse every larger amount too.
-                    answers.push((venue_id, refusal.kind));
-                    refusals.push(refusal);
-                    continue;
-                }
-            };
-            let capped = slice != remainder;
-            // Without earlier legs, the answer for this slice is the venue's answer for the whole amount.
-            let is_whole = slice == whole_value;
-            let refusal = match self.preview_cex(input, venue_id, slice.clone()).await? {
-                VenuePreviewOutcome::Quoted(preview) if !ceiling_applies || self.is_safe_cex(&preview) => {
-                    if capped {
-                        // A capped slice is open too: the rest can be under the next venue's minimum.
-                        legs.push(preview);
-                        open_partial = Some(slice.clone());
-                        remainder -= slice;
-                        continue;
-                    }
-                    let Some(miss) = self.candidate_floor_miss(input, prefix, &legs, &preview)? else {
-                        legs.push(preview);
-                        return Ok(Ok(legs));
-                    };
-                    // The earlier legs stay, so a later venue can still take the same remainder.
-                    Refusal {
-                        reason: format!("{} {miss}", venue_id.to_uppercase()),
-                        kind: RefusalKind::BelowFloor,
-                    }
-                }
-                VenuePreviewOutcome::Quoted(preview) => {
-                    let mut reason = format!(
-                        "{venue_id} quote impact {:.2} bps exceeds {:.2} bps",
-                        preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
-                    );
-                    // A whole quote that also misses the floor cannot help, even without the ceiling.
-                    if is_whole {
-                        let miss = self.candidate_floor_miss(input, prefix, &legs, &preview)?;
-                        let kind = match miss {
-                            Some(_) => RefusalKind::BelowFloor,
-                            None => RefusalKind::Transient,
-                        };
-                        answers.push((venue_id, kind));
-                        if let Some(miss) = miss {
-                            reason = format!("{reason}, and its {miss}");
-                        }
-                    }
-                    if !is_last
-                        && let Some(partial) = self
-                            .search_safe_cex_allocation(input, venue_id, slice.clone())
-                            .await?
-                    {
-                        let left = remainder.clone() - partial.request.pay_amount.value.clone();
-                        let left_amount = ChainTokenAmount::from_raw(input.total_pay.token.clone(), left.clone());
-                        // A dust remainder is never a leg, so the next exchange takes it all.
-                        if input.meets_cex_minimum(&left_amount, self.config.cex_min_exec_usd) {
-                            remainder = left;
-                            open_partial = Some(partial.request.pay_amount.value.clone());
-                            legs.push(partial);
-                        }
-                    }
-                    Refusal {
-                        reason,
-                        kind: RefusalKind::Transient,
-                    }
-                }
-                VenuePreviewOutcome::BelowMinimum(reason) => {
-                    let below = format!("{} amount below minimum ({reason})", venue_id.to_uppercase());
-                    // The partial gives way when this venue can take the whole
-                    // amount; otherwise it stays for a later venue.
-                    let Some(partial_value) = open_partial.clone() else {
-                        if is_whole {
-                            answers.push((venue_id, RefusalKind::Minimum));
-                        }
-                        refusals.push(Refusal {
-                            reason: below,
-                            kind: RefusalKind::Minimum,
-                        });
-                        continue;
-                    };
-                    let whole = remainder.clone() + partial_value.clone();
-                    match self
-                        .whole_amount_quote(input, venue_id, is_last, &whole, ceiling_applies)
-                        .await?
-                    {
-                        Ok((whole_slice, preview)) => {
-                            // The candidate replaces the open partial, which is the last leg.
-                            // Thus the check leaves the partial out.
-                            let miss = if whole_slice == whole {
-                                self.candidate_floor_miss(input, prefix, &legs[..legs.len() - 1], &preview)?
-                            } else {
-                                None
-                            };
-                            if let Some(miss) = miss {
-                                // With one partial, this quote was for the whole amount. The venue is not asked again.
-                                if whole == whole_value {
-                                    answers.push((venue_id, RefusalKind::BelowFloor));
-                                }
-                                refusals.push(Refusal {
-                                    reason: format!("{below}; its quote for the whole amount: {miss}"),
-                                    kind: RefusalKind::BelowFloor,
-                                });
-                                continue;
-                            }
-                            let given_back = legs.pop();
-                            debug_assert!(
-                                given_back
-                                    .as_ref()
-                                    .is_some_and(|leg| leg.request.pay_amount.value == partial_value),
-                                "the open partial is the last leg"
-                            );
-                            info!(
-                                "[multi-venue] liq_id={} {venue_id} takes the whole amount and the {} partial is dropped: the remainder was below the {venue_id} minimum ({reason})",
-                                input.liquidation_id,
-                                given_back.map_or_else(|| "-".to_string(), |leg| leg.venue_id),
-                            );
-                            legs.push(preview);
-                            open_partial = None;
-                            if whole_slice == whole {
-                                return Ok(Ok(legs));
-                            }
-                            remainder = whole - whole_slice;
-                            continue;
-                        }
-                        // The reason is kept: without it the row reports only the minimum.
-                        Err(whole_refusal) => {
-                            if whole == whole_value {
-                                answers.push((venue_id, whole_refusal.kind));
-                            }
-                            Refusal {
-                                reason: format!(
-                                    "{below}; its quote for the whole amount failed: {}",
-                                    whole_refusal.reason
-                                ),
-                                kind: whole_refusal.kind,
-                            }
-                        }
-                    }
-                }
-                VenuePreviewOutcome::Unavailable(error) => Refusal {
-                    reason: format!("{} unavailable ({error})", venue_id.to_uppercase()),
-                    kind: RefusalKind::Transient,
-                },
-                VenuePreviewOutcome::Invalid(error) => Refusal {
-                    reason: format!("{} quote rejected ({error})", venue_id.to_uppercase()),
-                    kind: RefusalKind::Transient,
-                },
-            };
-            if is_whole && !answers.iter().any(|(answered, _)| *answered == venue_id) {
-                answers.push((venue_id, refusal.kind));
+            let step = self
+                .walk_venue(input, &mut walk, venue_id, is_last, ceiling_applies)
+                .await?;
+            if let Step::Done(legs) = step {
+                return Ok(Ok(legs));
             }
-            refusals.push(refusal);
         }
-        // A venue that answered only for a part is asked alone for the whole amount.
+        // Second pass: a venue that answered only for a part is asked alone for the whole amount.
         // The first venue that clears the floor takes it.
-        for venue_id in venue_ids.iter().copied() {
-            if answers.iter().any(|(answered, _)| *answered == venue_id) {
+        for venue_id in &venue_ids {
+            if walk.answered(venue_id) {
                 continue;
             }
-            match self
-                .quote_alone(input, venue_id, &whole_value, prefix, ceiling_applies)
-                .await?
-            {
+            match self.quote_alone(input, venue_id, &walk, ceiling_applies).await? {
                 Ok(preview) => return Ok(Ok(vec![preview])),
-                Err(refusal) => {
-                    answers.push((venue_id, refusal.kind));
-                    refusals.push(refusal);
-                }
+                Err(refusal) => walk.refuse(venue_id, refusal, true),
             }
         }
         // Only an amount every exchange refused as too small is a dead end; an
         // outage, a thin book or a price can clear by the next cycle (audit L17).
-        let kinds: Vec<RefusalKind> = answers.iter().map(|(_, kind)| *kind).collect();
-        Ok(Err(overflow_miss(&kinds, refusal_summary(&refusals, &absent))))
+        Ok(Err(walk.into_miss(&absent)))
+    }
+
+    /// Asks one venue for its slice of the remainder, and applies its answer to the walk.
+    async fn walk_venue(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        walk: &mut Walk<'_>,
+        venue_id: &str,
+        is_last: bool,
+        ceiling_applies: bool,
+    ) -> Result<Step, IcpswapFirstPlannerError> {
+        let venue = venue_id.to_uppercase();
+        let slice = match self.venue_slice(input, venue_id, is_last, &walk.remainder) {
+            Ok(slice) => slice,
+            Err(refusal) => {
+                // The cap and a missing price refuse every larger amount too.
+                walk.refuse(venue_id, refusal, true);
+                return Ok(Step::Next);
+            }
+        };
+        let capped = slice != walk.remainder;
+        // Without earlier legs, the answer for this slice is the venue's answer for the whole amount.
+        let for_whole = slice == walk.whole;
+        match self.cex_quote(input, venue_id, slice.clone(), ceiling_applies).await? {
+            // A capped slice is a partial leg: the next venue takes the rest.
+            CexQuote::Safe(preview) if capped => {
+                walk.take_partial(preview);
+                Ok(Step::Next)
+            }
+            CexQuote::Safe(preview) => {
+                let Some(miss) = self.candidate_floor_miss(input, walk.prefix, &walk.legs, &preview)? else {
+                    walk.legs.push(preview);
+                    return Ok(Step::Done(std::mem::take(&mut walk.legs)));
+                };
+                // The earlier legs stay, so a later venue can still take the same remainder.
+                let refusal = Refusal {
+                    reason: format!("{venue} {miss}"),
+                    kind: RefusalKind::BelowFloor,
+                };
+                walk.refuse(venue_id, refusal, for_whole);
+                Ok(Step::Next)
+            }
+            CexQuote::OverCeiling(preview) => {
+                self.on_thin_book(input, walk, venue_id, preview, slice, is_last, for_whole)
+                    .await
+            }
+            CexQuote::BelowMinimum(reason) => {
+                self.on_below_minimum(input, walk, venue_id, reason, is_last, for_whole, ceiling_applies)
+                    .await
+            }
+            CexQuote::Failed(why) => {
+                let refusal = Refusal {
+                    reason: format!("{venue} {why}"),
+                    kind: RefusalKind::Transient,
+                };
+                walk.refuse(venue_id, refusal, for_whole);
+                Ok(Step::Next)
+            }
+        }
+    }
+
+    /// Handles a quote above the impact ceiling: the venue takes the largest safe part, when it has one.
+    #[allow(clippy::too_many_arguments)]
+    async fn on_thin_book(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        walk: &mut Walk<'_>,
+        venue_id: &str,
+        preview: VenueRoutePreview,
+        slice: Nat,
+        is_last: bool,
+        for_whole: bool,
+    ) -> Result<Step, IcpswapFirstPlannerError> {
+        let mut reason = format!(
+            "{venue_id} quote impact {:.2} bps exceeds {:.2} bps",
+            preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
+        );
+        // A whole quote that also misses the floor cannot help, even without the ceiling.
+        // One that clears the floor can come back when the book refills, so it stays open.
+        if for_whole {
+            match self.candidate_floor_miss(input, walk.prefix, &walk.legs, &preview)? {
+                Some(miss) => {
+                    walk.answer(venue_id, RefusalKind::BelowFloor);
+                    reason = format!("{reason}, and its {miss}");
+                }
+                None => walk.answer(venue_id, RefusalKind::Transient),
+            }
+        }
+        // The last venue has no venue after it for the rest, so it takes no part.
+        if !is_last && let Some(partial) = self.search_safe_cex_allocation(input, venue_id, slice).await? {
+            let left = walk.remainder.clone() - partial.request.pay_amount.value.clone();
+            let left_amount = ChainTokenAmount::from_raw(input.total_pay.token.clone(), left);
+            // A dust remainder is never a leg, so the next exchange takes it all.
+            if input.meets_cex_minimum(&left_amount, self.config.cex_min_exec_usd) {
+                walk.take_partial(partial);
+            }
+        }
+        let refusal = Refusal {
+            reason,
+            kind: RefusalKind::Transient,
+        };
+        walk.refuse(venue_id, refusal, false);
+        Ok(Step::Next)
+    }
+
+    /// Handles an amount below the venue minimum. With an open partial, the venue is asked for the
+    /// remainder and the partial together, and the partial gives way when the venue can take both.
+    #[allow(clippy::too_many_arguments)]
+    async fn on_below_minimum(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        walk: &mut Walk<'_>,
+        venue_id: &str,
+        reason: String,
+        is_last: bool,
+        for_whole: bool,
+        ceiling_applies: bool,
+    ) -> Result<Step, IcpswapFirstPlannerError> {
+        let below = format!("{} amount below minimum ({reason})", venue_id.to_uppercase());
+        let Some(partial_value) = walk.open_partial.clone() else {
+            let refusal = Refusal {
+                reason: below,
+                kind: RefusalKind::Minimum,
+            };
+            walk.refuse(venue_id, refusal, for_whole);
+            return Ok(Step::Next);
+        };
+        let joined = walk.remainder.clone() + partial_value.clone();
+        // With one partial, the joined amount is the whole amount, and the answer counts for it.
+        let joined_is_whole = joined == walk.whole;
+        let (joined_slice, preview) = match self
+            .whole_amount_quote(input, venue_id, is_last, &joined, ceiling_applies)
+            .await?
+        {
+            Ok(quoted) => quoted,
+            // The reason is kept: without it the row reports only the minimum.
+            Err(joined_refusal) => {
+                let refusal = Refusal {
+                    reason: format!(
+                        "{below}; its quote for the whole amount failed: {}",
+                        joined_refusal.reason
+                    ),
+                    kind: joined_refusal.kind,
+                };
+                walk.refuse(venue_id, refusal, joined_is_whole);
+                return Ok(Step::Next);
+            }
+        };
+        let complete = joined_slice == joined;
+        // The candidate replaces the open partial, so the floor check leaves the partial out.
+        if complete
+            && let Some(miss) =
+                self.candidate_floor_miss(input, walk.prefix, walk.legs_before_open_partial(), &preview)?
+        {
+            let refusal = Refusal {
+                reason: format!("{below}; its quote for the whole amount: {miss}"),
+                kind: RefusalKind::BelowFloor,
+            };
+            walk.refuse(venue_id, refusal, joined_is_whole);
+            return Ok(Step::Next);
+        }
+        // The partial gives way: this venue takes its amount too.
+        let given_back = walk.legs.pop();
+        debug_assert!(
+            given_back
+                .as_ref()
+                .is_some_and(|leg| leg.request.pay_amount.value == partial_value),
+            "the open partial is the last leg"
+        );
+        info!(
+            "[multi-venue] liq_id={} {venue_id} takes the whole amount and the {} partial is dropped: the remainder was below the {venue_id} minimum ({reason})",
+            input.liquidation_id,
+            given_back.map_or_else(|| "-".to_string(), |leg| leg.venue_id),
+        );
+        walk.legs.push(preview);
+        walk.open_partial = None;
+        if complete {
+            return Ok(Step::Done(std::mem::take(&mut walk.legs)));
+        }
+        // An order cap kept the venue below the joined amount, so the rest goes to the next venue.
+        walk.remainder = joined - joined_slice;
+        Ok(Step::Next)
+    }
+
+    /// Asks one venue for an exact amount, and sorts its answer by the impact ceiling.
+    async fn cex_quote(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        venue_id: &str,
+        pay_value: Nat,
+        ceiling_applies: bool,
+    ) -> Result<CexQuote, IcpswapFirstPlannerError> {
+        Ok(match self.preview_cex(input, venue_id, pay_value).await? {
+            VenuePreviewOutcome::Quoted(preview) if !ceiling_applies || self.is_safe_cex(&preview) => {
+                CexQuote::Safe(preview)
+            }
+            VenuePreviewOutcome::Quoted(preview) => CexQuote::OverCeiling(preview),
+            VenuePreviewOutcome::BelowMinimum(reason) => CexQuote::BelowMinimum(reason),
+            VenuePreviewOutcome::Unavailable(error) => CexQuote::Failed(format!("unavailable ({error})")),
+            VenuePreviewOutcome::Invalid(error) => CexQuote::Failed(format!("quote rejected ({error})")),
+        })
+    }
+
+    /// Returns the text of a quote that the impact ceiling refuses.
+    fn over_ceiling_text(&self, preview: &VenueRoutePreview) -> String {
+        format!(
+            "quote impact {:.2} bps exceeds {:.2} bps",
+            preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
+        )
     }
 
     /// The venue's quote for `whole`, when an earlier partial gives way to it,
@@ -335,73 +474,57 @@ impl IcpswapFirstPlanner {
             Ok(whole_slice) => whole_slice,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let (reason, kind) = match self.preview_cex(input, venue_id, whole_slice.clone()).await? {
-            VenuePreviewOutcome::Quoted(preview) if !ceiling_applies || self.is_safe_cex(&preview) => {
-                return Ok(Ok((whole_slice, preview)));
-            }
-            VenuePreviewOutcome::Quoted(preview) => (
-                format!(
-                    "quote impact {:.2} bps exceeds {:.2} bps",
-                    preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
-                ),
-                RefusalKind::Transient,
-            ),
-            VenuePreviewOutcome::BelowMinimum(reason) => (format!("below minimum ({reason})"), RefusalKind::Minimum),
-            VenuePreviewOutcome::Unavailable(error) => (format!("unavailable ({error})"), RefusalKind::Transient),
-            VenuePreviewOutcome::Invalid(error) => (format!("quote rejected ({error})"), RefusalKind::Transient),
+        let (reason, kind) = match self
+            .cex_quote(input, venue_id, whole_slice.clone(), ceiling_applies)
+            .await?
+        {
+            CexQuote::Safe(preview) => return Ok(Ok((whole_slice, preview))),
+            CexQuote::OverCeiling(preview) => (self.over_ceiling_text(&preview), RefusalKind::Transient),
+            CexQuote::BelowMinimum(reason) => (format!("below minimum ({reason})"), RefusalKind::Minimum),
+            CexQuote::Failed(why) => (why, RefusalKind::Transient),
         };
         Ok(Err(Refusal { reason, kind }))
     }
 
-    /// Quotes one venue alone for the whole amount, after the waterfall found no candidate.
+    /// Quotes one venue alone for the whole amount, after the walk found no candidate.
     /// Returns the preview when its plan clears the floor, or the venue's refusal of the whole amount.
     async fn quote_alone(
         &self,
         input: &IcpswapFirstPlanInput,
         venue_id: &str,
-        whole: &Nat,
-        prefix: &[VenueRoutePreview],
+        walk: &Walk<'_>,
         ceiling_applies: bool,
     ) -> Result<Result<VenueRoutePreview, Refusal>, IcpswapFirstPlannerError> {
         let venue = venue_id.to_uppercase();
         // A slice below the whole amount is the order cap. The cap still gives way to a dust leftover.
-        match self.venue_slice(input, venue_id, false, whole) {
+        match self.venue_slice(input, venue_id, false, &walk.whole) {
             Err(refusal) => return Ok(Err(refusal)),
-            Ok(slice) if slice != *whole => return Ok(Err(self.order_cap_refusal(venue_id))),
+            Ok(slice) if slice != walk.whole => return Ok(Err(self.order_cap_refusal(venue_id))),
             Ok(_) => {}
         }
-        let refusal = match self.preview_cex(input, venue_id, whole.clone()).await? {
-            VenuePreviewOutcome::Quoted(preview) => {
-                let safe = !ceiling_applies || self.is_safe_cex(&preview);
-                match (safe, self.candidate_floor_miss(input, prefix, &[], &preview)?) {
-                    (true, None) => return Ok(Ok(preview)),
-                    (_, Some(miss)) => Refusal {
-                        reason: format!("{venue} alone for the whole amount: {miss}"),
-                        kind: RefusalKind::BelowFloor,
-                    },
-                    (false, None) => Refusal {
-                        reason: format!(
-                            "{venue} alone for the whole amount: quote impact {:.2} bps exceeds {:.2} bps",
-                            preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
-                        ),
-                        kind: RefusalKind::Transient,
-                    },
-                }
-            }
-            VenuePreviewOutcome::BelowMinimum(reason) => Refusal {
-                reason: format!("{venue} amount below minimum ({reason})"),
-                kind: RefusalKind::Minimum,
+        let (reason, kind) = match self
+            .cex_quote(input, venue_id, walk.whole.clone(), ceiling_applies)
+            .await?
+        {
+            CexQuote::Safe(preview) => match self.candidate_floor_miss(input, walk.prefix, &[], &preview)? {
+                None => return Ok(Ok(preview)),
+                Some(miss) => (format!("alone for the whole amount: {miss}"), RefusalKind::BelowFloor),
             },
-            VenuePreviewOutcome::Unavailable(error) => Refusal {
-                reason: format!("{venue} unavailable ({error})"),
-                kind: RefusalKind::Transient,
+            // A quote over the ceiling that also misses the floor cannot help, so it counts as a floor miss.
+            CexQuote::OverCeiling(preview) => match self.candidate_floor_miss(input, walk.prefix, &[], &preview)? {
+                Some(miss) => (format!("alone for the whole amount: {miss}"), RefusalKind::BelowFloor),
+                None => (
+                    format!("alone for the whole amount: {}", self.over_ceiling_text(&preview)),
+                    RefusalKind::Transient,
+                ),
             },
-            VenuePreviewOutcome::Invalid(error) => Refusal {
-                reason: format!("{venue} quote rejected ({error})"),
-                kind: RefusalKind::Transient,
-            },
+            CexQuote::BelowMinimum(reason) => (format!("amount below minimum ({reason})"), RefusalKind::Minimum),
+            CexQuote::Failed(why) => (why, RefusalKind::Transient),
         };
-        Ok(Err(refusal))
+        Ok(Err(Refusal {
+            reason: format!("{venue} {reason}"),
+            kind,
+        }))
     }
 
     /// Returns why the plan of the prefix, the legs and the candidate is below the floor, or None when it clears it.
