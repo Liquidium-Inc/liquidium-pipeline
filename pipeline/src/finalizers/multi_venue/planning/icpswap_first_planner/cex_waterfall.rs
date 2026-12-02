@@ -40,6 +40,10 @@ struct Refusal {
 enum RefusalKind {
     /// The amount is below the venue minimum. The amount alone decides this, so a retry cannot change it.
     Minimum,
+    /// The amount is above the Rift order cap. The config decides this, so a retry cannot change it.
+    OrderCap,
+    /// The venue quoted, but the plan with its quote is below the profit floor of a held row.
+    BelowFloor,
     /// An outage, a rejected quote, a thin book or a missing price. A later try can work.
     Transient,
 }
@@ -49,27 +53,62 @@ enum RefusalKind {
 pub(super) enum OverflowMiss {
     /// Every exchange that answered refused the amount as below its minimum.
     BelowMinimum(String),
+    /// Every exchange answered for the whole amount of a held row, and at least one plan was below the floor.
+    /// Only `miss_error` may turn this into a sweep.
+    BelowFloor(String),
     /// At least one exchange gave no usable answer, so a later try can find a route.
     Inconclusive(String),
 }
 
 impl OverflowMiss {
-    /// Returns the planner error of a miss when no ICPSwap answer takes part.
+    /// Returns the planner error of a miss when no ICPSwap answer takes part. A floor miss becomes a retry.
     pub(super) fn into_error(self) -> IcpswapFirstPlannerError {
         match self {
             OverflowMiss::BelowMinimum(summary) => IcpswapFirstPlannerError::BelowVenueMinimum(summary),
-            OverflowMiss::Inconclusive(summary) => IcpswapFirstPlannerError::NoViableRoute(summary),
+            OverflowMiss::BelowFloor(summary) | OverflowMiss::Inconclusive(summary) => {
+                IcpswapFirstPlannerError::NoViableRoute(summary)
+            }
         }
     }
+}
+
+/// Returns the miss of a held row from the answer of each carrying venue for the whole amount.
+/// An order cap supports a floor miss, but alone it does not prove that no route exists.
+fn held_miss(answers: &[RefusalKind], summary: String) -> OverflowMiss {
+    if answers.is_empty() || answers.contains(&RefusalKind::Transient) {
+        OverflowMiss::Inconclusive(summary)
+    } else if answers.contains(&RefusalKind::BelowFloor) {
+        OverflowMiss::BelowFloor(summary)
+    } else if answers.iter().all(|kind| *kind == RefusalKind::Minimum) {
+        OverflowMiss::BelowMinimum(summary)
+    } else {
+        OverflowMiss::Inconclusive(summary)
+    }
+}
+
+/// Returns the reason of every refusal, and a note for each venue that does not carry the pair.
+fn refusal_summary(refusals: &[Refusal], absent: &[&String]) -> String {
+    refusals
+        .iter()
+        .map(|refusal| refusal.reason.clone())
+        .chain(
+            absent
+                .iter()
+                .map(|venue_id| format!("{} does not carry this pair", venue_id.to_uppercase())),
+        )
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 impl IcpswapFirstPlanner {
     /// Allocates one CEX amount in policy order. With one exchange enabled the
     /// ceiling does not apply, so the plan accepts what that exchange quotes.
+    /// With `floor_prefix`, a held row takes only a candidate whose plan with the prefix legs clears the floor.
     pub(super) async fn ordered_overflow_previews(
         &self,
         input: &IcpswapFirstPlanInput,
         pay_value: Nat,
+        floor_prefix: Option<&[VenueRoutePreview]>,
     ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
         if self.overflow_venue_ids.is_empty() {
             return Ok(Err(OverflowMiss::Inconclusive(
@@ -95,9 +134,12 @@ impl IcpswapFirstPlanner {
             .iter()
             .partition(|venue_id| self.carries(input, venue_id, &pay_value));
         let ceiling_applies = venue_ids.len() > 1;
+        let whole_value = pay_value.clone();
         let mut legs = Vec::new();
         let mut remainder = pay_value;
         let mut refusals = Vec::new();
+        // The answer of each venue for the whole amount. A held row ends conclusively only with one from every venue.
+        let mut answers: Vec<(&String, RefusalKind)> = Vec::new();
         // The pay amount of a thin-book partial or a capped slice that is still the
         // last leg. The $ floor that kept it ignores each later venue's own minimum.
         let mut open_partial: Option<Nat> = None;
@@ -106,27 +148,51 @@ impl IcpswapFirstPlanner {
             let slice = match self.venue_slice(input, venue_id, is_last, &remainder) {
                 Ok(slice) => slice,
                 Err(refusal) => {
+                    // The cap and a missing price refuse every larger amount too.
+                    answers.push((venue_id, refusal.kind));
                     refusals.push(refusal);
                     continue;
                 }
             };
             let capped = slice != remainder;
+            // Without earlier legs, the answer for this slice is the venue's answer for the whole amount.
+            let is_whole = slice == whole_value;
             let refusal = match self.preview_cex(input, venue_id, slice.clone()).await? {
                 VenuePreviewOutcome::Quoted(preview) if !ceiling_applies || self.is_safe_cex(&preview) => {
-                    legs.push(preview);
-                    if !capped {
-                        return Ok(Ok(legs));
+                    if capped {
+                        // A capped slice is open too: the rest can be under the next venue's minimum.
+                        legs.push(preview);
+                        open_partial = Some(slice.clone());
+                        remainder -= slice;
+                        continue;
                     }
-                    // A capped slice is open too: the rest can be under the next venue's minimum.
-                    open_partial = Some(slice.clone());
-                    remainder -= slice;
-                    continue;
+                    let Some(miss) = self.candidate_floor_miss(input, floor_prefix, &legs, &preview)? else {
+                        legs.push(preview);
+                        return Ok(Ok(legs));
+                    };
+                    // The earlier legs stay, so a later venue can still take the same remainder.
+                    Refusal {
+                        reason: format!("{} {miss}", venue_id.to_uppercase()),
+                        kind: RefusalKind::BelowFloor,
+                    }
                 }
                 VenuePreviewOutcome::Quoted(preview) => {
-                    let reason = format!(
+                    let mut reason = format!(
                         "{venue_id} quote impact {:.2} bps exceeds {:.2} bps",
                         preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
                     );
+                    // A whole quote that also misses the floor cannot help a held row, even without the ceiling.
+                    if is_whole && floor_prefix.is_some() {
+                        let miss = self.candidate_floor_miss(input, floor_prefix, &legs, &preview)?;
+                        let kind = match miss {
+                            Some(_) => RefusalKind::BelowFloor,
+                            None => RefusalKind::Transient,
+                        };
+                        answers.push((venue_id, kind));
+                        if let Some(miss) = miss {
+                            reason = format!("{reason}, and its {miss}");
+                        }
+                    }
                     if !is_last
                         && let Some(partial) = self
                             .search_safe_cex_allocation(input, venue_id, slice.clone())
@@ -151,6 +217,9 @@ impl IcpswapFirstPlanner {
                     // The partial gives way when this venue can take the whole
                     // amount; otherwise it stays for a later venue.
                     let Some(partial_value) = open_partial.clone() else {
+                        if is_whole {
+                            answers.push((venue_id, RefusalKind::Minimum));
+                        }
                         refusals.push(Refusal {
                             reason: below,
                             kind: RefusalKind::Minimum,
@@ -163,6 +232,20 @@ impl IcpswapFirstPlanner {
                         .await?
                     {
                         Ok((whole_slice, preview)) => {
+                            // The candidate replaces the open partial, which is the last leg.
+                            // Thus the check leaves the partial out.
+                            let miss = if whole_slice == whole {
+                                self.candidate_floor_miss(input, floor_prefix, &legs[..legs.len() - 1], &preview)?
+                            } else {
+                                None
+                            };
+                            if let Some(miss) = miss {
+                                refusals.push(Refusal {
+                                    reason: format!("{below}; its quote for the whole amount: {miss}"),
+                                    kind: RefusalKind::BelowFloor,
+                                });
+                                continue;
+                            }
                             let given_back = legs.pop();
                             debug_assert!(
                                 given_back
@@ -199,18 +282,33 @@ impl IcpswapFirstPlanner {
                     kind: RefusalKind::Transient,
                 },
             };
+            if is_whole && !answers.iter().any(|(answered, _)| *answered == venue_id) {
+                answers.push((venue_id, refusal.kind));
+            }
             refusals.push(refusal);
         }
-        let summary = refusals
-            .iter()
-            .map(|refusal| refusal.reason.clone())
-            .chain(
-                absent
-                    .iter()
-                    .map(|venue_id| format!("{} does not carry this pair", venue_id.to_uppercase())),
-            )
-            .collect::<Vec<_>>()
-            .join("; ");
+        if let Some(prefix) = floor_prefix {
+            // A venue that answered only for a part is asked alone for the whole amount.
+            // The first venue that clears the floor takes it.
+            for venue_id in venue_ids.iter().copied() {
+                if answers.iter().any(|(answered, _)| *answered == venue_id) {
+                    continue;
+                }
+                match self
+                    .quote_alone(input, venue_id, &whole_value, prefix, ceiling_applies)
+                    .await?
+                {
+                    Ok(preview) => return Ok(Ok(vec![preview])),
+                    Err(refusal) => {
+                        answers.push((venue_id, refusal.kind));
+                        refusals.push(refusal);
+                    }
+                }
+            }
+            let kinds: Vec<RefusalKind> = answers.iter().map(|(_, kind)| *kind).collect();
+            return Ok(Err(held_miss(&kinds, refusal_summary(&refusals, &absent))));
+        }
+        let summary = refusal_summary(&refusals, &absent);
         // Only an amount every exchange refused as too small is a dead end; an
         // outage or a thin book can clear by the next cycle (audit L17).
         if legs.is_empty()
@@ -254,6 +352,90 @@ impl IcpswapFirstPlanner {
         Ok(Err(Refusal { reason, kind }))
     }
 
+    /// Quotes one venue alone for the whole amount of a held row.
+    /// Returns the preview when its plan clears the floor, or the venue's refusal of the whole amount.
+    async fn quote_alone(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        venue_id: &str,
+        whole: &Nat,
+        prefix: &[VenueRoutePreview],
+        ceiling_applies: bool,
+    ) -> Result<Result<VenueRoutePreview, Refusal>, IcpswapFirstPlannerError> {
+        let venue = venue_id.to_uppercase();
+        // A slice below the whole amount is the order cap. The cap still gives way to a dust leftover.
+        match self.venue_slice(input, venue_id, false, whole) {
+            Err(refusal) => return Ok(Err(refusal)),
+            Ok(slice) if slice != *whole => return Ok(Err(self.order_cap_refusal(venue_id))),
+            Ok(_) => {}
+        }
+        let refusal = match self.preview_cex(input, venue_id, whole.clone()).await? {
+            VenuePreviewOutcome::Quoted(preview) => {
+                let safe = !ceiling_applies || self.is_safe_cex(&preview);
+                match (safe, self.candidate_floor_miss(input, Some(prefix), &[], &preview)?) {
+                    (true, None) => return Ok(Ok(preview)),
+                    (_, Some(miss)) => Refusal {
+                        reason: format!("{venue} alone for the whole amount: {miss}"),
+                        kind: RefusalKind::BelowFloor,
+                    },
+                    (false, None) => Refusal {
+                        reason: format!(
+                            "{venue} alone for the whole amount: quote impact {:.2} bps exceeds {:.2} bps",
+                            preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
+                        ),
+                        kind: RefusalKind::Transient,
+                    },
+                }
+            }
+            VenuePreviewOutcome::BelowMinimum(reason) => Refusal {
+                reason: format!("{venue} amount below minimum ({reason})"),
+                kind: RefusalKind::Minimum,
+            },
+            VenuePreviewOutcome::Unavailable(error) => Refusal {
+                reason: format!("{venue} unavailable ({error})"),
+                kind: RefusalKind::Transient,
+            },
+            VenuePreviewOutcome::Invalid(error) => Refusal {
+                reason: format!("{venue} quote rejected ({error})"),
+                kind: RefusalKind::Transient,
+            },
+        };
+        Ok(Err(refusal))
+    }
+
+    /// Returns why the plan of the prefix, the legs and the candidate is below the floor, or None when it clears it.
+    /// Without a prefix the row does not check the floor in the waterfall, so the result is None.
+    fn candidate_floor_miss(
+        &self,
+        input: &IcpswapFirstPlanInput,
+        floor_prefix: Option<&[VenueRoutePreview]>,
+        legs: &[VenueRoutePreview],
+        candidate: &VenueRoutePreview,
+    ) -> Result<Option<String>, IcpswapFirstPlannerError> {
+        let Some(prefix) = floor_prefix else {
+            return Ok(None);
+        };
+        let previews: Vec<VenueRoutePreview> = prefix
+            .iter()
+            .chain(legs)
+            .chain(std::iter::once(candidate))
+            .cloned()
+            .collect();
+        self.floor_miss(input, &previews)
+    }
+
+    /// Returns the refusal of an amount above the Rift order cap.
+    fn order_cap_refusal(&self, venue_id: &str) -> Refusal {
+        Refusal {
+            reason: format!(
+                "{} amount exceeds its order cap of ${:.0}",
+                venue_id.to_uppercase(),
+                self.config.rift_max_order_usd
+            ),
+            kind: RefusalKind::OrderCap,
+        }
+    }
+
     /// False only when the venue is registered and can never carry this pair, whatever the amount.
     pub(super) fn carries(&self, input: &IcpswapFirstPlanInput, venue_id: &str, pay_value: &Nat) -> bool {
         self.venues
@@ -292,14 +474,7 @@ impl IcpswapFirstPlanner {
         match self.venue_order_cap(input, venue_id)? {
             Some(cap) if cap < *remainder => {
                 if is_last {
-                    return Err(Refusal {
-                        reason: format!(
-                            "{} amount exceeds its order cap of ${:.0}",
-                            venue_id.to_uppercase(),
-                            self.config.rift_max_order_usd
-                        ),
-                        kind: RefusalKind::Transient,
-                    });
+                    return Err(self.order_cap_refusal(venue_id));
                 }
                 let left = remainder.clone() - cap.clone();
                 let left_amount = ChainTokenAmount::from_raw(input.total_pay.token.clone(), left);
@@ -423,9 +598,10 @@ impl IcpswapFirstPlanner {
         &self,
         input: &IcpswapFirstPlanInput,
         cex_value: Nat,
+        floor_prefix: Option<&[VenueRoutePreview]>,
     ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
         let Some(mexc_target_usd) = self.config.mexc_test_allocation_usd else {
-            return self.ordered_overflow_previews(input, cex_value).await;
+            return self.ordered_overflow_previews(input, cex_value, floor_prefix).await;
         };
         // Without Kraken the MEXC test leg splits against ICPSwap, which cannot take this amount.
         if !self.venues.contains(KRAKEN_VENUE_ID) {
@@ -433,14 +609,14 @@ impl IcpswapFirstPlanner {
                 "[multi-venue] liq_id={} forced CEX split skipped: Kraken is not enabled",
                 input.liquidation_id
             );
-            return self.ordered_overflow_previews(input, cex_value).await;
+            return self.ordered_overflow_previews(input, cex_value, floor_prefix).await;
         }
         let Some(reference_price) = input.pay_reference_price_usd else {
             warn!(
                 "[multi-venue] liq_id={} forced CEX split skipped: no collateral reference price",
                 input.liquidation_id
             );
-            return self.ordered_overflow_previews(input, cex_value).await;
+            return self.ordered_overflow_previews(input, cex_value, floor_prefix).await;
         };
         let mexc_value =
             ChainTokenAmount::from_formatted(input.total_pay.token.clone(), mexc_target_usd / reference_price).value;
@@ -449,7 +625,7 @@ impl IcpswapFirstPlanner {
                 "[multi-venue] liq_id={} forced CEX split skipped: ${mexc_target_usd:.2} to MEXC leaves no Kraken remainder",
                 input.liquidation_id
             );
-            return self.ordered_overflow_previews(input, cex_value).await;
+            return self.ordered_overflow_previews(input, cex_value, floor_prefix).await;
         }
         warn!(
             "[multi-venue] liq_id={} TEST-ONLY forced CEX split: ${mexc_target_usd:.2} to MEXC, remainder to Kraken",
@@ -458,7 +634,12 @@ impl IcpswapFirstPlanner {
         let kraken_value = cex_value.clone() - mexc_value.clone();
         let abandoned = match self.preview_safe_cex(input, MEXC_VENUE_ID, mexc_value).await {
             Ok(mexc) => match self.preview_safe_cex(input, KRAKEN_VENUE_ID, kraken_value).await {
-                Ok(kraken) => return Ok(Ok(vec![mexc, kraken])),
+                Ok(kraken) => {
+                    match self.candidate_floor_miss(input, floor_prefix, std::slice::from_ref(&mexc), &kraken)? {
+                        None => return Ok(Ok(vec![mexc, kraken])),
+                        Some(miss) => format!("the forced pair {miss}"),
+                    }
+                }
                 Err(error) => format!("{KRAKEN_VENUE_ID} could not quote its remainder ({error})"),
             },
             Err(error) => format!("{MEXC_VENUE_ID} could not quote its forced ${mexc_target_usd:.2} leg ({error})"),
@@ -468,6 +649,6 @@ impl IcpswapFirstPlanner {
             "[multi-venue] liq_id={} forced CEX split abandoned: {abandoned}; falling back to the ordered CEX waterfall",
             input.liquidation_id
         );
-        self.ordered_overflow_previews(input, cex_value).await
+        self.ordered_overflow_previews(input, cex_value, floor_prefix).await
     }
 }

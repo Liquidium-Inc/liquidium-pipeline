@@ -1520,6 +1520,42 @@ async fn held_collateral_below_its_floor_without_a_recovery_account_fails_once()
     assert_eq!(icpswap.calls(), 0);
 }
 
+/// MEXC is below the floor, but Kraken gives no price.
+/// An outage is not evidence, so the row gets a new try, not a sweep.
+#[tokio::test]
+async fn held_collateral_is_not_swept_while_a_later_venue_is_unavailable() {
+    let mut receipt = held_receipt(Some(250_000_000));
+    receipt.request.liquidation.buy_bad_debt = true;
+    let wal = TestWal::with_receipt(&receipt);
+    let icpswap = Arc::new(ScriptedAdapter::new(ICPSWAP_VENUE_ID, None, Vec::new()));
+    let mexc = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+    let kraken =
+        Arc::new(ScriptedAdapter::new("kraken", None, Vec::new()).with_preview_failure("order book read failed"));
+    let mut transfers = MockTransferActions::new();
+    transfers.expect_transfer().times(0);
+    let config = IcpswapFirstPlannerConfig {
+        bad_debt_min_net_edge_bps: -500,
+        ..planner_config()
+    };
+    let finalizer = MultiVenueFinalizer::new(vec![icpswap.clone(), mexc.clone(), kraken.clone()], config)
+        .expect("valid finalizer")
+        .with_recovery_sweep(Arc::new(transfers), recovery_account());
+
+    let error = finalizer
+        .finalize(&wal, receipt)
+        .await
+        .expect_err("no route clears the floor yet");
+
+    assert!(matches!(error, FinalizerError::NoRoute(_)), "{error:?}");
+    assert_eq!(mexc.previews(), 1);
+    assert_eq!(kraken.previews(), 1);
+    assert_eq!(icpswap.calls() + mexc.calls(), 0);
+    assert!(
+        wal.wrapper().meta_v2.is_none(),
+        "neither a swap plan nor a recovery sweep is committed"
+    );
+}
+
 /// Bad debt repays more than the collateral is worth by construction, so a
 /// non-negative floor strands it forever. A negative floor opts into recycling
 /// that collateral, and applies only to rows actually bought as bad debt.

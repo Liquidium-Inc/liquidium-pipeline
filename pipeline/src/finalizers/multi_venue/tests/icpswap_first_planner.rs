@@ -456,6 +456,72 @@ fn mexc_below_the_floor() -> PlannerAdapter {
     })
 }
 
+fn no_calls() -> Arc<Mutex<Vec<u64>>> {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+/// An exchange that pays `per_ten` tenths of the pay amount, with no impact.
+/// For the whole amount, 18 gives 180M against 190M of debt, below the floor, and 20 clears it.
+fn paying(venue_id: &'static str, calls: Arc<Mutex<Vec<u64>>>, per_ten: u64) -> PlannerAdapter {
+    mock_adapter(venue_id, calls, move |request| {
+        let receive = request.pay_amount.value.0.to_u64().expect("test pay amount") * per_ten / 10;
+        Ok(preview(request, venue_id, 0.0, receive, receive))
+    })
+}
+
+/// Held ckSOL, which ICPSwap does not carry, with the oracle prices that Rift's price check needs.
+fn held_unlisted_input() -> IcpswapFirstPlanInput {
+    IcpswapFirstPlanInput {
+        held_as_shares: true,
+        pay_reference_price_ray: Some(Nat::from(2 * RAY)),
+        receive_reference_price_ray: Some(Nat::from(RAY)),
+        ..unlisted_pair_input()
+    }
+}
+
+fn overflow_planner(adapters: Vec<PlannerAdapter>, planner_config: IcpswapFirstPlannerConfig) -> IcpswapFirstPlanner {
+    let adapters = adapters
+        .into_iter()
+        .map(|adapter| Arc::new(adapter) as Arc<dyn MultiVenueAdapter>)
+        .collect();
+    IcpswapFirstPlanner::new(adapters, planner_config).expect("valid planner")
+}
+
+/// Returns the venue and the pay amount of each leg.
+fn leg_amounts(state: &MultiVenueExecutionState) -> Vec<(String, u64)> {
+    state
+        .legs
+        .iter()
+        .map(|leg| {
+            let pay = leg.request.pay_amount.value.0.to_u64().expect("test pay amount");
+            (leg.venue_id.clone(), pay)
+        })
+        .collect()
+}
+
+fn recorded(calls: &Arc<Mutex<Vec<u64>>>) -> Vec<u64> {
+    calls.lock().expect("calls lock").clone()
+}
+
+/// An ICPSwap whose impact reaches the limit at half the amount, so a split gives it just under half.
+/// A first quote of an amount pays `search_per_ten` tenths.
+/// The exact re-quote of the same amount pays `final_per_ten` tenths.
+fn icpswap_split(search_per_ten: u64, final_per_ten: u64) -> PlannerAdapter {
+    let quoted = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    mock_adapter(ICPSWAP_VENUE_ID, no_calls(), move |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("test pay amount");
+        let first_quote = quoted.lock().expect("quoted lock").insert(pay);
+        let receive = pay * if first_quote { search_per_ten } else { final_per_ten } / 10;
+        Ok(preview(
+            request,
+            ICPSWAP_VENUE_ID,
+            pay as f64 / 500_000.0,
+            receive,
+            receive,
+        ))
+    })
+}
+
 // Input construction
 
 #[test]
@@ -1673,6 +1739,370 @@ async fn held_collateral_uses_the_same_floor_as_other_rows() {
             None => assert!(result.is_err(), "bad debt {buy_bad_debt}, output {output}"),
         }
     }
+}
+
+/// The first full quote misses the floor, so a held row takes the next exchange that clears it.
+#[tokio::test]
+async fn a_held_row_takes_a_later_venue_that_clears_the_floor() {
+    let (mexc_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(MEXC_VENUE_ID, mexc_calls.clone(), 18),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 20),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&held_unlisted_input(), QUOTED_AT)
+        .await
+        .expect("Kraken clears the floor");
+
+    assert_eq!(leg_amounts(&state), vec![(KRAKEN_VENUE_ID.to_string(), TOTAL_PAY)]);
+    assert_eq!(recorded(&mexc_calls), vec![TOTAL_PAY]);
+    assert_eq!(recorded(&kraken_calls), vec![TOTAL_PAY]);
+}
+
+/// A row that is not held keeps the waterfall as before: the first full quote ends the search.
+#[tokio::test]
+async fn a_row_that_is_not_held_stops_at_the_first_full_quote() {
+    let kraken_calls = no_calls();
+    let planner = overflow_planner(
+        vec![
+            paying(MEXC_VENUE_ID, no_calls(), 18),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 20),
+        ],
+        config(1.1),
+    );
+    let input = IcpswapFirstPlanInput {
+        held_as_shares: false,
+        ..held_unlisted_input()
+    };
+
+    let error = planner
+        .plan(&input, QUOTED_AT)
+        .await
+        .expect_err("MEXC is below the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+    assert!(recorded(&kraken_calls).is_empty());
+}
+
+#[tokio::test]
+async fn a_held_row_is_not_in_profit_when_every_venue_is_below_the_floor() {
+    let (mexc_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(MEXC_VENUE_ID, mexc_calls.clone(), 18),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 18),
+        ],
+        config(1.1),
+    );
+
+    let error = planner
+        .plan(&held_unlisted_input(), QUOTED_AT)
+        .await
+        .expect_err("no venue clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NotInProfit(_)), "{error}");
+    assert_eq!(recorded(&mexc_calls), vec![TOTAL_PAY]);
+    assert_eq!(recorded(&kraken_calls), vec![TOTAL_PAY]);
+}
+
+/// An outage is not evidence, so a held row with one venue below the floor and one without a price gets a new try.
+#[tokio::test]
+async fn a_held_row_is_retried_while_a_later_venue_gives_no_price() {
+    let kraken = mock_adapter(KRAKEN_VENUE_ID, no_calls(), |_request| {
+        Err("order book read failed".to_string())
+    });
+    let planner = overflow_planner(vec![paying(MEXC_VENUE_ID, no_calls(), 18), kraken], config(1.1));
+
+    let error = planner
+        .plan(&held_unlisted_input(), QUOTED_AT)
+        .await
+        .expect_err("Kraken gave no price");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_held_row_with_a_floor_miss_and_a_minimum_is_not_in_profit() {
+    let kraken = PlannerAdapter {
+        minimum_pay: Some(TOTAL_PAY + 1),
+        ..paying(KRAKEN_VENUE_ID, no_calls(), 20)
+    };
+    let planner = overflow_planner(vec![paying(MEXC_VENUE_ID, no_calls(), 18), kraken], config(1.1));
+
+    let error = planner
+        .plan(&held_unlisted_input(), QUOTED_AT)
+        .await
+        .expect_err("no venue can take it in profit");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NotInProfit(_)), "{error}");
+}
+
+/// MEXC's thin-book partial makes the split miss the floor, so Kraken is asked alone and takes the whole amount.
+#[tokio::test]
+async fn a_held_row_drops_a_partial_when_the_next_venue_clears_alone() {
+    let mexc = mock_adapter(MEXC_VENUE_ID, no_calls(), |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("test pay amount");
+        let impact = if pay <= 60_000_000 { 200.0 } else { 392.0 };
+        let receive = pay * 16 / 10;
+        Ok(preview(request, MEXC_VENUE_ID, impact, receive, receive))
+    });
+    let kraken_calls = no_calls();
+    let planner = overflow_planner(
+        vec![mexc, paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 20)],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&held_unlisted_input(), QUOTED_AT)
+        .await
+        .expect("Kraken alone clears the floor");
+
+    assert_eq!(leg_amounts(&state), vec![(KRAKEN_VENUE_ID.to_string(), TOTAL_PAY)]);
+    let kraken_calls = recorded(&kraken_calls);
+    assert_eq!(
+        kraken_calls.len(),
+        2,
+        "the remainder, then the whole amount: {kraken_calls:?}"
+    );
+    assert_eq!(kraken_calls[1], TOTAL_PAY);
+}
+
+#[tokio::test]
+async fn a_held_row_with_a_priced_icpswap_plan_takes_the_second_exchange() {
+    let planner = overflow_planner(
+        vec![
+            unprofitable_icpswap(),
+            paying(MEXC_VENUE_ID, no_calls(), 18),
+            paying(KRAKEN_VENUE_ID, no_calls(), 20),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&held_input(), QUOTED_AT)
+        .await
+        .expect("Kraken clears the floor");
+
+    assert_eq!(leg_amounts(&state), vec![(KRAKEN_VENUE_ID.to_string(), TOTAL_PAY)]);
+}
+
+#[tokio::test]
+async fn a_held_split_keeps_icpswap_and_takes_the_exchange_that_clears() {
+    let planner = overflow_planner(
+        vec![
+            icpswap_split(20, 20),
+            paying(MEXC_VENUE_ID, no_calls(), 16),
+            paying(KRAKEN_VENUE_ID, no_calls(), 20),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&held_input(), QUOTED_AT)
+        .await
+        .expect("ICPSwap and Kraken clear the floor");
+
+    let legs = leg_amounts(&state);
+    let venues: Vec<&str> = legs.iter().map(|(venue_id, _)| venue_id.as_str()).collect();
+    assert_eq!(venues, vec![ICPSWAP_VENUE_ID, KRAKEN_VENUE_ID]);
+    assert_eq!(legs[0].1 + legs[1].1, TOTAL_PAY);
+}
+
+/// The search quote of ICPSwap lets MEXC clear the floor, but the final quote does not.
+/// Kraken clears it with the final quote.
+#[tokio::test]
+async fn a_held_split_walks_again_when_the_final_icpswap_quote_is_worse() {
+    let planner = overflow_planner(
+        vec![
+            icpswap_split(20, 18),
+            paying(MEXC_VENUE_ID, no_calls(), 20),
+            paying(KRAKEN_VENUE_ID, no_calls(), 22),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&held_input(), QUOTED_AT)
+        .await
+        .expect("Kraken clears with the final quote");
+
+    let venues: Vec<String> = leg_amounts(&state).into_iter().map(|(venue_id, _)| venue_id).collect();
+    assert_eq!(venues, vec![ICPSWAP_VENUE_ID.to_string(), KRAKEN_VENUE_ID.to_string()]);
+}
+
+/// Only the search quote of ICPSwap misses the floor, and every whole-amount plan misses it too.
+/// A sweep from the search quote would be wrong, because the final quote lets MEXC clear the floor.
+#[tokio::test]
+async fn a_held_split_is_not_swept_when_only_the_search_icpswap_quote_misses() {
+    let mexc = mock_adapter(MEXC_VENUE_ID, no_calls(), |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("test pay amount");
+        let receive = if pay < TOTAL_PAY { pay * 2 } else { pay * 18 / 10 };
+        Ok(preview(request, MEXC_VENUE_ID, 0.0, receive, receive))
+    });
+    let planner = overflow_planner(
+        vec![icpswap_split(18, 20), mexc, paying(KRAKEN_VENUE_ID, no_calls(), 18)],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&held_input(), QUOTED_AT)
+        .await
+        .expect("MEXC clears with the final quote");
+
+    let venues: Vec<String> = leg_amounts(&state).into_iter().map(|(venue_id, _)| venue_id).collect();
+    assert_eq!(venues, vec![ICPSWAP_VENUE_ID.to_string(), MEXC_VENUE_ID.to_string()]);
+}
+
+/// Failed search quotes can hide a safe ICPSwap amount, so a held row below the floor gets a new try.
+#[tokio::test]
+async fn a_held_row_is_retried_when_every_safe_amount_probe_fails() {
+    let icpswap = mock_adapter(ICPSWAP_VENUE_ID, no_calls(), |request| {
+        if request.pay_amount.value == TOTAL_PAY {
+            Ok(preview(request, ICPSWAP_VENUE_ID, 200.0, 180_000_000, 180_000_000))
+        } else {
+            Err("quote failed".to_string())
+        }
+    });
+    let planner = overflow_planner(vec![icpswap, paying(MEXC_VENUE_ID, no_calls(), 18)], config(1.1));
+
+    let error = planner
+        .plan(&held_input(), QUOTED_AT)
+        .await
+        .expect_err("MEXC is below the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+}
+
+/// Every search quote has a price above the impact limit, so ICPSwap cannot take a part, and MEXC is below the floor.
+#[tokio::test]
+async fn a_held_row_without_any_safe_icpswap_amount_is_not_in_profit() {
+    let icpswap = mock_adapter(ICPSWAP_VENUE_ID, no_calls(), |request| {
+        Ok(preview(request, ICPSWAP_VENUE_ID, 300.0, 180_000_000, 180_000_000))
+    });
+    let planner = overflow_planner(vec![icpswap, paying(MEXC_VENUE_ID, no_calls(), 18)], config(1.1));
+
+    let error = planner
+        .plan(&held_input(), QUOTED_AT)
+        .await
+        .expect_err("no venue clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NotInProfit(_)), "{error}");
+}
+
+/// A $9.50 cap on $10 of ckSOL leaves $0.50, which is dust. Thus the cap gives way, and Rift takes the whole amount.
+#[tokio::test]
+async fn rift_takes_a_dust_excess_over_its_order_cap() {
+    let planner_config = IcpswapFirstPlannerConfig {
+        rift_max_order_usd: 9.5,
+        ..config(1.1)
+    };
+    for held_as_shares in [false, true] {
+        let (rift_calls, kraken_calls) = (no_calls(), no_calls());
+        let planner = overflow_planner(
+            vec![
+                paying(RIFT_VENUE_ID, rift_calls.clone(), 20),
+                paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 20),
+            ],
+            planner_config.clone(),
+        );
+        let input = IcpswapFirstPlanInput {
+            held_as_shares,
+            ..held_unlisted_input()
+        };
+
+        let state = planner
+            .plan(&input, QUOTED_AT)
+            .await
+            .expect("Rift takes the whole amount");
+
+        assert_eq!(
+            leg_amounts(&state),
+            vec![(RIFT_VENUE_ID.to_string(), TOTAL_PAY)],
+            "held {held_as_shares}"
+        );
+        assert_eq!(recorded(&rift_calls), vec![TOTAL_PAY]);
+        assert!(recorded(&kraken_calls).is_empty());
+    }
+}
+
+/// Rift's quote with the dust excess is its answer for the whole amount, so it is not asked again.
+#[tokio::test]
+async fn a_held_row_is_not_in_profit_when_rift_with_its_dust_excess_misses_the_floor() {
+    let (rift_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(RIFT_VENUE_ID, rift_calls.clone(), 18),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 18),
+        ],
+        IcpswapFirstPlannerConfig {
+            rift_max_order_usd: 9.5,
+            ..config(1.1)
+        },
+    );
+
+    let error = planner
+        .plan(&held_unlisted_input(), QUOTED_AT)
+        .await
+        .expect_err("no venue clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NotInProfit(_)), "{error}");
+    assert_eq!(recorded(&rift_calls), vec![TOTAL_PAY]);
+    assert_eq!(recorded(&kraken_calls), vec![TOTAL_PAY]);
+}
+
+/// Rift's $4 cap takes 40%, and Kraken's remainder misses the floor. Kraken alone misses it too.
+/// The cap cannot change on a later try, so the search is conclusive without a Rift quote for the whole amount.
+#[tokio::test]
+async fn a_held_row_is_not_in_profit_once_the_rift_partial_was_tried_with_every_later_venue() {
+    let (rift_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(RIFT_VENUE_ID, rift_calls.clone(), 20),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 14),
+        ],
+        IcpswapFirstPlannerConfig {
+            rift_max_order_usd: 4.0,
+            ..config(1.1)
+        },
+    );
+
+    let error = planner
+        .plan(&held_unlisted_input(), QUOTED_AT)
+        .await
+        .expect_err("no plan clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NotInProfit(_)), "{error}");
+    assert!(
+        error.to_string().contains("RIFT amount exceeds its order cap of $4"),
+        "{error}"
+    );
+    assert_eq!(recorded(&rift_calls), vec![40_000_000]);
+    assert_eq!(recorded(&kraken_calls), vec![60_000_000, TOTAL_PAY]);
+}
+
+/// An order cap alone does not prove that no route exists, so the row gets a new try.
+#[tokio::test]
+async fn a_held_row_above_the_order_cap_of_its_only_venue_is_retried() {
+    let rift_calls = no_calls();
+    let planner = overflow_planner(
+        vec![paying(RIFT_VENUE_ID, rift_calls.clone(), 20)],
+        IcpswapFirstPlannerConfig {
+            rift_max_order_usd: 4.0,
+            ..config(1.1)
+        },
+    );
+
+    let error = planner
+        .plan(&held_unlisted_input(), QUOTED_AT)
+        .await
+        .expect_err("the cap refuses the amount");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+    assert!(recorded(&rift_calls).is_empty());
 }
 
 // Venue availability
