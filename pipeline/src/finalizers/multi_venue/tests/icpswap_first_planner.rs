@@ -3816,7 +3816,7 @@ async fn unsafe_kraken_remainder_rejects_the_waterfall() {
     assert!(
         error
             .to_string()
-            .contains("kraken quote impact 201.00 bps exceeds 200.00 bps"),
+            .contains("KRAKEN quote impact 201.00 bps exceeds 200.00 bps"),
         "{error}"
     );
 }

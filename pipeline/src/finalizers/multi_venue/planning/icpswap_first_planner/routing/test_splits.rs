@@ -5,7 +5,8 @@ use tracing::warn;
 
 use super::{
     ICPSWAP_VENUE_ID, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID,
-    MEXC_VENUE_ID, ORACLE_GUARD_MIN_TEST_ALLOCATION_USD, cex_waterfall::OverflowMiss,
+    MEXC_VENUE_ID, ORACLE_GUARD_MIN_TEST_ALLOCATION_USD,
+    cex_waterfall::{OverflowMiss, OverflowSearch},
 };
 use crate::{
     finalizers::multi_venue::{VenueRoutePreview, planning::venue_registry::VenuePreviewOutcome},
@@ -165,7 +166,7 @@ impl IcpswapFirstPlanner {
         input: &IcpswapFirstPlanInput,
         cex_value: Nat,
         prefix: &[VenueRoutePreview],
-    ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
+    ) -> Result<OverflowSearch, IcpswapFirstPlannerError> {
         if let Some(mexc_target_usd) = self.config.mexc_test_allocation_usd {
             match self.forced_cex_pair(input, &cex_value, prefix, mexc_target_usd).await? {
                 Ok(pair) => return Ok(Ok(pair)),

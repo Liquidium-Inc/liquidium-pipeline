@@ -26,10 +26,23 @@ pub(super) fn cex_policy_order(mut venue_ids: Vec<String>) -> Vec<String> {
     venue_ids
 }
 
+/// The CEX legs of a plan, or why the exchanges found no route for the amount.
+pub(super) type OverflowSearch = Result<Vec<VenueRoutePreview>, OverflowMiss>;
+
 /// Why one exchange did not take its share.
 struct Refusal {
     reason: String,
     kind: RefusalKind,
+}
+
+impl Refusal {
+    /// Returns a refusal whose reason starts with the venue name in upper case, for example `MEXC unavailable`.
+    fn of(venue_id: &str, why: impl std::fmt::Display, kind: RefusalKind) -> Self {
+        Self {
+            reason: format!("{} {why}", venue_id.to_uppercase()),
+            kind,
+        }
+    }
 }
 
 /// What a refusal says about a later try.
@@ -195,7 +208,7 @@ impl IcpswapFirstPlanner {
         input: &IcpswapFirstPlanInput,
         pay_value: Nat,
         prefix: &[VenueRoutePreview],
-    ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
+    ) -> Result<OverflowSearch, IcpswapFirstPlannerError> {
         if self.overflow_venue_ids.is_empty() {
             return Ok(Err(OverflowMiss::Inconclusive(
                 "no enabled venue can accept this collateral asset".to_string(),
@@ -257,7 +270,6 @@ impl IcpswapFirstPlanner {
         is_last: bool,
         ceiling_applies: bool,
     ) -> Result<Step, IcpswapFirstPlannerError> {
-        let venue = venue_id.to_uppercase();
         let slice = match self.venue_slice(input, venue_id, is_last, &walk.remainder) {
             Ok(slice) => slice,
             Err(refusal) => {
@@ -281,10 +293,7 @@ impl IcpswapFirstPlanner {
                     return Ok(Step::Done(std::mem::take(&mut walk.legs)));
                 };
                 // The earlier legs stay, so a later venue can still take the same remainder.
-                let refusal = Refusal {
-                    reason: format!("{venue} {miss}"),
-                    kind: RefusalKind::BelowFloor,
-                };
+                let refusal = Refusal::of(venue_id, miss, RefusalKind::BelowFloor);
                 walk.refuse(venue_id, refusal, for_whole);
                 Ok(Step::Next)
             }
@@ -297,10 +306,7 @@ impl IcpswapFirstPlanner {
                     .await
             }
             CexQuote::Failed(why) => {
-                let refusal = Refusal {
-                    reason: format!("{venue} {why}"),
-                    kind: RefusalKind::Transient,
-                };
+                let refusal = Refusal::of(venue_id, why, RefusalKind::Transient);
                 walk.refuse(venue_id, refusal, for_whole);
                 Ok(Step::Next)
             }
@@ -319,10 +325,7 @@ impl IcpswapFirstPlanner {
         is_last: bool,
         for_whole: bool,
     ) -> Result<Step, IcpswapFirstPlannerError> {
-        let mut reason = format!(
-            "{venue_id} quote impact {:.2} bps exceeds {:.2} bps",
-            preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
-        );
+        let mut reason = self.over_ceiling_text(&preview);
         // A whole quote that also misses the floor cannot help, even without the ceiling.
         // One that clears the floor can come back when the book refills, so it stays open.
         if for_whole {
@@ -343,11 +346,7 @@ impl IcpswapFirstPlanner {
                 walk.take_partial(partial);
             }
         }
-        let refusal = Refusal {
-            reason,
-            kind: RefusalKind::Transient,
-        };
-        walk.refuse(venue_id, refusal, false);
+        walk.refuse(venue_id, Refusal::of(venue_id, reason, RefusalKind::Transient), false);
         Ok(Step::Next)
     }
 
@@ -492,7 +491,6 @@ impl IcpswapFirstPlanner {
         walk: &Walk<'_>,
         ceiling_applies: bool,
     ) -> Result<Result<VenueRoutePreview, Refusal>, IcpswapFirstPlannerError> {
-        let venue = venue_id.to_uppercase();
         // A slice below the whole amount is the order cap. The cap still gives way to a dust leftover.
         match self.venue_slice(input, venue_id, false, &walk.whole) {
             Err(refusal) => return Ok(Err(refusal)),
@@ -518,10 +516,7 @@ impl IcpswapFirstPlanner {
             CexQuote::BelowMinimum(reason) => (format!("amount below minimum ({reason})"), RefusalKind::Minimum),
             CexQuote::Failed(why) => (why, RefusalKind::Transient),
         };
-        Ok(Err(Refusal {
-            reason: format!("{venue} {reason}"),
-            kind,
-        }))
+        Ok(Err(Refusal::of(venue_id, reason, kind)))
     }
 
     /// Returns why the plan of the prefix, the legs and the candidate is below the floor, or None when it clears it.
@@ -543,14 +538,8 @@ impl IcpswapFirstPlanner {
 
     /// Returns the refusal of an amount above the Rift order cap.
     fn order_cap_refusal(&self, venue_id: &str) -> Refusal {
-        Refusal {
-            reason: format!(
-                "{} amount exceeds its order cap of ${:.0}",
-                venue_id.to_uppercase(),
-                self.config.rift_max_order_usd
-            ),
-            kind: RefusalKind::OrderCap,
-        }
+        let why = format!("amount exceeds its order cap of ${:.0}", self.config.rift_max_order_usd);
+        Refusal::of(venue_id, why, RefusalKind::OrderCap)
     }
 
     /// False only when the venue is registered and can never carry this pair, whatever the amount.
@@ -572,10 +561,11 @@ impl IcpswapFirstPlanner {
             Some(price) if price.is_finite() && price > 0.0 && cap_usd.is_finite() && cap_usd > 0.0 => Ok(Some(
                 ChainTokenAmount::from_formatted(input.total_pay.token.clone(), cap_usd / price).value,
             )),
-            _ => Err(Refusal {
-                reason: "RIFT order cap cannot be sized without a reference price".to_string(),
-                kind: RefusalKind::Transient,
-            }),
+            _ => Err(Refusal::of(
+                venue_id,
+                "order cap cannot be sized without a reference price",
+                RefusalKind::Transient,
+            )),
         }
     }
 

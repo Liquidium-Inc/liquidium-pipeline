@@ -5,7 +5,7 @@ use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 
 use super::{
     ICPSWAP_VENUE_ID, IcpswapEvidence, IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError,
-    cex_waterfall::OverflowMiss,
+    cex_waterfall::{OverflowMiss, OverflowSearch},
     icpswap_search::IcpswapSearch,
     planner_error::{exact_quote_rejected, miss_error},
 };
@@ -267,7 +267,7 @@ impl IcpswapFirstPlanner {
         icpswap: &VenueRoutePreview,
         remainder_value: Nat,
         first: Result<Vec<VenueRoutePreview>, OverflowMiss>,
-    ) -> Result<Result<Vec<VenueRoutePreview>, OverflowMiss>, IcpswapFirstPlannerError> {
+    ) -> Result<OverflowSearch, IcpswapFirstPlannerError> {
         let final_prefix = std::slice::from_ref(icpswap);
         match first {
             Ok(legs) => {
