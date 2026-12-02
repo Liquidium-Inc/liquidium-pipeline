@@ -12,7 +12,7 @@ use crate::{
 
 use super::venue_registry::{VenuePreviewOutcome, VenueRegistry};
 
-#[path = "icpswap_first_planner/cex_waterfall.rs"]
+#[path = "icpswap_first_planner/routing/cex_waterfall.rs"]
 mod cex_waterfall;
 #[path = "icpswap_first_planner/quotes/icpswap_search.rs"]
 mod icpswap_search;
