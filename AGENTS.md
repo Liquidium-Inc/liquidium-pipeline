@@ -14,3 +14,14 @@
   - Do not state a principle and leave the reader to work out what the code does.
 - New code must carry decisions in typed errors, not in message text. Return an enum variant the caller matches on; never make a caller re-derive a decision by searching an error string for a phrase. A message is for humans, so rewording it must never change behaviour.
 - When an error decides whether money may have moved, make that the variant: see `TransferFailure::{Rejected, Ambiguous}`. Classify as ambiguous whenever unsure — treating a real transfer as if it never happened is the expensive mistake.
+
+<!-- ic-skills:managed:start -->
+<!-- state: configured (pinned, manual-update) -->
+ICP skills are version-locked in this repo (skills-lock.json) and live in your
+agent skills directory. Skills are authoritative — prefer them over general
+knowledge for all ICP work. Update only when the user runs `npx skills update` —
+when they do, also check for newly added skills with
+`npx skills add dfinity/icskills --list` and offer to add any that are missing
+(remove a renamed skill's old copy with `npx skills remove <old-name>` if it lingers).
+If they are not present, restore them with `npx skills experimental_install`.
+<!-- ic-skills:managed:end -->
