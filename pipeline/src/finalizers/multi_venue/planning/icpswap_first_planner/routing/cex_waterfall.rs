@@ -5,10 +5,14 @@ use candid::Nat;
 use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 use tracing::info;
 
+pub(super) use super::overflow_refusals::{OverflowMiss, OverflowSearch};
 use super::{
-    IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID, MEXC_VENUE_ID, RIFT_VENUE_ID,
+    IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerError, KRAKEN_VENUE_ID, MEXC_VENUE_ID,
+    RIFT_VENUE_ID,
+    cex_quotes::CexQuote,
+    overflow_refusals::{Refusal, RefusalKind, overflow_miss, refusal_summary},
 };
-use crate::finalizers::multi_venue::{VenueRoutePreview, planning::venue_registry::VenuePreviewOutcome};
+use crate::finalizers::multi_venue::VenueRoutePreview;
 
 /// The order the overflow venues are asked in: MEXC, then Rift when MEXC's
 /// book is thin, then Kraken. A venue outside it follows in registry order.
@@ -24,101 +28,6 @@ pub(super) fn cex_policy_order(mut venue_ids: Vec<String>) -> Vec<String> {
             .unwrap_or(CEX_POLICY_ORDER.len())
     });
     venue_ids
-}
-
-/// The CEX legs of a plan, or why the exchanges found no route for the amount.
-pub(super) type OverflowSearch = Result<Vec<VenueRoutePreview>, OverflowMiss>;
-
-/// Why one exchange did not take its share.
-struct Refusal {
-    reason: String,
-    kind: RefusalKind,
-}
-
-impl Refusal {
-    /// Returns a refusal whose reason starts with the venue name in upper case, for example `MEXC unavailable`.
-    fn of(venue_id: &str, why: impl std::fmt::Display, kind: RefusalKind) -> Self {
-        Self {
-            reason: format!("{} {why}", venue_id.to_uppercase()),
-            kind,
-        }
-    }
-}
-
-/// What a refusal says about a later try.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RefusalKind {
-    /// The amount is below the venue minimum. The amount alone decides this, so a retry cannot change it.
-    Minimum,
-    /// The amount is above the Rift order cap. The config decides this, so a retry cannot change it.
-    OrderCap,
-    /// The venue quoted, but the plan with its quote is below the profit floor.
-    BelowFloor,
-    /// An outage, a rejected quote, a thin book or a missing price. A later try can work.
-    Transient,
-}
-
-/// Why the waterfall found no CEX route for its amount.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum OverflowMiss {
-    /// Every exchange that answered refused the amount as below its minimum.
-    BelowMinimum(String),
-    /// Every exchange answered for the whole amount, and at least one plan was below the floor.
-    /// The price can change, so the row gets a new try.
-    BelowFloor(String),
-    /// At least one exchange gave no usable answer, so a later try can find a route.
-    Inconclusive(String),
-}
-
-impl OverflowMiss {
-    /// Returns a retry for a miss of a part of the amount.
-    /// A minimum of a part does not prove that the whole amount is too small for every venue.
-    pub(super) fn into_retry(self) -> IcpswapFirstPlannerError {
-        let (OverflowMiss::BelowMinimum(summary)
-        | OverflowMiss::BelowFloor(summary)
-        | OverflowMiss::Inconclusive(summary)) = self;
-        IcpswapFirstPlannerError::NoViableRoute(summary)
-    }
-}
-
-/// Returns the miss from the answer of each carrying venue for the whole amount.
-/// An order cap supports a floor miss, but alone it does not prove that no route exists.
-fn overflow_miss(answers: &[RefusalKind], summary: String) -> OverflowMiss {
-    if answers.is_empty() || answers.contains(&RefusalKind::Transient) {
-        OverflowMiss::Inconclusive(summary)
-    } else if answers.contains(&RefusalKind::BelowFloor) {
-        OverflowMiss::BelowFloor(summary)
-    } else if answers.iter().all(|kind| *kind == RefusalKind::Minimum) {
-        OverflowMiss::BelowMinimum(summary)
-    } else {
-        OverflowMiss::Inconclusive(summary)
-    }
-}
-
-/// Returns the reason of every refusal, and a note for each venue that does not carry the pair.
-fn refusal_summary(refusals: &[Refusal], absent: &[&String]) -> String {
-    refusals
-        .iter()
-        .map(|refusal| refusal.reason.clone())
-        .chain(
-            absent
-                .iter()
-                .map(|venue_id| format!("{} does not carry this pair", venue_id.to_uppercase())),
-        )
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-/// One venue's answer to a quote request for an exact amount.
-enum CexQuote {
-    /// A quote within the impact ceiling, or any quote when the ceiling does not apply.
-    Safe(VenueRoutePreview),
-    /// A quote above the impact ceiling: the book is too thin for this amount.
-    OverCeiling(VenueRoutePreview),
-    /// The venue refused the amount as below its minimum.
-    BelowMinimum(String),
-    /// The venue gave no usable quote. The text says why, without the venue name.
-    Failed(String),
 }
 
 /// What one step of the walk decided.
@@ -429,33 +338,6 @@ impl IcpswapFirstPlanner {
         Ok(Step::Next)
     }
 
-    /// Asks one venue for an exact amount, and sorts its answer by the impact ceiling.
-    async fn cex_quote(
-        &self,
-        input: &IcpswapFirstPlanInput,
-        venue_id: &str,
-        pay_value: Nat,
-        ceiling_applies: bool,
-    ) -> Result<CexQuote, IcpswapFirstPlannerError> {
-        Ok(match self.preview_cex(input, venue_id, pay_value).await? {
-            VenuePreviewOutcome::Quoted(preview) if !ceiling_applies || self.is_safe_cex(&preview) => {
-                CexQuote::Safe(preview)
-            }
-            VenuePreviewOutcome::Quoted(preview) => CexQuote::OverCeiling(preview),
-            VenuePreviewOutcome::BelowMinimum(reason) => CexQuote::BelowMinimum(reason),
-            VenuePreviewOutcome::Unavailable(error) => CexQuote::Failed(format!("unavailable ({error})")),
-            VenuePreviewOutcome::Invalid(error) => CexQuote::Failed(format!("quote rejected ({error})")),
-        })
-    }
-
-    /// Returns the text of a quote that the impact ceiling refuses.
-    fn over_ceiling_text(&self, preview: &VenueRoutePreview) -> String {
-        format!(
-            "quote impact {:.2} bps exceeds {:.2} bps",
-            preview.quote.estimated_price_impact_bps, self.config.max_cex_price_impact_bps
-        )
-    }
-
     /// The venue's quote for `whole`, when an earlier partial gives way to it,
     /// or why the venue cannot take it. Only a minimum cannot change on a later try.
     async fn whole_amount_quote(
@@ -517,129 +399,5 @@ impl IcpswapFirstPlanner {
             CexQuote::Failed(why) => (why, RefusalKind::Transient),
         };
         Ok(Err(Refusal::of(venue_id, reason, kind)))
-    }
-
-    /// Returns why the plan of the prefix, the legs and the candidate is below the floor, or None when it clears it.
-    pub(super) fn candidate_floor_miss(
-        &self,
-        input: &IcpswapFirstPlanInput,
-        prefix: &[VenueRoutePreview],
-        legs: &[VenueRoutePreview],
-        candidate: &VenueRoutePreview,
-    ) -> Result<Option<String>, IcpswapFirstPlannerError> {
-        let previews: Vec<VenueRoutePreview> = prefix
-            .iter()
-            .chain(legs)
-            .chain(std::iter::once(candidate))
-            .cloned()
-            .collect();
-        self.floor_miss(input, &previews)
-    }
-
-    /// Returns the refusal of an amount above the Rift order cap.
-    fn order_cap_refusal(&self, venue_id: &str) -> Refusal {
-        let why = format!("amount exceeds its order cap of ${:.0}", self.config.rift_max_order_usd);
-        Refusal::of(venue_id, why, RefusalKind::OrderCap)
-    }
-
-    /// False only when the venue is registered and can never carry this pair, whatever the amount.
-    pub(super) fn carries(&self, input: &IcpswapFirstPlanInput, venue_id: &str, pay_value: &Nat) -> bool {
-        self.venues
-            .adapter(venue_id)
-            .is_none_or(|adapter| adapter.carries(&input.request_for(venue_id, pay_value.clone())))
-    }
-
-    /// The most one order at this venue may carry, in pay units at the oracle
-    /// price. Only Rift has a cap. Without a price the cap cannot be sized, so
-    /// Rift refuses: an order with no bound is worse than no Rift leg.
-    fn venue_order_cap(&self, input: &IcpswapFirstPlanInput, venue_id: &str) -> Result<Option<Nat>, Refusal> {
-        if venue_id != RIFT_VENUE_ID {
-            return Ok(None);
-        }
-        let cap_usd = self.config.rift_max_order_usd;
-        match input.pay_reference_price_usd {
-            Some(price) if price.is_finite() && price > 0.0 && cap_usd.is_finite() && cap_usd > 0.0 => Ok(Some(
-                ChainTokenAmount::from_formatted(input.total_pay.token.clone(), cap_usd / price).value,
-            )),
-            _ => Err(Refusal::of(
-                venue_id,
-                "order cap cannot be sized without a reference price",
-                RefusalKind::Transient,
-            )),
-        }
-    }
-
-    /// The amount one venue is asked for: all of `remainder`, or its order cap.
-    /// The last venue cannot pass an excess on, so it refuses instead.
-    fn venue_slice(
-        &self,
-        input: &IcpswapFirstPlanInput,
-        venue_id: &str,
-        is_last: bool,
-        remainder: &Nat,
-    ) -> Result<Nat, Refusal> {
-        match self.venue_order_cap(input, venue_id)? {
-            Some(cap) if cap < *remainder => {
-                if is_last {
-                    return Err(self.order_cap_refusal(venue_id));
-                }
-                let left = remainder.clone() - cap.clone();
-                let left_amount = ChainTokenAmount::from_raw(input.total_pay.token.clone(), left);
-                // A dust leftover is never a leg, so the cap gives way by that much.
-                if input.meets_cex_minimum(&left_amount, self.config.cex_min_exec_usd) {
-                    Ok(cap)
-                } else {
-                    Ok(remainder.clone())
-                }
-            }
-            _ => Ok(remainder.clone()),
-        }
-    }
-
-    /// One exchange's answer for an exact amount, after its amount check and
-    /// the quote guard.
-    pub(super) async fn preview_cex(
-        &self,
-        input: &IcpswapFirstPlanInput,
-        venue_id: &str,
-        pay_value: Nat,
-    ) -> Result<VenuePreviewOutcome, IcpswapFirstPlannerError> {
-        let context = input.planning_context();
-        let quotes = self
-            .venues
-            .preview_venues(&context, &[venue_id.to_string()], |venue_id| {
-                input.request_for(venue_id, pay_value.clone())
-            })
-            .await
-            .map_err(IcpswapFirstPlannerError::InvalidInput)?;
-        let quotes = self.drop_invalid_quotes(input, quotes);
-        self.price_quote_book(input, quotes)
-            .await
-            .into_previews()
-            .into_iter()
-            .find(|preview| preview.venue_id == venue_id)
-            .map(|preview| preview.outcome)
-            .ok_or_else(|| IcpswapFirstPlannerError::InvalidInput(format!("{venue_id} preview is missing")))
-    }
-
-    /// Searches the largest allocation that one exchange quotes within the ceiling.
-    /// A quote failure counts as unsafe, and a result below the CEX minimum is no leg.
-    async fn search_safe_cex_allocation(
-        &self,
-        input: &IcpswapFirstPlanInput,
-        venue_id: &str,
-        pay_value: Nat,
-    ) -> Result<Option<VenueRoutePreview>, IcpswapFirstPlannerError> {
-        let search = self
-            .search_safe_amount(input, venue_id, pay_value, |preview| self.is_safe_cex(preview))
-            .await;
-        Ok(search
-            .last_safe
-            .filter(|preview| input.meets_cex_minimum(&preview.request.pay_amount, self.config.cex_min_exec_usd)))
-    }
-
-    /// The ceiling is inclusive: a quote exactly at it is safe.
-    pub(super) fn is_safe_cex(&self, preview: &VenueRoutePreview) -> bool {
-        preview.quote.estimated_price_impact_bps <= self.config.max_cex_price_impact_bps
     }
 }

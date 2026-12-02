@@ -12,12 +12,18 @@ use crate::{
 
 use super::venue_registry::{VenuePreviewOutcome, VenueRegistry};
 
+#[path = "icpswap_first_planner/quotes/cex_quotes.rs"]
+mod cex_quotes;
 #[path = "icpswap_first_planner/routing/cex_waterfall.rs"]
 mod cex_waterfall;
 #[path = "icpswap_first_planner/quotes/icpswap_search.rs"]
 mod icpswap_search;
 #[path = "icpswap_first_planner/quotes/oracle_prices.rs"]
 mod oracle_prices;
+#[path = "icpswap_first_planner/routing/order_cap.rs"]
+mod order_cap;
+#[path = "icpswap_first_planner/routing/overflow_refusals.rs"]
+mod overflow_refusals;
 #[path = "icpswap_first_planner/routing/overflow_routing.rs"]
 mod overflow_routing;
 #[path = "icpswap_first_planner/outcome/plan_build.rs"]
