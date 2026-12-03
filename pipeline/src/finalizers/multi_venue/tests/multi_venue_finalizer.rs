@@ -2908,6 +2908,33 @@ mod share_row_reconcile {
         assert_eq!(wal.wrapper().share_holding.expect("share holding").next_try_at, 0);
     }
 
+    /// A share row parked after failed recovery writes keeps an old deadline. The release must clear it,
+    /// or the next finalize run would sweep the row without a new route search.
+    #[tokio::test]
+    async fn a_release_of_a_share_row_clears_its_route_deadline_and_retry_counters() {
+        use crate::persistance::FinalizerRetryReason;
+
+        let (receipt, wal) = parked_holding(None);
+        let mut wrapper = wal.wrapper();
+        wrapper.no_route_since = Some(crate::utils::now_ts() - 7_200);
+        wrapper.recovery_preparation_failures = 5;
+        wrapper.last_retry_reason = Some(FinalizerRetryReason::RecoveryPreparation);
+        wal.replace_wrapper(&wrapper);
+        assert!(wal.wrapper().route_search_expired(crate::utils::now_ts()));
+
+        one_venue_finalizer()
+            .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
+            .await
+            .expect("release");
+
+        let released = wal.wrapper();
+        assert_eq!(status(&wal), ResultStatus::HeldAsShares);
+        assert_eq!(released.no_route_since, None);
+        assert_eq!(released.recovery_preparation_failures, 0);
+        assert_eq!(released.last_retry_reason, None);
+        assert!(!released.route_search_expired(crate::utils::now_ts()));
+    }
+
     /// A plain release would let the bot withdraw again, but the first withdraw possibly ran.
     #[tokio::test]
     async fn a_withdraw_with_an_unknown_outcome_needs_an_answer() {

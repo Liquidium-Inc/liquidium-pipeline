@@ -183,6 +183,7 @@ impl MultiVenueFinalizer {
                 row.status = ResultStatus::HeldAsShares;
                 row.error_count = 0;
                 row.attempt = 0;
+                clear_retry_state(wrapper);
                 "the share withdraw step"
             }
             None if matches!(request.action, ReconcileAction::Release) => {
@@ -412,6 +413,12 @@ fn requeue(row: &mut LiqResultRecord, wrapper: &mut LiqMetaWrapper) {
     row.error_count = 0;
     row.attempt = 0;
     row.last_error = None;
+    clear_retry_state(wrapper);
+}
+
+/// Clears the route-search deadline and the retry counters of a released row.
+/// An old deadline would sweep the row on its next finalize run, with no new route search.
+fn clear_retry_state(wrapper: &mut LiqMetaWrapper) {
     wrapper.no_route_since = None;
     wrapper.recovery_preparation_failures = 0;
     wrapper.last_retry_reason = None;
