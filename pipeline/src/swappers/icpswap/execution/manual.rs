@@ -851,10 +851,22 @@ pub(crate) async fn wait_for_open_pool(
             }
             return Ok(true);
         }
-        Ok(false) => (
-            format!("ICPSwap pool {pool} is closed; the leg waits at {step:?}"),
-            None,
-        ),
+        Ok(false) => {
+            if step == IcpswapStep::Trade && matches!(client.pool_withdraw_open(pool).await, Ok(true)) {
+                let reason = format!("ICPSwap pool {pool} is in withdraw-only mode; recovering deposited input");
+                warn!(event = "icpswap_pool_withdraw_only_recover", execution_id, %pool, "{reason}");
+                state.step = IcpswapStep::Recover;
+                state.pool_closed_since_nanos = None;
+                state.next_attempt_at_nanos = None;
+                state.last_error = Some(reason);
+                persist(store, execution_id, state).await?;
+                return Ok(true);
+            }
+            (
+                format!("ICPSwap pool {pool} is closed; the leg waits at {step:?}"),
+                None,
+            )
+        }
         Err(error) => (
             format!("ICPSwap pool {pool} state is unknown; the leg waits at {step:?}"),
             Some(error.to_string()),
