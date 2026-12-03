@@ -281,9 +281,9 @@ impl QuotedStep {
     }
 }
 
-/// The same refusal, with the step that refused named in its text.
-fn in_step(error: VenueAmountError, pair: &[Principal]) -> VenueAmountError {
-    let name = |text: String| format!("step {} -> {}: {text}", pair[0], pair[1]);
+/// Returns the same refusal with the step named first, for example `ckBTC -> ICP: ...`.
+fn in_step(error: VenueAmountError, step: &str) -> VenueAmountError {
+    let name = |text: String| format!("{step}: {text}");
     match error {
         VenueAmountError::BelowMinimum(text) => VenueAmountError::BelowMinimum(name(text)),
         VenueAmountError::Unavailable(text) => VenueAmountError::Unavailable(name(text)),
@@ -448,7 +448,14 @@ impl IcpswapFinalizer {
                 .then_with(|| right.net_output().cmp(left.net_output()))
         });
         let Some(best) = quotes.into_iter().next() else {
-            let text = failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+            // Paths that share a failed step give the same text, so each text is shown once.
+            let mut texts: Vec<String> = Vec::new();
+            for text in failures.iter().map(ToString::to_string) {
+                if !texts.contains(&text) {
+                    texts.push(text);
+                }
+            }
+            let text = texts.join("; ");
             // Too small only when every listed path pays less than its fees somewhere.
             let below_fees = |failure: &VenueAmountError| matches!(failure, VenueAmountError::BelowMinimum(_));
             if !failures.is_empty() && failures.iter().all(below_fees) {
@@ -466,6 +473,7 @@ impl IcpswapFinalizer {
     async fn quote_path(&self, request: &SwapRequest, ledgers: &[Principal]) -> Result<PathQuote, VenueAmountError> {
         let mut path = vec![request.pay_amount.token.clone()];
         let mut steps: Vec<QuotedStep> = Vec::new();
+        let mut step = String::new();
 
         for (index, pair) in ledgers.windows(2).enumerate() {
             let is_last = pays_output(ledgers.len(), index);
@@ -477,22 +485,24 @@ impl IcpswapFinalizer {
                     .map(ChainToken::asset_id)
                     .ok_or_else(|| format!("path through {} has no configured token", pair[1]))?
             };
+            let pay_symbol = path.last().map(ChainToken::symbol).unwrap_or_default();
+            step = format!("{pay_symbol} -> {}", receive_asset.symbol);
             // The first step trades the request amount, so it has one quote only.
             let (expected_pay, least_pay) = match steps.last() {
                 None => (request.pay_amount.clone(), None),
                 Some(before) => (
                     before.preview.route.net_expected_output(),
-                    Some(before.least_credit().map_err(|error| in_step(error, pair))?),
+                    Some(before.least_credit().map_err(|error| in_step(error, &step))?),
                 ),
             };
             let step_request = self.step_request(request, expected_pay, receive_asset.clone(), is_last);
             let least_request = least_pay.map(|pay| self.step_request(request, pay, receive_asset, is_last));
             let least_quote = OptionFuture::from(least_request.as_ref().map(|least| self.plan_step(least)));
             let (preview, least_preview) = futures::join!(self.plan_step(&step_request), least_quote);
-            let preview = preview.map_err(|error| in_step(error, pair))?;
+            let preview = preview.map_err(|error| in_step(error, &step))?;
             let least_plan = least_preview
                 .transpose()
-                .map_err(|error| in_step(error, pair))?
+                .map_err(|error| in_step(error, &step))?
                 .map(|least| least.route);
             let floor = lower_minimum(&preview.route, least_plan);
             path.push(floor.token.clone());
@@ -503,8 +513,8 @@ impl IcpswapFinalizer {
             });
         }
         // The route's least output must cover the fees of the last step, or the path cannot be planned.
-        if let (Some(last), Some(pair)) = (steps.last(), ledgers.windows(2).last()) {
-            last.least_credit().map_err(|error| in_step(error, pair))?;
+        if let Some(last) = steps.last() {
+            last.least_credit().map_err(|error| in_step(error, &step))?;
         }
         Ok(PathQuote { path, steps })
     }

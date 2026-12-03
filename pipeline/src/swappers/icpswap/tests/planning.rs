@@ -761,10 +761,51 @@ async fn closed_pools_give_pools_closed_and_are_not_too_small() {
         .expect_err("a closed pool must not get the tokens");
 
     assert!(!error.is_below_fees(), "a closed pool says nothing about the amount");
-    let IcpswapQuoteError::PoolsClosed { failures } = error else {
+    let IcpswapQuoteError::PoolsClosed { ref pools } = error else {
         panic!("expected PoolsClosed, got {error:?}");
     };
-    assert_eq!(failures.len(), 2);
+    assert_eq!(pools, &[principal(5), principal(6)]);
+    assert_eq!(
+        error.to_string(),
+        format!("ICPSwap pools {}, {} are closed", principal(5), principal(6))
+    );
+}
+
+/// Liquidation 1363: the text names the closed pool, not the fee tiers that have no pool.
+#[tokio::test]
+async fn pools_closed_names_only_the_closed_pool() {
+    let input = chain_token(native_icp_ledger(), "ICP", 10);
+    let output = chain_token(principal(2), "OUTPUT", 10);
+    let (input_ledger, output_ledger) = (native_icp_ledger(), principal(2));
+    let mut client = MockIcpswapReadClient::new();
+    client.expect_ledger_fee().returning(|_| Ok(Nat::from(10u64)));
+    client.expect_get_pool().returning(move |_, _, fee| {
+        if fee == &Nat::from(500u64) {
+            return Err(IcpswapClientError::Protocol {
+                method: "getPool",
+                error: IcpswapError::CommonError,
+            });
+        }
+        Ok(pool_data(principal(6), input_ledger, output_ledger, fee.clone()))
+    });
+    client.expect_quote().returning(|_, _| Ok(Nat::from(1_000u64)));
+    client
+        .expect_pool_metadata()
+        .returning(move |_| Ok(pool_metadata(input_ledger, output_ledger)));
+    client.expect_pool_open().returning(|_| Ok(false));
+
+    let error = venue_with_two_tiers(client, &input, &output)
+        .preview_route(&request(&input, &output))
+        .await
+        .expect_err("the only pool is closed");
+
+    assert_eq!(
+        error,
+        IcpswapQuoteError::PoolsClosed {
+            pools: vec![principal(6)]
+        }
+    );
+    assert_eq!(error.to_string(), format!("ICPSwap pool {} is closed", principal(6)));
 }
 
 #[tokio::test]
