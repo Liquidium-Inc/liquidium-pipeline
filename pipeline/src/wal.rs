@@ -79,18 +79,52 @@ pub async fn wal_mark_succeeded(wal: &dyn WalStore, liq_id: &str) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
-pub async fn wal_mark_retryable_failed(wal: &dyn WalStore, liq_id: &str, last_error: String) -> Result<(), String> {
-    wal.update_failure(liq_id, ResultStatus::FailedRetryable, last_error, true)
+/// Records an execution retry and clears any earlier preparation or route-search pacing reason.
+pub async fn wal_mark_retryable_failed(
+    wal: &dyn WalStore,
+    row: &LiqResultRecord,
+    last_error: String,
+) -> Result<(), String> {
+    if decode_receipt_wrapper(row)?.is_some_and(|wrapper| wrapper.last_retry_reason.is_some()) {
+        let mut stored = wal_load(wal, &row.id)
+            .await?
+            .ok_or_else(|| format!("missing WAL row {}", row.id))?;
+        let mut wrapper = decode_receipt_wrapper(&stored)?
+            .ok_or_else(|| format!("missing receipt wrapper for {}", row.id))?;
+        wrapper.last_retry_reason = None;
+        stored.status = ResultStatus::FailedRetryable;
+        stored.attempt = stored.attempt.saturating_add(1);
+        stored.error_count = stored.error_count.saturating_add(1);
+        stored.last_error = Some(last_error);
+        stored.updated_at = crate::utils::now_ts();
+        encode_meta(&mut stored, &wrapper)?;
+        return wal.upsert_result(stored).await.map_err(|error| error.to_string());
+    }
+    wal.update_failure(&row.id, ResultStatus::FailedRetryable, last_error, true)
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Records a route search that found no acceptable swap. It did no work, so it
-/// is a strike but not an attempt.
-pub async fn wal_mark_no_route(wal: &dyn WalStore, liq_id: &str, last_error: String) -> Result<(), String> {
-    wal.update_failure(liq_id, ResultStatus::FailedRetryable, last_error, false)
+/// Records a route-search failure without counting it as execution work, and returns true for its first failure.
+pub async fn wal_mark_no_route(wal: &dyn WalStore, liq_id: &str, last_error: String) -> Result<bool, String> {
+    let mut row = wal
+        .get_result(liq_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("missing WAL row for liq_id {liq_id}"))?;
+    let mut wrapper =
+        decode_receipt_wrapper(&row)?.ok_or_else(|| format!("missing receipt wrapper for liq_id {liq_id}"))?;
+    let now = crate::utils::now_ts();
+    let first_failure = wrapper.no_route_since.is_none();
+    wrapper.no_route_since.get_or_insert(now);
+    wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::NoRoute);
+    row.status = ResultStatus::FailedRetryable;
+    row.error_count = row.error_count.saturating_add(1);
+    row.last_error = Some(last_error);
+    row.updated_at = now;
+    encode_meta(&mut row, &wrapper)?;
+    wal.upsert_result(row).await.map_err(|error| error.to_string())?;
+    Ok(first_failure)
 }
 
 pub async fn wal_mark_permanent_failed(wal: &dyn WalStore, liq_id: &str, last_error: String) -> Result<(), String> {
@@ -362,6 +396,9 @@ mod tests {
             venue_execution: Some(VenueExecutionState::new(crate::swappers::icpswap::VENUE_ID, &state).unwrap()),
             meta_v2: None,
             share_holding: None,
+            no_route_since: None,
+            recovery_preparation_failures: 0,
+            last_retry_reason: None,
         };
         encode_meta(&mut row, &wrapper).expect("encode wrapper");
         let encoded: serde_json::Value = serde_json::from_str(&row.meta_json).expect("encoded wrapper json");

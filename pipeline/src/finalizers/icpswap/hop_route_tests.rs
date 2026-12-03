@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -33,6 +33,7 @@ use crate::{
             execution::IcpswapExecutionStateStore,
             identity::IcpswapExecutionIdentity,
             session::IcpswapExecutionSession,
+            state::POOL_CLOSED_RETRY_NANOS,
             types::{IcpswapExecutionPlan, IcpswapQuoteError, IcpswapRoutePreview, IcpswapState, IcpswapStep},
             venue::IcpswapFinalizerLogic,
         },
@@ -104,6 +105,8 @@ struct ScriptedWorkflow {
     pools: Mutex<HashMap<(Principal, Principal), Pool>>,
     /// What a step does, by its input ledger. A step with no entry completes.
     outcomes: Mutex<HashMap<Principal, StepOutcome>>,
+    /// Pairs whose pools are closed. A preview of such a pair answers `PoolsClosed`.
+    closed: Mutex<HashSet<(Principal, Principal)>>,
 }
 
 impl ScriptedWorkflow {
@@ -128,6 +131,16 @@ impl ScriptedWorkflow {
             .expect("outcomes lock")
             .insert(token_ledger(input), outcome);
     }
+
+    fn set_closed(&self, pay: &ChainToken, receive: &ChainToken, closed: bool) {
+        let pair = (token_ledger(pay), token_ledger(receive));
+        let mut pairs = self.closed.lock().expect("closed lock");
+        if closed {
+            pairs.insert(pair);
+        } else {
+            pairs.remove(&pair);
+        }
+    }
 }
 
 fn token_ledger(token: &ChainToken) -> Principal {
@@ -151,6 +164,16 @@ impl IcpswapFinalizerLogic for ScriptedWorkflow {
         let pay_ledger = token_ledger(&pay_token);
         let receive_ledger = ledger(&request.receive_asset.address);
         let receive_token = known_token(receive_ledger);
+        if self
+            .closed
+            .lock()
+            .expect("closed lock")
+            .contains(&(pay_ledger, receive_ledger))
+        {
+            return Err(IcpswapQuoteError::PoolsClosed {
+                failures: vec![format!("scripted pool {pay_ledger} -> {receive_ledger} is closed")],
+            });
+        }
         let pool = self
             .pools
             .lock()
@@ -245,6 +268,7 @@ fn sessions() -> Arc<TestSessionFactory> {
         client: Arc::new(TestIcpswapClient {
             manual: MockIcpswapManualClient::new(),
             preview: None,
+            pool_open: true,
         }),
     })
 }
@@ -650,6 +674,49 @@ async fn a_floor_that_does_not_fit_the_step_refuses_it() {
     hold_to_floor(&mut exact, Some(&plan.gross_quoted_out)).expect("floor at the quote");
     assert_eq!(exact.max_slippage_bps, 0);
     assert_eq!(exact.amount_out_minimum, plan.gross_quoted_out);
+}
+
+#[tokio::test]
+async fn a_closed_next_pool_waits_without_spending_plan_attempts() {
+    let harness = harness(thin_direct_pools());
+    let preview = preview(&harness, &request(&ckbtc(), &ckusdc())).await;
+    let leg = leg_from(&preview);
+    let checkpoint = RecordingCheckpoint::default();
+    // ICPSwap closes the second pool after the route was planned.
+    harness.workflow.set_closed(&icp(), &ckusdc(), true);
+
+    let waiting = harness.finalizer.advance(&leg, &checkpoint).await.expect("advance");
+
+    assert_eq!(waiting.status, VenueLegStatus::Running);
+    let route = route_of(&waiting.execution);
+    assert_eq!(route.plan_attempts, 0);
+    assert_eq!(route.pools_closed_since_nanos, Some(START_NANOS));
+    assert_eq!(route.next_plan_at_nanos, Some(START_NANOS + POOL_CLOSED_RETRY_NANOS));
+
+    // More cycles than the plan attempts allow: the route still waits and does not park.
+    let mut leg = saved(&leg, &waiting);
+    let cycles = u64::from(MAX_ROUTE_PLAN_ATTEMPTS) + 5;
+    for cycle in 1..=cycles {
+        harness
+            .clock
+            .store(START_NANOS + cycle * (POOL_CLOSED_RETRY_NANOS + 1), Ordering::SeqCst);
+        let still = harness.finalizer.advance(&leg, &checkpoint).await.expect("advance");
+        assert_eq!(still.status, VenueLegStatus::Running);
+        leg = saved(&leg, &still);
+    }
+    let route = route_of(&leg.execution);
+    assert_eq!(route.plan_attempts, 0);
+    assert_eq!(route.pools_closed_since_nanos, Some(START_NANOS));
+    assert!(route.parked.is_none());
+
+    harness.workflow.set_closed(&icp(), &ckusdc(), false);
+    harness.clock.store(
+        START_NANOS + (cycles + 1) * (POOL_CLOSED_RETRY_NANOS + 1),
+        Ordering::SeqCst,
+    );
+    let done = harness.finalizer.advance(&leg, &checkpoint).await.expect("advance");
+    assert_eq!(done.status, VenueLegStatus::Completed);
+    assert_eq!(route_of(&done.execution).pools_closed_since_nanos, None);
 }
 
 #[tokio::test]

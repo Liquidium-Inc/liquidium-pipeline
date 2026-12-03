@@ -319,6 +319,25 @@ Restart state is loaded in this order:
 
 Legacy in-progress rows remain on their legacy execution path and are not upgraded in flight.
 
+Uncommitted route searches retry for two hours from their first failed search,
+for both normal liquidations and withdrawn shares. Slack reports the first
+failed search. After five failures, retries slow to every 30 minutes and Slack
+reports the slower pace. At the two-hour deadline, the next finalize cycle
+commits and sends the collateral to the recovery account, less its transfer fee.
+The completed row sends a Slack `Recovered` notification with the timeout reason
+and transfer ID; no `--release` is needed. The saved start time survives restarts.
+Committing a swap clears the timer and lets its venue legs finish under the
+execution recovery rules. An uncertain recovery transfer still requires operator
+reconciliation to prevent a duplicate payment.
+
+A failed write while preparing a recovery transfer retries after 30 seconds,
+with a separate failure count that survives restarts. After five failed writes,
+the row parks and alerts an operator; route-search failures do not spend this
+budget. A successful commit clears the preparation count. After the cause is
+fixed, `liquidator reconcile <liq_id> --release` queues the row again. The release
+clears the preparation count and the route-search deadline, so the row gets a new
+two-hour period and a new route search.
+
 Multi-venue MEXC deposit polling may resume after a restart when the transfer ID
 is saved and, for bridged deposits, the bridge submission ID is also saved.
 Confirmation only advances to the trade phase; an order still needs a fresh
@@ -532,9 +551,12 @@ A parked row produces no finalized outcome, so it appears in neither the CSV
 export nor the liquidation-finalized notification. Both park paths therefore
 raise their own `OperatorRequired` alert; a park is never log-only.
 
-> **Open item:** there is currently no supported command to return a parked row
-> to the queue; doing so requires editing the WAL by hand. An operator recovery
-> command is tracked separately.
+`liquidator reconcile <liq_id>` shows a parked (`OperatorRequired`) row and the
+answer it needs. `liquidator reconcile <liq_id> --release` returns it to the
+queue. A parked leg may first need an answer, for example `--landed <id>` or
+`--absent`. Every release resets the attempt and failure counts, the
+route-search deadline and the recovery-preparation count. A `FailedPermanent`
+row has no release command.
 
 ### ICPSwap concurrency
 

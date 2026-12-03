@@ -31,6 +31,13 @@ fn cooldown_key(ev: &WatchdogEvent<'_>) -> String {
         WatchdogEvent::InsufficientFunds { asset, .. } => format!("insuff:{asset}"),
         WatchdogEvent::LowBalance { account, asset_id, .. } => format!("low_balance:{account}:{asset_id}"),
         WatchdogEvent::Lifecycle { state, .. } => format!("lifecycle:{state}"),
+        WatchdogEvent::RouteSearchFailed {
+            liquidation_id,
+            attempt,
+            ..
+        } => {
+            format!("route_search_failed:{liquidation_id}:{attempt}")
+        }
         WatchdogEvent::OperatorRequired {
             execution_id,
             venue,

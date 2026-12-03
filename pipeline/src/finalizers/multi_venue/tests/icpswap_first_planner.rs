@@ -234,7 +234,6 @@ fn input_with_pay_token(pay_token: ChainToken) -> IcpswapFirstPlanInput {
         receive_reference_price_ray: None,
         reference_price_captured_at: Some(QUOTED_AT),
         buy_bad_debt: false,
-        held_as_shares: false,
     }
 }
 
@@ -274,7 +273,6 @@ fn ckusdc_to_native_icp_input() -> IcpswapFirstPlanInput {
         receive_reference_price_ray: None,
         reference_price_captured_at: Some(QUOTED_AT),
         buy_bad_debt: false,
-        held_as_shares: false,
     }
 }
 
@@ -427,15 +425,107 @@ fn exchange_without_the_pair() -> PlannerAdapter {
     }
 }
 
-// Input construction
+/// An ICPSwap quote within its impact cap that fails the profit floor.
+fn unprofitable_icpswap() -> PlannerAdapter {
+    let call_count = Arc::new(Mutex::new(0u32));
+    mock_adapter(ICPSWAP_VENUE_ID, Arc::new(Mutex::new(Vec::new())), move |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("u64 pay");
+        let mut count = call_count.lock().expect("count lock");
+        *count += 1;
+        let impact = if pay == TOTAL_PAY && *count > 1 {
+            50.0
+        } else {
+            pay as f64 / 900_000.0
+        };
+        Ok(preview(request, ICPSWAP_VENUE_ID, impact, 180_000_000, 180_000_000))
+    })
+}
 
-#[test]
-fn receipt_input_uses_actual_collateral_received_not_estimated_swap_amount() {
+fn no_calls() -> Arc<Mutex<Vec<u64>>> {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+/// An exchange that pays `per_ten` tenths of the pay amount, with no impact.
+/// For the whole amount, 18 gives 180M against 190M of debt, below the floor, and 20 clears it.
+fn paying(venue_id: &'static str, calls: Arc<Mutex<Vec<u64>>>, per_ten: u64) -> PlannerAdapter {
+    mock_adapter(venue_id, calls, move |request| {
+        let receive = request.pay_amount.value.0.to_u64().expect("test pay amount") * per_ten / 10;
+        Ok(preview(request, venue_id, 0.0, receive, receive))
+    })
+}
+
+/// ckSOL, which ICPSwap does not carry, with the oracle prices that Rift's price check needs.
+fn unlisted_input_with_oracle() -> IcpswapFirstPlanInput {
+    IcpswapFirstPlanInput {
+        pay_reference_price_ray: Some(Nat::from(2 * RAY)),
+        receive_reference_price_ray: Some(Nat::from(RAY)),
+        ..unlisted_pair_input()
+    }
+}
+
+fn overflow_planner(adapters: Vec<PlannerAdapter>, planner_config: IcpswapFirstPlannerConfig) -> IcpswapFirstPlanner {
+    let adapters = adapters
+        .into_iter()
+        .map(|adapter| Arc::new(adapter) as Arc<dyn MultiVenueAdapter>)
+        .collect();
+    IcpswapFirstPlanner::new(adapters, planner_config).expect("valid planner")
+}
+
+/// Returns the venue and the pay amount of each leg.
+fn leg_amounts(state: &MultiVenueExecutionState) -> Vec<(String, u64)> {
+    state
+        .legs
+        .iter()
+        .map(|leg| {
+            let pay = leg.request.pay_amount.value.0.to_u64().expect("test pay amount");
+            (leg.venue_id.clone(), pay)
+        })
+        .collect()
+}
+
+fn recorded(calls: &Arc<Mutex<Vec<u64>>>) -> Vec<u64> {
+    calls.lock().expect("calls lock").clone()
+}
+
+/// An ICPSwap whose impact reaches the limit at half the amount, so a split gives it just under half.
+/// A first quote of an amount pays `search_per_ten` tenths.
+/// The exact re-quote of the same amount pays `final_per_ten` tenths.
+fn icpswap_split(search_per_ten: u64, final_per_ten: u64) -> PlannerAdapter {
+    let quoted = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    mock_adapter(ICPSWAP_VENUE_ID, no_calls(), move |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("test pay amount");
+        let first_quote = quoted.lock().expect("quoted lock").insert(pay);
+        let receive = pay * if first_quote { search_per_ten } else { final_per_ten } / 10;
+        Ok(preview(
+            request,
+            ICPSWAP_VENUE_ID,
+            pay as f64 / 500_000.0,
+            receive,
+            receive,
+        ))
+    })
+}
+
+/// How the collateral of a row reached the settlement account.
+#[derive(Debug, Clone, Copy)]
+enum RowOrigin {
+    /// The liquidation paid the collateral as tokens.
+    TokenPayout,
+    /// The liquidation paid supply shares, and the bot withdrew the tokens later.
+    WithdrawnShares,
+}
+
+/// A confirmed liquidation of one ICP against ckUSDC debt, with the given origin of its collateral.
+fn receipt_of(origin: RowOrigin) -> ExecutionReceipt {
     let collateral = native_icp();
     let debt = debt_token();
     let estimated_request_amount = Nat::from(999u64);
     let actual_received = Nat::from(TOTAL_PAY);
-    let receipt = ExecutionReceipt {
+    let share_receiver = match origin {
+        RowOrigin::TokenPayout => None,
+        RowOrigin::WithdrawnShares => Some(Principal::management_canister()),
+    };
+    ExecutionReceipt {
         request: ExecutorRequest {
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
@@ -482,11 +572,56 @@ fn receipt_input_uses_actual_collateral_received_not_estimated_swap_amount() {
                 tx_id: None,
                 status: TransferStatus::Success,
             },
-            collateral_share_receiver: None,
+            collateral_share_receiver: share_receiver,
         }),
         status: ExecutionStatus::Success,
         change_received: true,
-    };
+    }
+}
+
+/// Plans one row of each origin with a new planner, and returns the legs or the error.
+/// It fails when the two origins get different decisions.
+async fn plan_both_origins<F>(new_planner: F) -> Result<Vec<(String, u64)>, IcpswapFirstPlannerError>
+where
+    F: Fn() -> IcpswapFirstPlanner,
+{
+    let mut decisions = Vec::new();
+    for origin in [RowOrigin::TokenPayout, RowOrigin::WithdrawnShares] {
+        let input = IcpswapFirstPlanInput::from_receipt(&receipt_of(origin)).expect("planner input");
+        let decision = new_planner().plan(&input, QUOTED_AT).await;
+        decisions.push(decision.map(|state| leg_amounts(&state)));
+    }
+    let withdrawn_shares = decisions.pop().expect("two decisions");
+    let token_payout = decisions.pop().expect("two decisions");
+    assert_eq!(
+        token_payout, withdrawn_shares,
+        "the origin of the collateral changed the decision"
+    );
+    token_payout
+}
+
+/// MEXC with a thin book above 60% of the amount. It pays 16 tenths, which is below the floor for the whole amount.
+fn thin_mexc_below_the_floor() -> PlannerAdapter {
+    mock_adapter(MEXC_VENUE_ID, no_calls(), |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("test pay amount");
+        let impact = if pay <= 60_000_000 { 200.0 } else { 392.0 };
+        let receive = pay * 16 / 10;
+        Ok(preview(request, MEXC_VENUE_ID, impact, receive, receive))
+    })
+}
+
+fn unavailable(venue_id: &'static str) -> PlannerAdapter {
+    mock_adapter(venue_id, no_calls(), |_request| {
+        Err("order book read failed".to_string())
+    })
+}
+
+// Input construction
+
+#[test]
+fn receipt_input_uses_actual_collateral_received_not_estimated_swap_amount() {
+    let actual_received = Nat::from(TOTAL_PAY);
+    let receipt = receipt_of(RowOrigin::TokenPayout);
 
     let input = IcpswapFirstPlanInput::from_receipt(&receipt).expect("planner input");
     assert_eq!(input.liquidation_id, "1");
@@ -1537,22 +1672,6 @@ async fn safe_value_zero_quotes_mexc_once_after_binary_search() {
     assert_eq!(*call_count.lock().expect("count lock"), 1);
 }
 
-/// An ICPSwap quote within its impact cap that fails the profit floor.
-fn unprofitable_icpswap() -> PlannerAdapter {
-    let call_count = Arc::new(Mutex::new(0u32));
-    mock_adapter(ICPSWAP_VENUE_ID, Arc::new(Mutex::new(Vec::new())), move |request| {
-        let pay = request.pay_amount.value.0.to_u64().expect("u64 pay");
-        let mut count = call_count.lock().expect("count lock");
-        *count += 1;
-        let impact = if pay == TOTAL_PAY && *count > 1 {
-            50.0
-        } else {
-            pay as f64 / 900_000.0
-        };
-        Ok(preview(request, ICPSWAP_VENUE_ID, impact, 180_000_000, 180_000_000))
-    })
-}
-
 /// Audit L11: a profit rejection rejects that route, not the liquidation. A
 /// profitable MEXC route under the same checks still settles the collateral.
 #[tokio::test]
@@ -1598,54 +1717,9 @@ async fn unprofitable_icpswap_and_mexc_report_both_rejections() {
     );
 }
 
-fn held_input() -> IcpswapFirstPlanInput {
-    IcpswapFirstPlanInput {
-        held_as_shares: true,
-        ..input_with_pay_token(native_icp())
-    }
-}
-
-fn mexc_below_the_floor() -> PlannerAdapter {
-    mock_adapter(MEXC_VENUE_ID, Arc::new(Mutex::new(Vec::new())), |request| {
-        Ok(preview(request, MEXC_VENUE_ID, 0.0, 180_000_000, 180_000_000))
-    })
-}
-
-/// Held collateral leaves the swap path only when every venue gave a price and none was in profit.
+/// A row swaps with the normal floor, and with the bad-debt floor when bad debt is on.
 #[tokio::test]
-async fn held_collateral_is_not_in_profit_when_every_venue_was_priced_below_the_floor() {
-    let error = planner(unprofitable_icpswap(), mexc_below_the_floor(), config(1.1))
-        .plan(&held_input(), 123)
-        .await
-        .expect_err("no route clears the floor");
-    assert!(matches!(error, IcpswapFirstPlannerError::NotInProfit(_)), "{error}");
-}
-
-/// ICPSwap gave no price, and a later try can still find a route in profit. Thus the row must not go to recovery.
-#[tokio::test]
-async fn held_collateral_is_retried_when_icpswap_gave_no_price() {
-    let icpswap = mock_adapter(ICPSWAP_VENUE_ID, Arc::new(Mutex::new(Vec::new())), |_request| {
-        Err("pool unavailable".to_string())
-    });
-    let error = planner(icpswap, mexc_below_the_floor(), config(1.1))
-        .plan(&held_input(), 123)
-        .await
-        .expect_err("the overflow venue is below the floor");
-    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
-}
-
-#[tokio::test]
-async fn collateral_that_was_not_held_is_retried_as_before() {
-    let error = planner(unprofitable_icpswap(), mexc_below_the_floor(), config(1.1))
-        .plan(&input_with_pay_token(native_icp()), 123)
-        .await
-        .expect_err("no route clears the floor");
-    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
-}
-
-/// A held row swaps with the normal floor, and with the bad-debt floor when bad debt is on.
-#[tokio::test]
-async fn held_collateral_uses_the_same_floor_as_other_rows() {
+async fn a_row_uses_the_normal_floor_or_the_bad_debt_floor() {
     for (buy_bad_debt, output, enforced) in [
         (false, TOTAL_PAY * 985 / 1000, Some(-150)),
         (false, TOTAL_PAY * 985 / 1000 - 1, None),
@@ -1662,17 +1736,557 @@ async fn held_collateral_uses_the_same_floor_as_other_rows() {
             ..config(1.1)
         };
         let planner = IcpswapFirstPlanner::new(vec![Arc::new(icpswap)], planner_config).expect("valid planner");
-        let mut input = held_input();
+        let mut input = input_with_pay_token(native_icp());
         input.debt_repaid.value = Nat::from(TOTAL_PAY);
         let result = planner.plan(&input, QUOTED_AT).await;
         match enforced {
             Some(floor) => {
-                let state = result.expect("output meets the floor of other rows");
+                let state = result.expect("output meets the floor");
                 assert_eq!(state.plan.enforced_min_net_edge_bps, Some(floor), "bad debt {buy_bad_debt}");
             }
             None => assert!(result.is_err(), "bad debt {buy_bad_debt}, output {output}"),
         }
     }
+}
+
+// The shared path: the origin of the collateral does not change the decision
+
+/// The planner input has no field for the origin, so both origins plan from the same input.
+#[test]
+fn both_origins_give_the_same_planner_input() {
+    let token_payout = IcpswapFirstPlanInput::from_receipt(&receipt_of(RowOrigin::TokenPayout)).expect("input");
+    let withdrawn_shares = IcpswapFirstPlanInput::from_receipt(&receipt_of(RowOrigin::WithdrawnShares)).expect("input");
+    assert_eq!(token_payout, withdrawn_shares);
+}
+
+#[tokio::test]
+async fn both_origins_take_the_first_acceptable_route_without_later_quotes() {
+    let (mexc_calls, kraken_calls) = (no_calls(), no_calls());
+    let legs = plan_both_origins(|| {
+        let icpswap = mock_adapter(ICPSWAP_VENUE_ID, no_calls(), |request| {
+            Ok(proportional_preview(request, ICPSWAP_VENUE_ID, 50.0, 2))
+        });
+        overflow_planner(
+            vec![
+                icpswap,
+                paying(MEXC_VENUE_ID, mexc_calls.clone(), 22),
+                paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 22),
+            ],
+            config(1.1),
+        )
+    })
+    .await
+    .expect("ICPSwap clears the floor");
+
+    assert_eq!(legs, vec![(ICPSWAP_VENUE_ID.to_string(), TOTAL_PAY)]);
+    assert!(recorded(&mexc_calls).is_empty() && recorded(&kraken_calls).is_empty());
+}
+
+#[tokio::test]
+async fn both_origins_take_a_later_route_that_clears_the_floor() {
+    let legs = plan_both_origins(|| {
+        overflow_planner(
+            vec![
+                unprofitable_icpswap(),
+                paying(MEXC_VENUE_ID, no_calls(), 18),
+                paying(KRAKEN_VENUE_ID, no_calls(), 20),
+            ],
+            config(1.1),
+        )
+    })
+    .await
+    .expect("Kraken clears the floor");
+
+    assert_eq!(legs, vec![(KRAKEN_VENUE_ID.to_string(), TOTAL_PAY)]);
+}
+
+#[tokio::test]
+async fn both_origins_replace_a_partial_leg_with_a_venue_that_clears_alone() {
+    let legs = plan_both_origins(|| {
+        overflow_planner(
+            vec![
+                unavailable(ICPSWAP_VENUE_ID),
+                thin_mexc_below_the_floor(),
+                paying(KRAKEN_VENUE_ID, no_calls(), 20),
+            ],
+            config(1.1),
+        )
+    })
+    .await
+    .expect("Kraken alone clears the floor");
+
+    assert_eq!(legs, vec![(KRAKEN_VENUE_ID.to_string(), TOTAL_PAY)]);
+}
+
+#[tokio::test]
+async fn both_origins_are_retried_while_a_venue_gives_no_price() {
+    let error = plan_both_origins(|| {
+        overflow_planner(
+            vec![
+                unprofitable_icpswap(),
+                paying(MEXC_VENUE_ID, no_calls(), 18),
+                unavailable(KRAKEN_VENUE_ID),
+            ],
+            config(1.1),
+        )
+    })
+    .await
+    .expect_err("Kraken gave no price");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+}
+
+/// Every venue gave a price below the floor. The price can change, so neither origin leaves the swap path.
+#[tokio::test]
+async fn both_origins_are_retried_when_every_venue_is_below_the_floor() {
+    let error = plan_both_origins(|| {
+        overflow_planner(
+            vec![
+                unprofitable_icpswap(),
+                paying(MEXC_VENUE_ID, no_calls(), 18),
+                paying(KRAKEN_VENUE_ID, no_calls(), 18),
+            ],
+            config(1.1),
+        )
+    })
+    .await
+    .expect_err("no venue clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+}
+
+/// Every venue refuses the whole amount as too small.
+/// A later try cannot change it, so both origins leave the swap path.
+#[tokio::test]
+async fn both_origins_are_below_every_venue_minimum_for_the_whole_amount() {
+    let error = plan_both_origins(|| {
+        let mexc = PlannerAdapter {
+            minimum_pay: Some(TOTAL_PAY + 1),
+            ..paying(MEXC_VENUE_ID, no_calls(), 20)
+        };
+        overflow_planner(vec![icpswap_below_fees(), mexc], config(1.1))
+    })
+    .await
+    .expect_err("no venue can take the amount");
+
+    assert!(
+        matches!(error, IcpswapFirstPlannerError::BelowVenueMinimum(_)),
+        "{error}"
+    );
+}
+
+// Candidate checks in the waterfall
+
+/// The first full quote misses the floor, so the row takes the next exchange that clears it.
+#[tokio::test]
+async fn a_row_takes_a_later_venue_that_clears_the_floor() {
+    let (mexc_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(MEXC_VENUE_ID, mexc_calls.clone(), 18),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 20),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect("Kraken clears the floor");
+
+    assert_eq!(leg_amounts(&state), vec![(KRAKEN_VENUE_ID.to_string(), TOTAL_PAY)]);
+    assert_eq!(recorded(&mexc_calls), vec![TOTAL_PAY]);
+    assert_eq!(recorded(&kraken_calls), vec![TOTAL_PAY]);
+}
+
+/// The search is for the first acceptable route, not for the best price: Kraken pays more, and it is not asked.
+#[tokio::test]
+async fn the_first_acceptable_exchange_ends_the_search() {
+    let kraken_calls = no_calls();
+    let planner = overflow_planner(
+        vec![
+            paying(MEXC_VENUE_ID, no_calls(), 20),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 30),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect("MEXC clears the floor");
+
+    assert_eq!(leg_amounts(&state), vec![(MEXC_VENUE_ID.to_string(), TOTAL_PAY)]);
+    assert!(recorded(&kraken_calls).is_empty());
+}
+
+#[tokio::test]
+async fn a_row_below_the_floor_at_every_exchange_is_retried_after_one_quote_each() {
+    let (mexc_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(MEXC_VENUE_ID, mexc_calls.clone(), 18),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 18),
+        ],
+        config(1.1),
+    );
+
+    let error = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect_err("no venue clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+    assert_eq!(recorded(&mexc_calls), vec![TOTAL_PAY]);
+    assert_eq!(recorded(&kraken_calls), vec![TOTAL_PAY]);
+}
+
+/// One exchange is below the floor and one refuses the amount as too small.
+/// Only a minimum from every venue proves that the amount cannot route, so the row gets a new try.
+#[tokio::test]
+async fn a_floor_miss_and_a_minimum_do_not_send_a_row_to_recovery() {
+    let kraken = PlannerAdapter {
+        minimum_pay: Some(TOTAL_PAY + 1),
+        ..paying(KRAKEN_VENUE_ID, no_calls(), 20)
+    };
+    let planner = overflow_planner(vec![paying(MEXC_VENUE_ID, no_calls(), 18), kraken], config(1.1));
+
+    let error = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect_err("no venue can take it in profit");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+}
+
+/// MEXC's thin-book partial makes the split miss the floor, so Kraken is asked alone and takes the whole amount.
+#[tokio::test]
+async fn a_partial_leg_gives_way_when_the_next_venue_clears_alone() {
+    let kraken_calls = no_calls();
+    let planner = overflow_planner(
+        vec![
+            thin_mexc_below_the_floor(),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 20),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect("Kraken alone clears the floor");
+
+    assert_eq!(leg_amounts(&state), vec![(KRAKEN_VENUE_ID.to_string(), TOTAL_PAY)]);
+    let kraken_calls = recorded(&kraken_calls);
+    assert_eq!(
+        kraken_calls.len(),
+        2,
+        "the remainder, then the whole amount: {kraken_calls:?}"
+    );
+    assert_eq!(kraken_calls[1], TOTAL_PAY);
+}
+
+// Splits with ICPSwap
+
+#[tokio::test]
+async fn a_split_keeps_icpswap_and_takes_the_exchange_that_clears() {
+    let planner = overflow_planner(
+        vec![
+            icpswap_split(20, 20),
+            paying(MEXC_VENUE_ID, no_calls(), 16),
+            paying(KRAKEN_VENUE_ID, no_calls(), 20),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect("ICPSwap and Kraken clear the floor");
+
+    let legs = leg_amounts(&state);
+    let venues: Vec<&str> = legs.iter().map(|(venue_id, _)| venue_id.as_str()).collect();
+    assert_eq!(venues, vec![ICPSWAP_VENUE_ID, KRAKEN_VENUE_ID]);
+    assert_eq!(legs[0].1 + legs[1].1, TOTAL_PAY);
+}
+
+/// The search quote of ICPSwap lets MEXC clear the floor, but the final quote does not.
+/// Kraken clears it with the final quote.
+#[tokio::test]
+async fn a_split_walks_again_when_the_final_icpswap_quote_is_worse() {
+    let planner = overflow_planner(
+        vec![
+            icpswap_split(20, 18),
+            paying(MEXC_VENUE_ID, no_calls(), 20),
+            paying(KRAKEN_VENUE_ID, no_calls(), 22),
+        ],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect("Kraken clears with the final quote");
+
+    let venues: Vec<String> = leg_amounts(&state).into_iter().map(|(venue_id, _)| venue_id).collect();
+    assert_eq!(venues, vec![ICPSWAP_VENUE_ID.to_string(), KRAKEN_VENUE_ID.to_string()]);
+}
+
+/// Only the search quote of ICPSwap misses the floor, and every whole-amount plan misses it too.
+/// The final quote lets MEXC clear the floor, so the split with the final quote is the route.
+#[tokio::test]
+async fn a_split_is_decided_with_the_final_icpswap_quote_when_the_search_quote_misses() {
+    let mexc = mock_adapter(MEXC_VENUE_ID, no_calls(), |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("test pay amount");
+        let receive = if pay < TOTAL_PAY { pay * 2 } else { pay * 18 / 10 };
+        Ok(preview(request, MEXC_VENUE_ID, 0.0, receive, receive))
+    });
+    let planner = overflow_planner(
+        vec![icpswap_split(18, 20), mexc, paying(KRAKEN_VENUE_ID, no_calls(), 18)],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect("MEXC clears with the final quote");
+
+    let venues: Vec<String> = leg_amounts(&state).into_iter().map(|(venue_id, _)| venue_id).collect();
+    assert_eq!(venues, vec![ICPSWAP_VENUE_ID.to_string(), MEXC_VENUE_ID.to_string()]);
+}
+
+/// Keeps a profitable final split available even when another exchange cannot quote.
+#[tokio::test]
+async fn an_unavailable_alternative_does_not_hide_a_profitable_final_split() {
+    let mexc = mock_adapter(MEXC_VENUE_ID, no_calls(), |request| {
+        let pay = request.pay_amount.value.0.to_u64().expect("test pay amount");
+        let receive = if pay < TOTAL_PAY { pay * 2 } else { pay * 18 / 10 };
+        Ok(preview(request, MEXC_VENUE_ID, 0.0, receive, receive))
+    });
+    let planner = overflow_planner(
+        vec![icpswap_split(18, 20), mexc, unavailable(KRAKEN_VENUE_ID)],
+        config(1.1),
+    );
+
+    let state = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect("the final ICPSwap quote and MEXC clear the floor");
+
+    let venues: Vec<String> = leg_amounts(&state).into_iter().map(|(venue, _)| venue).collect();
+    assert_eq!(venues, vec![ICPSWAP_VENUE_ID.to_string(), MEXC_VENUE_ID.to_string()]);
+}
+
+#[tokio::test]
+async fn an_inconclusive_split_still_tries_the_whole_amount_on_a_healthy_exchange() {
+    for (search_price, final_price) in [(18, 18), (20, 18)] {
+        let mexc_calls = no_calls();
+        let planner = overflow_planner(
+            vec![
+                icpswap_split(search_price, final_price),
+                paying(MEXC_VENUE_ID, mexc_calls.clone(), 20),
+                unavailable(KRAKEN_VENUE_ID),
+            ],
+            config(1.1),
+        );
+
+        let state = planner
+            .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+            .await
+            .expect("MEXC alone clears the floor despite the Kraken outage");
+
+        assert_eq!(leg_amounts(&state), vec![(MEXC_VENUE_ID.to_string(), TOTAL_PAY)]);
+        assert_eq!(recorded(&mexc_calls).last(), Some(&TOTAL_PAY));
+    }
+}
+
+#[tokio::test]
+async fn an_inconclusive_split_and_unprofitable_whole_amount_stay_retryable() {
+    let mexc_calls = no_calls();
+    let planner = overflow_planner(
+        vec![
+            icpswap_split(18, 18),
+            paying(MEXC_VENUE_ID, mexc_calls.clone(), 18),
+            unavailable(KRAKEN_VENUE_ID),
+        ],
+        config(1.1),
+    );
+
+    let error = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect_err("neither the split nor the whole amount clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+    assert_eq!(recorded(&mexc_calls).last(), Some(&TOTAL_PAY));
+}
+
+/// Tries the whole amount when the remainder is below every exchange minimum.
+#[tokio::test]
+async fn a_remainder_below_every_exchange_minimum_does_not_send_the_row_to_recovery() {
+    let mexc = PlannerAdapter {
+        minimum_pay: Some(60_000_000),
+        ..paying(MEXC_VENUE_ID, no_calls(), 20)
+    };
+    let planner = overflow_planner(vec![icpswap_split(20, 20), mexc], config(1.1));
+
+    let state = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect("MEXC takes the whole amount");
+
+    assert_eq!(leg_amounts(&state), vec![(MEXC_VENUE_ID.to_string(), TOTAL_PAY)]);
+}
+
+/// Failed search quotes can hide a safe ICPSwap amount. Thus a minimum from the exchange does not prove a dead end.
+#[tokio::test]
+async fn failed_safe_amount_probes_keep_a_below_minimum_row_retryable() {
+    let icpswap = mock_adapter(ICPSWAP_VENUE_ID, no_calls(), |request| {
+        if request.pay_amount.value == TOTAL_PAY {
+            Ok(preview(request, ICPSWAP_VENUE_ID, 200.0, 180_000_000, 180_000_000))
+        } else {
+            Err("quote failed".to_string())
+        }
+    });
+    let mexc = PlannerAdapter {
+        minimum_pay: Some(TOTAL_PAY + 1),
+        ..paying(MEXC_VENUE_ID, no_calls(), 20)
+    };
+    let planner = overflow_planner(vec![icpswap, mexc], config(1.1));
+
+    let error = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect_err("MEXC refuses the amount");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+}
+
+/// Every search quote has a price above the impact limit, so ICPSwap cannot take a part.
+/// With a minimum from the only exchange, no venue can execute the amount.
+#[tokio::test]
+async fn a_row_without_any_safe_icpswap_amount_and_below_the_exchange_minimum_leaves_the_swap_path() {
+    let icpswap = mock_adapter(ICPSWAP_VENUE_ID, no_calls(), |request| {
+        Ok(preview(request, ICPSWAP_VENUE_ID, 300.0, 180_000_000, 180_000_000))
+    });
+    let mexc = PlannerAdapter {
+        minimum_pay: Some(TOTAL_PAY + 1),
+        ..paying(MEXC_VENUE_ID, no_calls(), 20)
+    };
+    let planner = overflow_planner(vec![icpswap, mexc], config(1.1));
+
+    let error = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect_err("no venue can take the amount");
+
+    assert!(
+        matches!(error, IcpswapFirstPlannerError::BelowVenueMinimum(_)),
+        "{error}"
+    );
+}
+
+// The Rift order cap
+
+/// A $9.50 cap on $10 of ckSOL leaves $0.50, which is dust. Thus the cap gives way, and Rift takes the whole amount.
+#[tokio::test]
+async fn rift_takes_a_dust_excess_over_its_order_cap() {
+    let (rift_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(RIFT_VENUE_ID, rift_calls.clone(), 20),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 20),
+        ],
+        IcpswapFirstPlannerConfig {
+            rift_max_order_usd: 9.5,
+            ..config(1.1)
+        },
+    );
+
+    let state = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect("Rift takes the whole amount");
+
+    assert_eq!(leg_amounts(&state), vec![(RIFT_VENUE_ID.to_string(), TOTAL_PAY)]);
+    assert_eq!(recorded(&rift_calls), vec![TOTAL_PAY]);
+    assert!(recorded(&kraken_calls).is_empty());
+}
+
+/// Rift's quote with the dust excess is its answer for the whole amount, so it is not asked again.
+#[tokio::test]
+async fn rift_with_its_dust_excess_below_the_floor_is_asked_once() {
+    let (rift_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(RIFT_VENUE_ID, rift_calls.clone(), 18),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 18),
+        ],
+        IcpswapFirstPlannerConfig {
+            rift_max_order_usd: 9.5,
+            ..config(1.1)
+        },
+    );
+
+    let error = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect_err("no venue clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+    assert_eq!(recorded(&rift_calls), vec![TOTAL_PAY]);
+    assert_eq!(recorded(&kraken_calls), vec![TOTAL_PAY]);
+}
+
+/// Rift's $4 cap takes 40%, and Kraken's remainder misses the floor. Kraken is then asked alone, and misses it too.
+/// Rift is not asked for the whole amount, because its cap refuses it without a quote.
+#[tokio::test]
+async fn the_rift_partial_is_tried_with_the_later_venue_before_the_row_is_retried() {
+    let (rift_calls, kraken_calls) = (no_calls(), no_calls());
+    let planner = overflow_planner(
+        vec![
+            paying(RIFT_VENUE_ID, rift_calls.clone(), 20),
+            paying(KRAKEN_VENUE_ID, kraken_calls.clone(), 14),
+        ],
+        IcpswapFirstPlannerConfig {
+            rift_max_order_usd: 4.0,
+            ..config(1.1)
+        },
+    );
+
+    let error = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect_err("no plan clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+    assert!(
+        error.to_string().contains("RIFT amount exceeds its order cap of $4"),
+        "{error}"
+    );
+    assert_eq!(recorded(&rift_calls), vec![40_000_000]);
+    assert_eq!(recorded(&kraken_calls), vec![60_000_000, TOTAL_PAY]);
+}
+
+/// An order cap alone does not prove that no route exists, so the row gets a new try.
+#[tokio::test]
+async fn a_row_above_the_order_cap_of_its_only_venue_is_retried() {
+    let rift_calls = no_calls();
+    let planner = overflow_planner(
+        vec![paying(RIFT_VENUE_ID, rift_calls.clone(), 20)],
+        IcpswapFirstPlannerConfig {
+            rift_max_order_usd: 4.0,
+            ..config(1.1)
+        },
+    );
+
+    let error = planner
+        .plan(&unlisted_input_with_oracle(), QUOTED_AT)
+        .await
+        .expect_err("the cap refuses the amount");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+    assert!(recorded(&rift_calls).is_empty());
 }
 
 // Venue availability
@@ -2793,7 +3407,6 @@ proptest! {
             receive_reference_price_ray: Some(Nat::from(u128::from(receive_price) * RAY)),
             reference_price_captured_at: Some(QUOTED_AT),
             buy_bad_debt: false,
-            held_as_shares: false,
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3246,7 +3859,7 @@ async fn unsafe_kraken_remainder_rejects_the_waterfall() {
     assert!(
         error
             .to_string()
-            .contains("kraken quote impact 201.00 bps exceeds 200.00 bps"),
+            .contains("KRAKEN quote impact 201.00 bps exceeds 200.00 bps"),
         "{error}"
     );
 }

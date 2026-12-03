@@ -549,6 +549,9 @@ mod tests {
             venue_execution: None,
             meta_v2: None,
             share_holding: None,
+            no_route_since: None,
+            recovery_preparation_failures: 0,
+            last_retry_reason: None,
         };
         encode_meta(&mut row, &wrapper).expect("encode wrapper");
 

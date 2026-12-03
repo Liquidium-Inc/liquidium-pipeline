@@ -185,6 +185,9 @@ pub struct IcpswapTradeState {
     pub gross_output_amount: Option<Nat>,
     #[serde(default, rename = "trade_swap_protocol_error")]
     pub swap_protocol_error: Option<IcpswapError>,
+    /// True after the leg waited for a closed pool. The first attempt then quotes again instead of using the planned quote.
+    #[serde(default, rename = "trade_quote_is_stale", skip_serializing_if = "std::ops::Not::not")]
+    pub quote_is_stale: bool,
 }
 
 #[derive(CandidType, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -236,14 +239,12 @@ pub struct IcpswapState {
     pub operator_answer: Option<IcpswapOperatorAnswer>,
     #[serde(default)]
     pub last_error: Option<String>,
-    /// Earliest time the finalizer may advance this execution again.
-    ///
-    /// A non-terminal step that errors re-enqueues the row without consuming the
-    /// finalize stage's retry budget, so nothing else paces it -- the exponential
-    /// backoff there only gates `FailedRetryable`. Without this, a persistently
-    /// failing step re-runs every daemon cycle indefinitely.
+    /// Earliest time the finalizer may advance this execution again, so that a failing step does not run each cycle.
     #[serde(default)]
     pub next_attempt_at_nanos: Option<u64>,
+    /// When the leg first found its pool closed or its state unknown. `None` while the pool is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_closed_since_nanos: Option<u64>,
     pub plan: IcpswapExecutionPlan,
     pub identity: IcpswapExecutionIdentity,
     pub funding: IcpswapFundingState,
@@ -328,6 +329,13 @@ pub struct IcpswapUnusedBalance {
     pub balance1: Nat,
 }
 
+/// The part of the `getAvailabilityState` reply that the bot reads. During a maintenance `available` is false.
+/// The reply also has a `whiteList`, which candid skips because the bot is never on it.
+#[derive(CandidType, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcpswapAvailability {
+    pub available: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcpswapTokenMetadata {
     pub token: ChainToken,
@@ -377,6 +385,9 @@ pub enum IcpswapQuoteError {
     /// A pool quoted the amount, but its output does not cover the output ledger fees.
     #[error("ICPSwap output does not cover its ledger fees: {failures:?}")]
     OutputBelowFees { failures: Vec<String> },
+    /// Each pool of the pair is closed, for example during an ICPSwap maintenance. The same request can work later.
+    #[error("each ICPSwap pool of the pair is closed: {failures:?}")]
+    PoolsClosed { failures: Vec<String> },
 }
 
 impl IcpswapQuoteError {

@@ -18,7 +18,10 @@ use super::{
     client::{IcpswapManualClient, IcpswapReadClient},
     execution::IcpswapExecutionStateStore,
     ledger_transfers::{forward_step, funding_step},
-    manual::{deposit_step, operator_step, recover_step, trade_step, transfer_step, withdraw_step},
+    manual::{
+        deposit_step, needs_open_pool, operator_step, recover_step, trade_step, transfer_step, wait_for_open_pool,
+        withdraw_step,
+    },
     plan::{
         amount_out_minimum, icp_ledger, input_fee_budget, nat_to_decimal_text, output_fee_budget, resolve_direction,
     },
@@ -58,6 +61,8 @@ enum PoolFailure {
     NoPool(String),
     /// At the pool's own price the amount is worth less than the output ledger fees.
     BelowFees(String),
+    /// `getAvailabilityState` answered that the pool is closed.
+    Closed(String),
     /// Any other failure: a lookup that got no answer, a thin quote, or metadata that cannot be used.
     Other(String),
 }
@@ -71,7 +76,7 @@ impl From<String> for PoolFailure {
 impl PoolFailure {
     fn into_text(self) -> String {
         match self {
-            Self::NoPool(text) | Self::BelowFees(text) | Self::Other(text) => text,
+            Self::NoPool(text) | Self::BelowFees(text) | Self::Closed(text) | Self::Other(text) => text,
         }
     }
 }
@@ -97,6 +102,8 @@ pub trait IcpswapFinalizerLogic: Send + Sync {
         validate_execution_state(&state, execution_id)?;
 
         const MAX_IMMEDIATE_TRANSITIONS: usize = 16;
+        // One read per cycle is enough, because a later cycle reads the pool state again.
+        let mut pool_seen_open = false;
         for _ in 0..MAX_IMMEDIATE_TRANSITIONS {
             if matches!(
                 state.step,
@@ -106,6 +113,13 @@ pub trait IcpswapFinalizerLogic: Send + Sync {
             ) || state.next_attempt_at_nanos.is_some_and(|ready_at| now_nanos < ready_at)
             {
                 return Ok(state);
+            }
+
+            if !pool_seen_open && needs_open_pool(state.step) {
+                if !wait_for_open_pool(session.child.as_ref(), store, execution_id, &mut state, now_nanos).await? {
+                    return Ok(state);
+                }
+                pool_seen_open = true;
             }
 
             let before = state.clone();
@@ -291,14 +305,18 @@ impl<C: IcpswapReadClient> IcpswapVenue<C> {
             }
         }
         if candidates.is_empty() {
+            let any = |wanted: fn(&PoolFailure) -> bool| failures.iter().any(wanted);
             // Too small only when a pool quoted below the fees, and no pool that exists failed for another reason.
-            let below_fees = failures
-                .iter()
-                .any(|failure| matches!(failure, PoolFailure::BelowFees(_)))
-                && !failures.iter().any(|failure| matches!(failure, PoolFailure::Other(_)));
+            let below_fees = any(|failure| matches!(failure, PoolFailure::BelowFees(_)))
+                && !any(|failure| matches!(failure, PoolFailure::Closed(_) | PoolFailure::Other(_)));
+            // Closed only when a pool is closed and each other tier has no pool.
+            let closed = any(|failure| matches!(failure, PoolFailure::Closed(_)))
+                && !any(|failure| matches!(failure, PoolFailure::BelowFees(_) | PoolFailure::Other(_)));
             let failures = failures.into_iter().map(PoolFailure::into_text).collect();
             return Err(if below_fees {
                 IcpswapQuoteError::OutputBelowFees { failures }
+            } else if closed {
+                IcpswapQuoteError::PoolsClosed { failures }
             } else {
                 IcpswapQuoteError::NoUsablePools { failures }
             });
@@ -346,10 +364,15 @@ impl<C: IcpswapReadClient> IcpswapVenue<C> {
             amount_in: nat_to_decimal_text(&context.amount_in.value),
             amount_out_minimum: "0".to_string(),
         };
-        let (gross, metadata) = futures::join!(
+        let (gross, metadata, open) = futures::join!(
             self.client.quote(pool.canister_id, &quote_args),
             self.client.pool_metadata(pool.canister_id),
+            self.client.pool_open(pool.canister_id),
         );
+        // A closed pool still answers quotes, but it refuses the deposit after the tokens are in its account.
+        if !open.map_err(|error| format!("pool {} state: {error}", pool.canister_id))? {
+            return Err(PoolFailure::Closed(format!("pool {} is closed", pool.canister_id)));
+        }
         let gross = gross.map_err(|error| format!("pool {}: {error}", pool.canister_id))?;
         let metadata = metadata.map_err(|error| format!("pool {} metadata: {error}", pool.canister_id))?;
         validate_pool_metadata(&pool, token0, token1, &metadata)?;

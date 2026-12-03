@@ -28,6 +28,12 @@ pub enum WatchdogEvent<'a> {
         state: String,
         details: String,
     },
+    RouteSearchFailed {
+        liquidation_id: String,
+        borrower: String,
+        attempt: i32,
+        details: String,
+    },
     OperatorRequired {
         execution_id: String,
         venue: String,

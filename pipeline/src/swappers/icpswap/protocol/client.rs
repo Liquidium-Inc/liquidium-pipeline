@@ -10,8 +10,8 @@ use liquidium_pipeline_connectors::{
 };
 
 use super::types::{
-    IcpswapClientError, IcpswapDepositArgs, IcpswapGetPoolArgs, IcpswapPoolData, IcpswapPoolMetadata, IcpswapResult,
-    IcpswapSwapArgs, IcpswapToken, IcpswapUnusedBalance, IcpswapWithdrawArgs,
+    IcpswapAvailability, IcpswapClientError, IcpswapDepositArgs, IcpswapGetPoolArgs, IcpswapPoolData,
+    IcpswapPoolMetadata, IcpswapResult, IcpswapSwapArgs, IcpswapToken, IcpswapUnusedBalance, IcpswapWithdrawArgs,
 };
 use crate::utils::ICP_LEDGER_PRINCIPAL;
 
@@ -28,6 +28,9 @@ pub trait IcpswapReadClient: Send + Sync {
     async fn quote(&self, pool: Principal, args: &IcpswapSwapArgs) -> Result<Nat, IcpswapClientError>;
 
     async fn pool_metadata(&self, pool: Principal) -> Result<IcpswapPoolMetadata, IcpswapClientError>;
+
+    /// Returns false while the pool is closed, for example during an ICPSwap maintenance.
+    async fn pool_open(&self, pool: Principal) -> Result<bool, IcpswapClientError>;
 
     async fn ledger_fee(&self, ledger: Principal) -> Result<Nat, IcpswapClientError>;
 }
@@ -47,6 +50,8 @@ pub trait IcpswapManualClient: Send + Sync {
     async fn deposit(&self, pool: Principal, args: &IcpswapDepositArgs) -> Result<Nat, IcpswapClientError>;
     async fn swap(&self, pool: Principal, args: &IcpswapSwapArgs) -> Result<Nat, IcpswapClientError>;
     async fn withdraw(&self, pool: Principal, args: &IcpswapWithdrawArgs) -> Result<Nat, IcpswapClientError>;
+    /// Returns false while the pool is closed, for example during an ICPSwap maintenance.
+    async fn pool_open(&self, pool: Principal) -> Result<bool, IcpswapClientError>;
 }
 
 pub struct IcpswapClient<A: PipelineAgent, B: IcpBackend> {
@@ -143,6 +148,10 @@ impl<A: PipelineAgent, B: IcpBackend> IcpswapReadClient for IcpswapClient<A, B> 
         }
     }
 
+    async fn pool_open(&self, pool: Principal) -> Result<bool, IcpswapClientError> {
+        read_pool_open(self.agent.as_ref(), pool).await
+    }
+
     async fn ledger_fee(&self, ledger: Principal) -> Result<Nat, IcpswapClientError> {
         self.icp_backend
             .icrc1_fee(ledger)
@@ -234,6 +243,29 @@ impl<A: PipelineAgent, B: IcpBackend> IcpswapManualClient for IcpswapClient<A, B
     async fn withdraw(&self, pool: Principal, args: &IcpswapWithdrawArgs) -> Result<Nat, IcpswapClientError> {
         call_manual_update(self.agent.as_ref(), pool, "withdraw", args).await
     }
+
+    async fn pool_open(&self, pool: Principal) -> Result<bool, IcpswapClientError> {
+        read_pool_open(self.agent.as_ref(), pool).await
+    }
+}
+
+/// Returns `available` from the pool's `getAvailabilityState`.
+/// The bot's callers are never on the white list, so a closed pool refuses them.
+async fn read_pool_open<A: PipelineAgent>(agent: &A, pool: Principal) -> Result<bool, IcpswapClientError> {
+    const METHOD: &str = "getAvailabilityState";
+    let encoded = Encode!().map_err(|error| IcpswapClientError::Encode {
+        method: METHOD,
+        message: error.to_string(),
+    })?;
+    let state = agent
+        .call_query::<IcpswapAvailability>(&pool, METHOD, encoded)
+        .await
+        .map_err(|message| IcpswapClientError::Transport {
+            canister: pool,
+            method: METHOD,
+            message,
+        })?;
+    Ok(state.available)
 }
 
 async fn call_manual_update<A: PipelineAgent, T: candid::CandidType>(

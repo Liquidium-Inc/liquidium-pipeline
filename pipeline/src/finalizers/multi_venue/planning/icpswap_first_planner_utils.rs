@@ -116,7 +116,7 @@ pub(super) fn sum_leg_outputs(
                 "venue leg output tokens do not match".to_string(),
             ));
         }
-        value = value + amount.value.clone();
+        value += amount.value.clone();
     }
     Ok(ChainTokenAmount::from_raw(token, value))
 }

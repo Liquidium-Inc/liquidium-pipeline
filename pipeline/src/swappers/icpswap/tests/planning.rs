@@ -107,6 +107,38 @@ fn pool_metadata(token0: Principal, token1: Principal) -> IcpswapPoolMetadata {
     }
 }
 
+/// A read client whose pools are all open.
+fn open_pools_client() -> MockIcpswapReadClient {
+    let mut client = MockIcpswapReadClient::new();
+    client.expect_pool_open().returning(|_| Ok(true));
+    client
+}
+
+/// A client for two pools that both quote 1,000: pool 5 on the 500 tier and pool 6 on the 3,000 tier.
+/// `pool_open` decides what each pool says about its state.
+fn two_quoting_pools(
+    pool_open: impl Fn(Principal) -> Result<bool, IcpswapClientError> + Send + 'static,
+) -> MockIcpswapReadClient {
+    let input_ledger = native_icp_ledger();
+    let output_ledger = principal(2);
+    let mut client = MockIcpswapReadClient::new();
+    client.expect_ledger_fee().returning(|_| Ok(Nat::from(10u64)));
+    client.expect_get_pool().returning(move |_, _, fee| {
+        let pool = if fee == &Nat::from(500u64) {
+            principal(5)
+        } else {
+            principal(6)
+        };
+        Ok(pool_data(pool, input_ledger, output_ledger, fee.clone()))
+    });
+    client.expect_quote().returning(|_, _| Ok(Nat::from(1_000u64)));
+    client
+        .expect_pool_metadata()
+        .returning(move |_| Ok(pool_metadata(input_ledger, output_ledger)));
+    client.expect_pool_open().returning(pool_open);
+    client
+}
+
 #[tokio::test]
 async fn selects_highest_net_output_across_all_fee_tiers() {
     let input = chain_token(native_icp_ledger(), "ICP", 10);
@@ -121,7 +153,7 @@ async fn selects_highest_net_output_across_all_fee_tiers() {
     let input_ledger = native_icp_ledger();
     let output_ledger = principal(2);
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(move |ledger| {
         assert!(ledger == input_ledger || ledger == output_ledger);
         Ok(Nat::from(10u64))
@@ -186,7 +218,7 @@ async fn keeps_usable_quote_when_another_fee_tier_fails() {
     let input_ledger = native_icp_ledger();
     let output_ledger = principal(2);
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         if fee == &Nat::from(500u64) {
@@ -227,7 +259,7 @@ async fn quotes_canonical_ckusdc_to_native_icp_direction() {
     let input_ledger = principal(2);
     let output_ledger = native_icp_ledger();
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client
         .expect_get_pool()
@@ -264,7 +296,7 @@ async fn reports_every_failure_when_no_pool_is_usable() {
     let input = chain_token(native_icp_ledger(), "ICP", 10);
     let output = chain_token(principal(2), "OUTPUT", 10);
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(|_, _, _| {
         Err(IcpswapClientError::Protocol {
@@ -294,7 +326,7 @@ async fn a_pool_quote_below_the_output_fees_is_too_small() {
     let output = chain_token(principal(2), "OUTPUT", 10);
     let (input_ledger, output_ledger) = (native_icp_ledger(), principal(2));
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         if fee == &Nat::from(500u64) {
@@ -328,7 +360,7 @@ async fn a_quote_below_the_fees_is_not_too_small_while_another_pool_fails() {
     let output = chain_token(principal(2), "OUTPUT", 10);
     let (input_ledger, output_ledger) = (native_icp_ledger(), principal(2));
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         let pool = if fee == &Nat::from(500u64) {
@@ -365,7 +397,7 @@ async fn a_pool_lookup_without_an_answer_is_not_a_missing_pool() {
     let output = chain_token(principal(2), "OUTPUT", 10);
     let (input_ledger, output_ledger) = (native_icp_ledger(), principal(2));
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         if fee == &Nat::from(3_000u64) {
@@ -399,7 +431,7 @@ async fn a_factory_internal_error_is_not_a_missing_pool() {
     let output = chain_token(principal(2), "OUTPUT", 10);
     let (input_ledger, output_ledger) = (native_icp_ledger(), principal(2));
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         if fee == &Nat::from(3_000u64) {
@@ -432,7 +464,7 @@ async fn a_drained_pool_is_not_too_small() {
     let output = chain_token(principal(2), "OUTPUT", 10);
     let (input_ledger, output_ledger) = (native_icp_ledger(), principal(2));
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         if fee == &Nat::from(500u64) {
@@ -466,7 +498,7 @@ async fn rejects_spend_budget_that_cannot_cover_transfer_and_deposit_fees() {
     let mut request = request(&input, &output);
     request.pay_amount.value = Nat::from(20u64);
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(0);
     client.expect_quote().times(0);
@@ -497,7 +529,7 @@ async fn equal_outputs_choose_lower_fee_tier_deterministically() {
     let input_ledger = native_icp_ledger();
     let output_ledger = principal(2);
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         let pool = if fee == &Nat::from(500u64) {
@@ -533,7 +565,7 @@ async fn zero_spot_price_pool_fails_without_losing_other_fee_tiers() {
     let input_ledger = native_icp_ledger();
     let output_ledger = principal(2);
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         let pool = if fee == &Nat::from(500u64) {
@@ -581,7 +613,7 @@ async fn pool_metadata_failure_is_captured_without_failing_other_fee_tiers() {
     let input_ledger = native_icp_ledger();
     let output_ledger = principal(2);
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         let pool = if fee == &Nat::from(500u64) {
@@ -622,7 +654,7 @@ async fn metadata_token_pair_mismatch_is_rejected_as_a_failure() {
     let input_ledger = native_icp_ledger();
     let output_ledger = principal(2);
 
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(2).returning(|_| Ok(Nat::from(10u64)));
     client.expect_get_pool().times(2).returning(move |_, _, fee| {
         let pool = if fee == &Nat::from(500u64) {
@@ -658,7 +690,7 @@ async fn metadata_token_pair_mismatch_is_rejected_as_a_failure() {
 async fn rejects_non_native_icp_before_calling_the_protocol() {
     let input = chain_token(principal(1), "ckICP", 10);
     let output = chain_token(principal(2), "OUTPUT", 10);
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(0);
     client.expect_get_pool().times(0);
     client.expect_quote().times(0);
@@ -685,7 +717,7 @@ async fn rejects_non_icp_chain_token_as_missing_before_calling_the_protocol() {
         fee: Nat::from(0u8),
     };
     let output = chain_token(principal(2), "OUTPUT", 10);
-    let mut client = MockIcpswapReadClient::new();
+    let mut client = open_pools_client();
     client.expect_ledger_fee().times(0);
     client.expect_get_pool().times(0);
     client.expect_quote().times(0);
@@ -701,4 +733,86 @@ async fn rejects_non_icp_chain_token_as_missing_before_calling_the_protocol() {
 
     let error = venue.preview_route(&request(&input, &output)).await.unwrap_err();
     assert!(matches!(error, IcpswapQuoteError::UnsupportedPair { .. }));
+}
+
+#[tokio::test]
+async fn a_closed_pool_gives_no_candidate_while_an_open_pool_quotes() {
+    let input = chain_token(native_icp_ledger(), "ICP", 10);
+    let output = chain_token(principal(2), "OUTPUT", 10);
+    let client = two_quoting_pools(|pool| Ok(pool != principal(5)));
+
+    let result = venue_with_two_tiers(client, &input, &output)
+        .preview_route(&request(&input, &output))
+        .await
+        .expect("the open pool quotes");
+
+    assert_eq!(result.route.pool, principal(6));
+}
+
+#[tokio::test]
+async fn closed_pools_give_pools_closed_and_are_not_too_small() {
+    let input = chain_token(native_icp_ledger(), "ICP", 10);
+    let output = chain_token(principal(2), "OUTPUT", 10);
+    let client = two_quoting_pools(|_| Ok(false));
+
+    let error = venue_with_two_tiers(client, &input, &output)
+        .preview_route(&request(&input, &output))
+        .await
+        .expect_err("a closed pool must not get the tokens");
+
+    assert!(!error.is_below_fees(), "a closed pool says nothing about the amount");
+    let IcpswapQuoteError::PoolsClosed { failures } = error else {
+        panic!("expected PoolsClosed, got {error:?}");
+    };
+    assert_eq!(failures.len(), 2);
+}
+
+#[tokio::test]
+async fn a_closed_pool_and_an_unknown_pool_state_are_not_pools_closed() {
+    let input = chain_token(native_icp_ledger(), "ICP", 10);
+    let output = chain_token(principal(2), "OUTPUT", 10);
+    let client = two_quoting_pools(|pool| {
+        if pool == principal(5) {
+            Ok(false)
+        } else {
+            Err(IcpswapClientError::Transport {
+                canister: pool,
+                method: "getAvailabilityState",
+                message: "timed out".to_string(),
+            })
+        }
+    });
+
+    let error = venue_with_two_tiers(client, &input, &output)
+        .preview_route(&request(&input, &output))
+        .await
+        .expect_err("no pool says it is open");
+
+    // An unknown state does not prove that the pool is closed.
+    assert!(matches!(error, IcpswapQuoteError::NoUsablePools { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_pool_state_gives_no_candidate() {
+    let input = chain_token(native_icp_ledger(), "ICP", 10);
+    let output = chain_token(principal(2), "OUTPUT", 10);
+    let client = two_quoting_pools(|pool| {
+        if pool == principal(5) {
+            Err(IcpswapClientError::Transport {
+                canister: pool,
+                method: "getAvailabilityState",
+                message: "timed out".to_string(),
+            })
+        } else {
+            Ok(true)
+        }
+    });
+
+    let result = venue_with_two_tiers(client, &input, &output)
+        .preview_route(&request(&input, &output))
+        .await
+        .expect("the pool that says it is open quotes");
+
+    // Pool 5 wins a tie on its lower fee tier, so only its unknown state can leave pool 6.
+    assert_eq!(result.route.pool, principal(6));
 }

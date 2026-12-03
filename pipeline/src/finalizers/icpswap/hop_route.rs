@@ -24,8 +24,9 @@ use crate::{
             identity::IcpswapExecutionIdentity,
             listed_paths,
             plan::{amount_out_minimum, net_forwarded_output},
+            state::POOL_CLOSED_RETRY_NANOS,
             unsupported_pair,
-            types::{IcpswapExecutionPlan, IcpswapExecutionState, IcpswapRoutePreview, IcpswapStep},
+            types::{IcpswapExecutionPlan, IcpswapExecutionState, IcpswapQuoteError, IcpswapRoutePreview, IcpswapStep},
         },
         model::{SwapExecution, SwapQuote, SwapRequest, adverse_price_impact_bps},
     },
@@ -71,11 +72,28 @@ pub(super) struct IcpswapRouteState {
     pub plan_attempts: u32,
     #[serde(default)]
     pub next_plan_at_nanos: Option<u64>,
+    /// When the route first found each pool of the next pair closed. `None` after the next step is planned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pools_closed_since_nanos: Option<u64>,
     /// Why the route waits for an operator before it plans the next step.
     #[serde(default)]
     pub parked: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+}
+
+/// Why the next step of a route has no plan.
+enum NextStepError {
+    /// Each pool of the next pair is closed. The route waits without using a plan attempt.
+    PoolsClosed(String),
+    /// Any other failure. It uses one plan attempt.
+    Other(String),
+}
+
+impl From<String> for NextStepError {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
 }
 
 /// True when step `index` of a path with `tokens` tokens pays the output token.
@@ -569,6 +587,7 @@ impl IcpswapFinalizer {
                 },
                 plan_attempts: 0,
                 next_plan_at_nanos: None,
+                pools_closed_since_nanos: None,
                 parked: None,
                 last_error: None,
             }))
@@ -588,6 +607,7 @@ impl IcpswapFinalizer {
     ///
     /// A plan that fails changes nothing but the wait: the route tries again
     /// after the cooldown and asks an operator once the attempts are spent.
+    /// While each pool of the next pair is closed, the route waits 60 s and does not count an attempt.
     pub(super) async fn plan_next_step(&self, route: &mut IcpswapRouteState, now_nanos: u64) -> bool {
         if route.next_plan_at_nanos.is_some_and(|ready_at| now_nanos < ready_at) {
             return false;
@@ -598,10 +618,26 @@ impl IcpswapFinalizer {
                 route.finished.push(done);
                 route.plan_attempts = 0;
                 route.next_plan_at_nanos = None;
+                route.pools_closed_since_nanos = None;
                 route.last_error = None;
                 true
             }
-            Err(error) => {
+            Err(NextStepError::PoolsClosed(error)) => {
+                let message = format!(
+                    "ICPSwap route holds {} after step {}: the next pool is closed ({error})",
+                    route.held_between_steps(),
+                    route.finished.len() + 1
+                );
+                // One warning when the wait starts. The retries that follow only update the state.
+                if route.pools_closed_since_nanos.is_none() {
+                    warn!(liq_id = %route.identity.liquidation_id, "[icpswap] {message}; the bot waits for the pool to open");
+                    route.pools_closed_since_nanos = Some(now_nanos);
+                }
+                route.next_plan_at_nanos = Some(now_nanos.saturating_add(POOL_CLOSED_RETRY_NANOS));
+                route.last_error = Some(message);
+                false
+            }
+            Err(NextStepError::Other(error)) => {
                 route.plan_attempts = route.plan_attempts.saturating_add(1);
                 let held = route.held_between_steps();
                 let message = format!(
@@ -628,7 +664,7 @@ impl IcpswapFinalizer {
     }
 
     /// Quotes the next pool on the amount the finished step credited.
-    async fn next_step(&self, route: &IcpswapRouteState) -> Result<IcpswapRouteStep, String> {
+    async fn next_step(&self, route: &IcpswapRouteState) -> Result<IcpswapRouteStep, NextStepError> {
         let done = &route.current;
         let received = done
             .state
@@ -640,7 +676,7 @@ impl IcpswapFinalizer {
         let index = route.finished.len() + 1;
         let (pay_token, receive_token) = match (route.path.get(index), route.path.get(index + 1)) {
             (Some(pay), Some(receive)) => (pay.clone(), receive),
-            _ => return Err("the route has no step left to plan".to_string()),
+            _ => return Err("the route has no step left to plan".to_string().into()),
         };
         let is_last = pays_output(route.path.len(), index);
         let request = self.step_request(
@@ -653,7 +689,10 @@ impl IcpswapFinalizer {
             .workflow
             .preview_route(&request)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| match error {
+                IcpswapQuoteError::PoolsClosed { .. } => NextStepError::PoolsClosed(error.to_string()),
+                _ => NextStepError::Other(error.to_string()),
+            })?
             .route;
         refuse_wide_slippage(&plan)?;
         hold_to_floor(&mut plan, route.floors.get(index))?;

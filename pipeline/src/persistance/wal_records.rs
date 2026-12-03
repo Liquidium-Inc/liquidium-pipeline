@@ -8,6 +8,8 @@ use crate::stages::executor::ExecutionReceipt;
 
 use super::{FinalizerMetaV2, MultiVenueAllocationSnapshot, ShareHolding};
 
+pub(crate) const NO_ROUTE_RETRY_WINDOW_SECS: i64 = 2 * 60 * 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum ResultStatus {
@@ -49,6 +51,12 @@ impl From<i32> for ResultStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum FinalizerRetryReason {
+    NoRoute,
+    RecoveryPreparation,
+}
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct LiqMetaWrapper {
     pub receipt: ExecutionReceipt,
@@ -64,9 +72,28 @@ pub struct LiqMetaWrapper {
     /// The state of a share payout. It is `None` for a token payout.
     #[serde(default)]
     pub share_holding: Option<ShareHolding>,
+    /// Records the first failed route search of the current retry period in Unix seconds.
+    #[serde(default)]
+    pub no_route_since: Option<i64>,
+    /// Counts failed attempts to save a recovery transfer before submission.
+    #[serde(default)]
+    pub recovery_preparation_failures: u32,
+    /// Records the latest preparation or route-search failure for retry pacing.
+    #[serde(default)]
+    pub last_retry_reason: Option<FinalizerRetryReason>,
 }
 
 impl LiqMetaWrapper {
+    /// Returns true after two hours of failed route searches when no execution is committed.
+    pub fn route_search_expired(&self, now: i64) -> bool {
+        self.meta_v2.is_none()
+            && self.venue_execution.is_none()
+            && self.meta.is_empty()
+            && self
+                .no_route_since
+                .is_some_and(|since| now.saturating_sub(since) >= NO_ROUTE_RETRY_WINDOW_SECS)
+    }
+
     /// A wrapper that holds only the receipt, as an accepted liquidation starts.
     pub fn new(receipt: ExecutionReceipt) -> Self {
         Self {
@@ -77,6 +104,9 @@ impl LiqMetaWrapper {
             venue_execution: None,
             meta_v2: None,
             share_holding: None,
+            no_route_since: None,
+            recovery_preparation_failures: 0,
+            last_retry_reason: None,
         }
     }
 }
