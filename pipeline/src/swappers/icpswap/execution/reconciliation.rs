@@ -127,7 +127,10 @@ pub(crate) async fn observe_trade(
     }
     let expected_input_max = nat_saturating_sub(&input_before, &state.plan.amount_in.value);
     let output_delta = nat_saturating_sub(&output_now, &output_before);
-    if input_now <= expected_input_max && output_delta >= state.trade.current_amount_out_minimum.value {
+    if input_now <= expected_input_max
+        && output_delta >= state.trade.current_amount_out_minimum.value
+        && output_delta > state.plan.output_ledger_fee.value
+    {
         return Ok(TradeObservation::Succeeded(output_delta));
     }
     Ok(TradeObservation::Inconsistent)

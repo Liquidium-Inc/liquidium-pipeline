@@ -11,7 +11,8 @@ use liquidium_pipeline_connectors::{
 
 use super::types::{
     IcpswapAvailability, IcpswapClientError, IcpswapDepositArgs, IcpswapGetPoolArgs, IcpswapPoolData,
-    IcpswapPoolMetadata, IcpswapResult, IcpswapSwapArgs, IcpswapToken, IcpswapUnusedBalance, IcpswapWithdrawArgs,
+    IcpswapPoolMetadata, IcpswapPoolMode, IcpswapResult, IcpswapSwapArgs, IcpswapToken, IcpswapUnusedBalance,
+    IcpswapWithdrawArgs,
 };
 use crate::utils::ICP_LEDGER_PRINCIPAL;
 
@@ -50,8 +51,10 @@ pub trait IcpswapManualClient: Send + Sync {
     async fn deposit(&self, pool: Principal, args: &IcpswapDepositArgs) -> Result<Nat, IcpswapClientError>;
     async fn swap(&self, pool: Principal, args: &IcpswapSwapArgs) -> Result<Nat, IcpswapClientError>;
     async fn withdraw(&self, pool: Principal, args: &IcpswapWithdrawArgs) -> Result<Nat, IcpswapClientError>;
-    /// Returns false while the pool is closed, for example during an ICPSwap maintenance.
+    /// Returns false while the pool is closed, for example during an ICPSwap maintenance or withdraw-only mode.
     async fn pool_open(&self, pool: Principal) -> Result<bool, IcpswapClientError>;
+    /// Returns true when the pool accepts withdrawals, including in ICPSwap `WithdrawOnly` mode.
+    async fn pool_withdraw_open(&self, pool: Principal) -> Result<bool, IcpswapClientError>;
 }
 
 pub struct IcpswapClient<A: PipelineAgent, B: IcpBackend> {
@@ -149,7 +152,7 @@ impl<A: PipelineAgent, B: IcpBackend> IcpswapReadClient for IcpswapClient<A, B> 
     }
 
     async fn pool_open(&self, pool: Principal) -> Result<bool, IcpswapClientError> {
-        read_pool_open(self.agent.as_ref(), pool).await
+        read_pool_open(self.agent.as_ref(), pool, false).await
     }
 
     async fn ledger_fee(&self, ledger: Principal) -> Result<Nat, IcpswapClientError> {
@@ -245,27 +248,65 @@ impl<A: PipelineAgent, B: IcpBackend> IcpswapManualClient for IcpswapClient<A, B
     }
 
     async fn pool_open(&self, pool: Principal) -> Result<bool, IcpswapClientError> {
-        read_pool_open(self.agent.as_ref(), pool).await
+        read_pool_open(self.agent.as_ref(), pool, false).await
+    }
+
+    async fn pool_withdraw_open(&self, pool: Principal) -> Result<bool, IcpswapClientError> {
+        read_pool_open(self.agent.as_ref(), pool, true).await
     }
 }
 
-/// Returns `available` from the pool's `getAvailabilityState`.
-/// The bot's callers are never on the white list, so a closed pool refuses them.
-async fn read_pool_open<A: PipelineAgent>(agent: &A, pool: Principal) -> Result<bool, IcpswapClientError> {
-    const METHOD: &str = "getAvailabilityState";
+/// Returns true when `getAvailabilityState` is available and, unless `allow_withdraw_only` is true, `getMode` is not `WithdrawOnly`.
+/// Ignores missing `getMode` errors so pre-v3.7.6 pools keep working.
+async fn read_pool_open<A: PipelineAgent>(
+    agent: &A,
+    pool: Principal,
+    allow_withdraw_only: bool,
+) -> Result<bool, IcpswapClientError> {
+    const AVAILABILITY_METHOD: &str = "getAvailabilityState";
     let encoded = Encode!().map_err(|error| IcpswapClientError::Encode {
-        method: METHOD,
+        method: AVAILABILITY_METHOD,
         message: error.to_string(),
     })?;
     let state = agent
-        .call_query::<IcpswapAvailability>(&pool, METHOD, encoded)
+        .call_query::<IcpswapAvailability>(&pool, AVAILABILITY_METHOD, encoded)
         .await
         .map_err(|message| IcpswapClientError::Transport {
             canister: pool,
-            method: METHOD,
+            method: AVAILABILITY_METHOD,
             message,
         })?;
-    Ok(state.available)
+    if !state.available {
+        return Ok(false);
+    }
+    if allow_withdraw_only {
+        return Ok(true);
+    }
+
+    const MODE_METHOD: &str = "getMode";
+    let mode_encoded = Encode!().map_err(|error| IcpswapClientError::Encode {
+        method: MODE_METHOD,
+        message: error.to_string(),
+    })?;
+    match agent.call_query::<IcpswapPoolMode>(&pool, MODE_METHOD, mode_encoded).await {
+        Ok(IcpswapPoolMode::Normal) => Ok(true),
+        Ok(IcpswapPoolMode::WithdrawOnly) => Ok(false),
+        Err(message) if is_missing_query_method(&message, MODE_METHOD) => Ok(true),
+        Err(message) => Err(IcpswapClientError::Transport {
+            canister: pool,
+            method: MODE_METHOD,
+            message,
+        }),
+    }
+}
+
+/// True when the replica rejected a query because the canister does not expose `method`.
+fn is_missing_query_method(message: &str, method: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let method_lower = method.to_ascii_lowercase();
+    (lower.contains("has no query method") && lower.contains(&method_lower))
+        || (lower.contains("method not found") && lower.contains(&method_lower))
+        || lower.contains("ic0536")
 }
 
 async fn call_manual_update<A: PipelineAgent, T: candid::CandidType>(

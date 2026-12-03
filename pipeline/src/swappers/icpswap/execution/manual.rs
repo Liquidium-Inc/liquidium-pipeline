@@ -519,6 +519,15 @@ async fn trade(
 
     match client.swap(state.plan.pool, &args).await {
         Ok(amount) => {
+            if amount < state.trade.current_amount_out_minimum.value || amount <= state.plan.output_ledger_fee.value {
+                let message = format!(
+                    "swap returned {amount}, below minimum {} or output ledger fee {}",
+                    state.trade.current_amount_out_minimum.value, state.plan.output_ledger_fee.value
+                );
+                recon::require_operator(state, IcpswapStep::TradePending, message.clone());
+                persist(store, execution_id, state).await?;
+                return Err(message);
+            }
             recon::complete_trade(state, amount);
             persist(store, execution_id, state).await
         }
@@ -666,7 +675,7 @@ async fn withdraw_output(
         .ok_or_else(|| "manual swap has no confirmed gross output".to_string())?;
     if amount <= state.plan.output_ledger_fee.value {
         state.step = IcpswapStep::Failed;
-        state.last_error = Some("gross swap output cannot cover the ckUSDC ledger fee".to_string());
+        state.last_error = Some("gross swap output cannot cover the output ledger fee".to_string());
         return persist(store, execution_id, state).await;
     }
     let (pool, wallet_balance) = tokio::try_join!(
@@ -818,7 +827,20 @@ pub(crate) async fn wait_for_open_pool(
 ) -> Result<bool, String> {
     let pool = state.plan.pool;
     let step = state.step;
-    let (reason, read_error) = match client.pool_open(pool).await {
+    let allow_withdraw_only = matches!(
+        step,
+        IcpswapStep::TradePending
+            | IcpswapStep::Withdraw
+            | IcpswapStep::WithdrawPending
+            | IcpswapStep::Recover
+            | IcpswapStep::RecoverPending
+    );
+    let pool_ready = if allow_withdraw_only {
+        client.pool_withdraw_open(pool).await
+    } else {
+        client.pool_open(pool).await
+    };
+    let (reason, read_error) = match pool_ready {
         Ok(true) => {
             if let Some(since) = state.pool_closed_since_nanos.take() {
                 let waited_secs = now_nanos.saturating_sub(since) / 1_000_000_000;
