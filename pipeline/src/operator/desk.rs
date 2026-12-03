@@ -11,12 +11,14 @@ use tracing::info;
 use crate::finalizers::multi_venue::{MultiVenueFinalizer, derive_outcome, set_meta_v2};
 use crate::{
     finalizers::multi_venue::MultiVenueAdapter,
+    liquidation::collateral_payout_utils::CollateralPayoutError,
     operator::{OperatorConsole, ReconcileAction, ReconcileRequest},
     outbound::driver::OperatorDecision,
     persistance::{
         FinalizerMetaPayload, LiqMetaWrapper, LiqResultRecord, MultiVenueExecutionState, OpenWithdraw, ResultStatus,
         VenueLegStatus, WalStore,
     },
+    stages::executor::ExecutionStatus,
     wal::{decode_receipt_wrapper, wal_load},
 };
 
@@ -110,7 +112,7 @@ impl MultiVenueFinalizer {
     }
 
     /// Shows or releases a parked row of the share payout, which has no swap state yet.
-    /// Returns `None` for any other row.
+    /// Refuses to release a row with a payout mismatch, and returns `None` for any other row.
     async fn reconcile_share_row(
         &self,
         wal: &dyn WalStore,
@@ -118,12 +120,25 @@ impl MultiVenueFinalizer {
         wrapper: &mut LiqMetaWrapper,
         request: &ReconcileRequest,
     ) -> Result<Option<String>, String> {
+        let is_show = matches!(request.action, ReconcileAction::Show);
+        let mismatch = payout_mismatch_refusal(&row.id, &wrapper.receipt.status);
         if wrapper.receipt.request.liquidation.collateral_share_receiver.is_none() {
-            return Ok(None);
+            // Shares that nobody asked for are a mismatch too, on a row without a share request.
+            return match mismatch {
+                Some(refusal) if !is_show => Err(refusal),
+                _ => Ok(None),
+            };
         }
-        let report = share_row_report(row, wrapper);
-        if matches!(request.action, ReconcileAction::Show) {
+        let mut report = share_row_report(row, wrapper);
+        if let Some(refusal) = &mismatch {
+            report.push_str(&format!("  {refusal}\n"));
+        }
+        if is_show {
             return Ok(Some(report));
+        }
+        // A release would send the row to a swap that fails for good, and the tokens may not be in the swap account.
+        if let Some(refusal) = mismatch {
+            return Err(refusal);
         }
         if row.status != ResultStatus::OperatorRequired {
             return Err(format!("row {} is {:?}, not parked", row.id, row.status));
@@ -209,6 +224,32 @@ impl MultiVenueFinalizer {
 }
 
 /// Returns the lines that `reconcile` shows for a row of the share payout.
+/// Returns why a row with a payout mismatch cannot be released, or `None` for any other row.
+/// The text says where the collateral may be, because each kind of mismatch points to a different place.
+fn payout_mismatch_refusal(row_id: &str, status: &ExecutionStatus) -> Option<String> {
+    let ExecutionStatus::CollateralPayoutMismatch(mismatch) = status else {
+        return None;
+    };
+    let where_to_look = match mismatch {
+        CollateralPayoutError::MissingShareProfile => {
+            "The share request named the liquidator, so tokens that were paid may be in the liquidator's main \
+             account, not in the trader account."
+                .to_string()
+        }
+        CollateralPayoutError::WrongProfile { requested, credited } => format!(
+            "Shares may be credited to profile {credited}, not to the requested profile {requested}. \
+             This does not mean that tokens arrived in the main account."
+        ),
+        CollateralPayoutError::SharesNotRequested => {
+            "Shares were credited, but the request did not ask for shares, so tokens may not have arrived.".to_string()
+        }
+    };
+    Some(format!(
+        "row {row_id} cannot be released: {mismatch}. {where_to_look} \
+         Check the accounts and the profile on chain before any manual action."
+    ))
+}
+
 fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
     let token = &wrapper.receipt.request.collateral_asset;
     let shown = |amount: &Nat| ChainTokenAmount::from_raw(token.clone(), amount.clone()).formatted();
@@ -371,6 +412,8 @@ fn parked_leg_index(state: &MultiVenueExecutionState, leg_id: Option<&str>) -> R
 
 #[cfg(test)]
 mod tests {
+    use candid::Principal;
+
     use super::*;
 
     fn submitting() -> OpenWithdraw {
@@ -399,6 +442,38 @@ mod tests {
     }
 
     /// One row for each pair of open withdraw and operator action. `None` means that the action is refused.
+    /// Each kind of mismatch names its own place to look, and a successful receipt has no refusal.
+    #[test]
+    fn a_payout_mismatch_refusal_names_where_the_collateral_may_be() {
+        let requested = Principal::management_canister();
+        let credited = Principal::anonymous();
+        let refusal = |mismatch| {
+            payout_mismatch_refusal("7", &ExecutionStatus::CollateralPayoutMismatch(mismatch)).expect("a refusal")
+        };
+
+        let missing = refusal(CollateralPayoutError::MissingShareProfile);
+        assert!(missing.contains("row 7 cannot be released"), "{missing}");
+        assert!(
+            missing.contains("liquidator's main account, not in the trader account"),
+            "{missing}"
+        );
+
+        let wrong = refusal(CollateralPayoutError::WrongProfile { requested, credited });
+        assert!(
+            wrong.contains(&format!("profile {credited}, not to the requested profile {requested}")),
+            "{wrong}"
+        );
+        assert!(
+            wrong.contains("does not mean that tokens arrived in the main account"),
+            "{wrong}"
+        );
+
+        let not_requested = refusal(CollateralPayoutError::SharesNotRequested);
+        assert!(not_requested.contains("did not ask for shares"), "{not_requested}");
+
+        assert_eq!(payout_mismatch_refusal("7", &ExecutionStatus::Success), None);
+    }
+
     #[test]
     fn share_release_follows_its_rules_in_order() {
         let (landed, absent, release) = (

@@ -2520,6 +2520,42 @@ mod share_row_reconcile {
         (receipt, wal)
     }
 
+    /// A release would send a mismatch row to a swap that fails for good. The row stays parked for both kinds.
+    #[tokio::test]
+    async fn a_release_of_a_payout_mismatch_row_is_refused_and_the_row_stays_parked() {
+        use crate::liquidation::collateral_payout_utils::CollateralPayoutError;
+
+        let credited = Principal::management_canister();
+        for (mismatch, expected) in [
+            (CollateralPayoutError::MissingShareProfile, "liquidator's main account"),
+            (
+                CollateralPayoutError::WrongProfile {
+                    requested: Principal::anonymous(),
+                    credited,
+                },
+                "does not mean that tokens arrived in the main account",
+            ),
+        ] {
+            let mut receipt = share_request_receipt();
+            receipt.status = ExecutionStatus::CollateralPayoutMismatch(mismatch);
+            let wal = parked(LiqMetaWrapper::new(receipt.clone()));
+            let finalizer = one_venue_finalizer();
+
+            let report = finalizer
+                .reconcile(&wal, &request(&receipt, ReconcileAction::Show))
+                .await
+                .expect("show");
+            assert!(report.contains("cannot be released"), "{report}");
+
+            let error = finalizer
+                .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
+                .await
+                .expect_err("the release is refused");
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(status(&wal), ResultStatus::OperatorRequired);
+        }
+    }
+
     #[tokio::test]
     async fn a_release_puts_held_shares_back_to_the_withdraw_step() {
         let (receipt, wal) = parked_holding(None);
