@@ -2,7 +2,7 @@ use candid::{Nat, Principal};
 use liquidium_pipeline_core::tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount};
 
 use super::types::{IcpswapExecutionPlan, IcpswapPlanError};
-use crate::swappers::model::amount_after_bps_haircut;
+use crate::swappers::model::{BASIS_POINTS_DENOMINATOR, amount_after_bps_haircut};
 
 pub fn nat_to_decimal_text(value: &Nat) -> String {
     value.0.to_str_radix(10)
@@ -36,6 +36,13 @@ impl IcpswapExecutionPlan {
 
         let zero_for_one = resolve_direction(token_in, token_out, token0, token1)?;
         let minimum_value = amount_out_minimum(&gross_quoted_out.value, max_slippage_bps)?;
+        let fee_budget = output_fee_budget(&output_ledger_fee.value);
+        if minimum_value <= fee_budget {
+            return Err(IcpswapPlanError::OutputFeeExceedsQuote {
+                gross: minimum_value,
+                fee: fee_budget,
+            });
+        }
         net_forwarded_output(&gross_quoted_out.value, &output_ledger_fee.value)?;
         let output_token = gross_quoted_out.token.clone();
 
@@ -92,7 +99,17 @@ pub fn resolve_direction(
     }
 }
 
+/// Rejects slippage limits at or above 100% (`10_000` bps).
+pub fn validate_max_slippage_bps(max_slippage_bps: u32) -> Result<(), IcpswapPlanError> {
+    if max_slippage_bps >= BASIS_POINTS_DENOMINATOR {
+        return Err(IcpswapPlanError::InvalidSlippage(max_slippage_bps));
+    }
+    Ok(())
+}
+
+/// Returns the minimum gross output after applying `max_slippage_bps`, rejecting slippage >= 100%.
 pub fn amount_out_minimum(gross_quote: &Nat, max_slippage_bps: u32) -> Result<Nat, IcpswapPlanError> {
+    validate_max_slippage_bps(max_slippage_bps)?;
     amount_after_bps_haircut(gross_quote, max_slippage_bps)
         .map_err(|_| IcpswapPlanError::InvalidSlippage(max_slippage_bps))
 }

@@ -1257,6 +1257,62 @@ async fn a_pool_wait_keeps_its_start_and_its_end_marks_the_quote_stale() {
     assert_eq!(store.state(), state, "the end of the wait is persisted");
 }
 
+#[tokio::test]
+async fn trade_step_transitions_to_recover_when_pool_is_withdraw_only() {
+    let store = Store::new();
+    let mut state = store.state();
+    state.step = IcpswapStep::Trade;
+    let mut client = MockIcpswapManualClient::new();
+    client.expect_pool_open().times(1).return_once(|_| Ok(false));
+    client.expect_pool_withdraw_open().times(1).return_once(|_| Ok(true));
+
+    let ready = wait_for_open_pool(&client, &store, "run-1", &mut state, 1_000)
+        .await
+        .expect("withdraw-only trade recovery");
+
+    assert!(ready);
+    assert_eq!(state.step, IcpswapStep::Recover);
+    assert_eq!(state.pool_closed_since_nanos, None);
+    assert_eq!(state.next_attempt_at_nanos, None);
+    assert!(
+        state
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("withdraw-only"))
+    );
+    assert_eq!(store.state(), state);
+}
+
+#[tokio::test]
+async fn deposit_pending_credited_in_withdraw_only_transitions_to_recover() {
+    let store = Store::new();
+    let mut state = store.state();
+    state.step = IcpswapStep::DepositPending;
+    state.deposit.ready_to_submit = true;
+    state.deposit.input_pool_balance_before = Some(Nat::from(0u8));
+    let credited = state.plan.amount_in.value.clone();
+    let mut client = MockIcpswapManualClient::new();
+    client.expect_pool_open().times(1).return_once(|_| Ok(false));
+    client.expect_pool_withdraw_open().times(1).return_once(|_| Ok(true));
+    client.expect_unused_balance().times(1).return_once(move |_, _| {
+        Ok(IcpswapUnusedBalance {
+            balance0: credited,
+            balance1: Nat::from(0u8),
+        })
+    });
+
+    let ready = wait_for_open_pool(&client, &store, "run-1", &mut state, 1_000)
+        .await
+        .expect("withdraw-only deposit pending recovery");
+
+    assert!(ready);
+    assert_eq!(state.step, IcpswapStep::Recover);
+    assert!(!state.deposit.ready_to_submit);
+    assert_eq!(state.pool_closed_since_nanos, None);
+    assert_eq!(state.next_attempt_at_nanos, None);
+    assert_eq!(store.state(), state);
+}
+
 #[test]
 fn retry_policy_and_slippage_classifier_are_bounded() {
     assert_eq!(initial_slippage_bps(500), 125);

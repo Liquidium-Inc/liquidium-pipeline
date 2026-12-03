@@ -23,7 +23,8 @@ use super::{
         withdraw_step,
     },
     plan::{
-        amount_out_minimum, icp_ledger, input_fee_budget, nat_to_decimal_text, output_fee_budget, resolve_direction,
+        icp_ledger, input_fee_budget, nat_to_decimal_text, output_fee_budget, resolve_direction,
+        validate_max_slippage_bps,
     },
     session::IcpswapExecutionSession,
     state::validate_execution_state,
@@ -200,7 +201,7 @@ impl<C: IcpswapReadClient> IcpswapVenue<C> {
         if fee_tiers.is_empty() {
             return Err(IcpswapQuoteError::EmptyFeeTiers);
         }
-        amount_out_minimum(&Nat::from(0u8), default_max_slippage_bps)
+        validate_max_slippage_bps(default_max_slippage_bps)
             .map_err(|_| IcpswapQuoteError::InvalidDefaultSlippage(default_max_slippage_bps))?;
 
         fee_tiers.sort();
@@ -262,7 +263,7 @@ impl<C: IcpswapReadClient> IcpswapVenue<C> {
         let output_fee = output_fee.map_err(IcpswapQuoteError::LedgerFee)?;
         let amount_in = executable_input_amount(request, &input_fee)?;
         let max_slippage_bps = request.max_slippage_bps.unwrap_or(self.default_max_slippage_bps);
-        amount_out_minimum(&Nat::from(0u8), max_slippage_bps)?;
+        validate_max_slippage_bps(max_slippage_bps)?;
 
         Ok(IcpswapQuoteContext {
             token_in,
