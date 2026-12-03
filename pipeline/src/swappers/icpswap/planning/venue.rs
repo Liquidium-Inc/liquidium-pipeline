@@ -61,8 +61,8 @@ enum PoolFailure {
     NoPool(String),
     /// At the pool's own price the amount is worth less than the output ledger fees.
     BelowFees(String),
-    /// `getAvailabilityState` answered that the pool is closed.
-    Closed(String),
+    /// `getAvailabilityState` answered that this pool is closed.
+    Closed(Principal),
     /// Any other failure: a lookup that got no answer, a thin quote, or metadata that cannot be used.
     Other(String),
 }
@@ -76,7 +76,8 @@ impl From<String> for PoolFailure {
 impl PoolFailure {
     fn into_text(self) -> String {
         match self {
-            Self::NoPool(text) | Self::BelowFees(text) | Self::Closed(text) | Self::Other(text) => text,
+            Self::NoPool(text) | Self::BelowFees(text) | Self::Other(text) => text,
+            Self::Closed(pool) => format!("pool {pool} is closed"),
         }
     }
 }
@@ -312,11 +313,20 @@ impl<C: IcpswapReadClient> IcpswapVenue<C> {
             // Closed only when a pool is closed and each other tier has no pool.
             let closed = any(|failure| matches!(failure, PoolFailure::Closed(_)))
                 && !any(|failure| matches!(failure, PoolFailure::BelowFees(_) | PoolFailure::Other(_)));
+            if closed {
+                // The other tiers have no pool, so only the closed pools are worth naming.
+                let pools = failures
+                    .iter()
+                    .filter_map(|failure| match failure {
+                        PoolFailure::Closed(pool) => Some(*pool),
+                        _ => None,
+                    })
+                    .collect();
+                return Err(IcpswapQuoteError::PoolsClosed { pools });
+            }
             let failures = failures.into_iter().map(PoolFailure::into_text).collect();
             return Err(if below_fees {
                 IcpswapQuoteError::OutputBelowFees { failures }
-            } else if closed {
-                IcpswapQuoteError::PoolsClosed { failures }
             } else {
                 IcpswapQuoteError::NoUsablePools { failures }
             });
@@ -345,14 +355,13 @@ impl<C: IcpswapReadClient> IcpswapVenue<C> {
             .get_pool(&context.input_descriptor, &context.output_descriptor, &fee_tier)
             .await
             .map_err(|error| {
-                let text = format!("fee {fee_tier}: {error}");
                 // Only `CommonError` is the factory's answer for a missing pool. Any other failure says nothing about the pool.
                 match error {
                     IcpswapClientError::Protocol {
                         error: IcpswapError::CommonError,
                         ..
-                    } => PoolFailure::NoPool(text),
-                    _ => PoolFailure::Other(text),
+                    } => PoolFailure::NoPool(format!("fee {fee_tier}: no pool")),
+                    _ => PoolFailure::Other(format!("fee {fee_tier}: {error}")),
                 }
             })?;
 
@@ -371,7 +380,7 @@ impl<C: IcpswapReadClient> IcpswapVenue<C> {
         );
         // A closed pool still answers quotes, but it refuses the deposit after the tokens are in its account.
         if !open.map_err(|error| format!("pool {} state: {error}", pool.canister_id))? {
-            return Err(PoolFailure::Closed(format!("pool {} is closed", pool.canister_id)));
+            return Err(PoolFailure::Closed(pool.canister_id));
         }
         let gross = gross.map_err(|error| format!("pool {}: {error}", pool.canister_id))?;
         let metadata = metadata.map_err(|error| format!("pool {} metadata: {error}", pool.canister_id))?;

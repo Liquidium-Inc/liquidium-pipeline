@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
+use candid::Principal;
 use chrono::{DateTime, Local};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
@@ -15,6 +16,14 @@ use liquidium_pipeline_core::tokens::asset_id::AssetId;
 
 const LOG_MAX_ENTRIES: usize = LOG_BUFFER_MAX;
 const MAX_LOG_LINE_CHARS: usize = 4096;
+
+#[derive(Clone, Debug)]
+pub(super) enum ShareProfileStatus {
+    Loading,
+    Available(Principal),
+    Missing,
+    Unavailable(String),
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct ConfigSummary {
@@ -34,6 +43,8 @@ pub(super) struct ConfigSummary {
     pub(super) max_cex_slippage_bps: u32,
     pub(super) bad_debt_collateral_slippage_bps: u32,
     pub(super) buy_bad_debt: bool,
+    pub(super) share_payout_enabled: bool,
+    pub(super) share_profile: ShareProfileStatus,
     pub(super) low_balance_thresholds: String,
     pub(super) opportunity_filter: Vec<String>,
     pub(super) control_socket: String,
@@ -527,6 +538,8 @@ pub(super) fn test_app() -> App {
         max_cex_slippage_bps: 200,
         bad_debt_collateral_slippage_bps: 500,
         buy_bad_debt: false,
+        share_payout_enabled: true,
+        share_profile: ShareProfileStatus::Loading,
         low_balance_thresholds: String::new(),
         opportunity_filter: vec![],
         control_socket: "/tmp/liquidator/ctl.sock".to_string(),

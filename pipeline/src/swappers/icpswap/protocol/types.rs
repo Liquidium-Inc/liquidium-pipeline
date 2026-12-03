@@ -380,14 +380,24 @@ pub enum IcpswapQuoteError {
     LedgerFee(IcpswapClientError),
     #[error(transparent)]
     Plan(#[from] IcpswapPlanError),
-    #[error("no usable ICPSwap pool quote: {failures:?}")]
+    #[error("no usable ICPSwap pool quote: {}", .failures.join("; "))]
     NoUsablePools { failures: Vec<String> },
     /// A pool quoted the amount, but its output does not cover the output ledger fees.
-    #[error("ICPSwap output does not cover its ledger fees: {failures:?}")]
+    #[error("ICPSwap output does not cover its ledger fees: {}", .failures.join("; "))]
     OutputBelowFees { failures: Vec<String> },
     /// Each pool of the pair is closed, for example during an ICPSwap maintenance. The same request can work later.
-    #[error("each ICPSwap pool of the pair is closed: {failures:?}")]
-    PoolsClosed { failures: Vec<String> },
+    /// `pools` names the closed pools; each other fee tier of the pair has no pool.
+    #[error("{}", closed_pools_text(.pools))]
+    PoolsClosed { pools: Vec<Principal> },
+}
+
+/// Returns the text of closed pools, for example `ICPSwap pool abc is closed`.
+fn closed_pools_text(pools: &[Principal]) -> String {
+    let names = pools.iter().map(Principal::to_text).collect::<Vec<_>>().join(", ");
+    match pools {
+        [_] => format!("ICPSwap pool {names} is closed"),
+        _ => format!("ICPSwap pools {names} are closed"),
+    }
 }
 
 impl IcpswapQuoteError {

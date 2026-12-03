@@ -17,11 +17,13 @@ use crate::commands::tui::TuiOptions;
 use crate::context::init_context_best_effort;
 use crate::persistance::sqlite::SqliteWalStore;
 
-use super::app::{App, ConfigSummary, ExecutionRowData, ExecutionsSnapshot, WalCounts, WalSnapshot};
+use super::app::{
+    App, ConfigSummary, ExecutionRowData, ExecutionsSnapshot, ShareProfileStatus, WalCounts, WalSnapshot,
+};
 use super::events::UiEvent;
 use super::log_source::{describe_log_source, start_log_source};
 use super::logging::TerminalGuard;
-use super::snapshots::{compute_profits_snapshot, fetch_balances_snapshot};
+use super::snapshots::{compute_profits_snapshot, fetch_balances_snapshot, fetch_share_profile};
 use super::views::draw_ui;
 use super::withdraw::build_withdrawable_assets;
 use super::{input, withdraw};
@@ -168,6 +170,26 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         });
     }
 
+    // Share profile polling is read-only and runs independently of the terminal.
+    {
+        let ui_tx = ui_tx.clone();
+        let stop = stop.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let result = fetch_share_profile(&ctx).await;
+                if ui_tx.send(UiEvent::ShareProfile(result)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     // Profit polling (from executions.csv)
     {
         let ui_tx = ui_tx.clone();
@@ -233,6 +255,8 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         max_cex_slippage_bps: cfg.max_allowed_cex_slippage_bps,
         bad_debt_collateral_slippage_bps: cfg.bad_debt_collateral_slippage_bps,
         buy_bad_debt: cfg.buy_bad_debt,
+        share_payout_enabled: cfg.share_payout_enabled,
+        share_profile: ShareProfileStatus::Loading,
         low_balance_thresholds: std::env::var("LOW_BALANCE_THRESHOLDS").unwrap_or_default(),
         opportunity_filter: cfg.opportunity_account_filter.iter().map(|p| p.to_text()).collect(),
         control_socket: sock_path.display().to_string(),
@@ -284,6 +308,13 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                         };
                     }
                 }
+            }
+            UiEvent::ShareProfile(result) => {
+                app.config.share_profile = match result {
+                    Ok(Some(profile)) => ShareProfileStatus::Available(profile),
+                    Ok(None) => ShareProfileStatus::Missing,
+                    Err(error) => ShareProfileStatus::Unavailable(error),
+                };
             }
             UiEvent::Wal(res) => match res {
                 Ok(snapshot) => {

@@ -171,7 +171,7 @@ impl IcpswapFinalizerLogic for ScriptedWorkflow {
             .contains(&(pay_ledger, receive_ledger))
         {
             return Err(IcpswapQuoteError::PoolsClosed {
-                failures: vec![format!("scripted pool {pay_ledger} -> {receive_ledger} is closed")],
+                pools: vec![Principal::from_slice(&[9])],
             });
         }
         let pool = self
@@ -940,4 +940,27 @@ async fn a_route_whose_least_output_cannot_pay_the_fees_gives_way_to_another_pat
 
     let leg = IcpswapLegState::decode(&preview.initial_execution_state).expect("decode leg");
     assert!(matches!(leg, IcpswapLegState::Single(_)));
+}
+
+/// Liquidation 1363: four paths start with one of two closed pools, and the text names each step once, by symbol.
+#[tokio::test]
+async fn closed_first_steps_shared_by_several_paths_are_named_once_by_symbol() {
+    let harness = harness(three_step_pools());
+    harness.workflow.set_closed(&ckbtc(), &icp(), true);
+    harness.workflow.set_closed(&ckbtc(), &ckusdc(), true);
+
+    let error = harness
+        .finalizer
+        .preview(&planning_context(), &request(&ckbtc(), &ckusdt()))
+        .await
+        .unwrap_err();
+
+    let pool = Principal::from_slice(&[9]);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "no usable ICPSwap path: ckBTC -> ICP: ICPSwap pool {pool} is closed; \
+             ckBTC -> ckUSDC: ICPSwap pool {pool} is closed"
+        )
+    );
 }
