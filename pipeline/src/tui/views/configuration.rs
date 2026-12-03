@@ -87,7 +87,11 @@ pub(super) fn draw_configuration(f: &mut Frame<'_>, area: Rect, app: &App) {
     f.render_widget(w, area);
 }
 
+/// The least width that a shortened profile principal keeps, so a narrow panel still shows a part of it.
+const MIN_PROFILE_WIDTH: usize = 12;
+
 /// Returns the configured share-payout setting and the linked profile, shortening the profile in a compact panel.
+/// Only a principal is shortened, to at least `MIN_PROFILE_WIDTH`; the status words stay whole and the panel wraps them.
 pub(super) fn share_payout_line(config: &ConfigSummary, max_profile_width: Option<usize>) -> Line<'static> {
     let (setting, setting_color) = if config.share_payout_enabled {
         ("enabled", Color::Green)
@@ -96,14 +100,17 @@ pub(super) fn share_payout_line(config: &ConfigSummary, max_profile_width: Optio
     };
     let (profile, profile_color) = match &config.share_profile {
         ShareProfileStatus::Loading => ("loading".to_string(), Color::Yellow),
-        ShareProfileStatus::Available(profile) => (profile.to_text(), Color::Cyan),
+        ShareProfileStatus::Available(profile) => {
+            let text = profile.to_text();
+            let text = match max_profile_width {
+                Some(width) => truncate_start(&text, width.max(MIN_PROFILE_WIDTH)),
+                None => text,
+            };
+            (text, Color::Cyan)
+        }
         ShareProfileStatus::Missing => ("not registered".to_string(), Color::Yellow),
         ShareProfileStatus::Unavailable(_) if max_profile_width.is_some() => ("unavailable".to_string(), Color::Red),
         ShareProfileStatus::Unavailable(error) => (format!("unavailable ({error})"), Color::Red),
-    };
-    let profile = match max_profile_width {
-        Some(width) => truncate_start(&profile, width),
-        None => profile,
     };
     Line::from(vec![
         Span::styled("Shares: ", Style::default().add_modifier(Modifier::BOLD)),
@@ -132,4 +139,40 @@ fn truncate_start(s: &str, max: usize) -> String {
         .rev()
         .collect();
     format!("…{}", tail)
+}
+
+#[cfg(test)]
+mod tests {
+    use candid::Principal;
+
+    use super::{MIN_PROFILE_WIDTH, share_payout_line};
+    use crate::tui::app::{ShareProfileStatus, test_app};
+
+    /// Returns the profile part of the share line for this status, in a panel with no room for it.
+    fn profile_in_narrow_panel(status: ShareProfileStatus) -> String {
+        let mut config = test_app().config;
+        config.share_profile = status;
+        let line = share_payout_line(&config, Some(0));
+        line.spans.last().expect("profile span").content.to_string()
+    }
+
+    #[test]
+    fn a_narrow_panel_keeps_the_status_words_whole() {
+        assert_eq!(profile_in_narrow_panel(ShareProfileStatus::Loading), "loading");
+        assert_eq!(profile_in_narrow_panel(ShareProfileStatus::Missing), "not registered");
+        assert_eq!(
+            profile_in_narrow_panel(ShareProfileStatus::Unavailable("timeout".to_string())),
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn a_narrow_panel_keeps_the_end_of_the_principal() {
+        let profile = Principal::from_slice(&[7; 10]);
+        let text = profile.to_text();
+
+        let shown = profile_in_narrow_panel(ShareProfileStatus::Available(profile));
+
+        assert_eq!(shown, format!("…{}", &text[text.len() - (MIN_PROFILE_WIDTH - 1)..]));
+    }
 }

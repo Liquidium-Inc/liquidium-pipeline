@@ -25,9 +25,10 @@ pub(super) fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &App) {
         .split(chunks[0]);
 
     draw_recent_logs(f, top[0], app);
+    // 13 rows hold the borders and 11 lines, down to `DB:`.
     let right = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(12)])
+        .constraints([Constraint::Min(0), Constraint::Length(13)])
         .split(top[1]);
     draw_balances_compact(f, right[0], app);
     draw_configuration(f, right[1], app);
@@ -858,5 +859,26 @@ pub(in crate::tui::views) mod tests {
     fn step_names_are_human_readable() {
         assert_eq!(humanize_step("TradePending"), "trade pending");
         assert_eq!(humanize_step("operator_required"), "operator required");
+    }
+
+    /// Shows `DB:` in the configuration panel of a wide dashboard, below the share line.
+    #[test]
+    fn the_configuration_panel_shows_the_wal_path() {
+        let app = crate::tui::app::test_app();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 50)).expect("terminal");
+
+        terminal
+            .draw(|f| super::draw_dashboard(f, f.size(), &app))
+            .expect("draw");
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer.get(x, y).symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("DB: ./wal.db")),
+            "{}",
+            rows.join("\n")
+        );
     }
 }
