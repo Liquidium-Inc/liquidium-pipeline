@@ -93,10 +93,10 @@ fn lending_canister() -> Principal {
     p("nja4y-2yaaa-aaaae-qddxa-cai")
 }
 
-fn test_executor(
-    agent: MockPipelineAgent,
+fn test_executor<A: PipelineAgent>(
+    agent: A,
     intents: MockLiquidationIntentStore,
-) -> BasicExecutor<MockPipelineAgent, MockLiquidationIntentStore> {
+) -> BasicExecutor<A, MockLiquidationIntentStore> {
     BasicExecutor::new(
         Arc::new(agent),
         Account {
