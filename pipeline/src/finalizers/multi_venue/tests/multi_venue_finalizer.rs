@@ -137,6 +137,7 @@ impl TestWal {
             share_holding: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
+            last_retry_reason: None,
         })
     }
 
@@ -1141,6 +1142,8 @@ async fn recovery_preparation_failure_waits_across_restart_then_sweeps_once() {
 
 #[tokio::test]
 async fn recovery_preparation_exhausts_its_own_budget_and_alerts_without_transfer() {
+    use crate::operator::{OperatorConsole, OperatorDesk, ReconcileAction, ReconcileRequest};
+
     let wal = recovery_retry_wal(true);
     wal.recovery_writes_to_fail
         .store(MAX_RECOVERY_PREPARATION_FAILURES as usize, Ordering::SeqCst);
@@ -1179,6 +1182,62 @@ async fn recovery_preparation_exhausts_its_own_budget_and_alerts_without_transfe
     );
     assert_eq!(adapter.previews(), 0);
     assert_eq!(adapter.calls(), 0);
+
+    let desk = OperatorDesk::new(
+        wal.clone(),
+        Arc::new(MultiVenueFinalizer::new(vec![adapter], below_mexc_minimum_config()).unwrap()),
+    );
+    let request = |action, leg_id| ReconcileRequest {
+        liq_id: "7".to_string(),
+        action,
+        leg_id,
+    };
+    let parked = wal.row(7);
+    let report = desk.reconcile(request(ReconcileAction::Show, None)).await.unwrap();
+    assert!(report.contains("no plan is saved"), "{report}");
+    assert!(report.contains("No transfer was submitted"), "{report}");
+    assert_eq!(
+        wal.row(7).meta_json,
+        parked.meta_json,
+        "show preserves the retry budgets"
+    );
+    assert!(
+        desk.reconcile(request(ReconcileAction::Release, Some("missing".to_string())))
+            .await
+            .is_err()
+    );
+    assert!(
+        desk.reconcile(request(
+            ReconcileAction::Answer(crate::outbound::driver::OperatorDecision::Absent),
+            None,
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(wal.status(7), ResultStatus::OperatorRequired);
+
+    let report = desk.reconcile(request(ReconcileAction::Release, None)).await.unwrap();
+    assert!(report.contains("queued again"), "{report}");
+    let released = wal.row(7);
+    let wrapper = decode_receipt_wrapper(&released).unwrap().unwrap();
+    assert_eq!(
+        (released.status, released.error_count, released.attempt),
+        (ResultStatus::Enqueued, 0, 0)
+    );
+    assert_eq!(released.last_error, None);
+    assert_eq!(wrapper.no_route_since, None);
+    assert_eq!(wrapper.recovery_preparation_failures, 0);
+    assert_eq!(wrapper.last_retry_reason, None);
+    assert!(wrapper.meta_v2.is_none());
+
+    wal.recovery_writes_to_fail.store(1, Ordering::SeqCst);
+    assert!(stage.process(&()).await.unwrap().is_empty());
+    let retried = wal.row(7);
+    assert_eq!(retried.status, ResultStatus::FailedRetryable);
+    assert_eq!(
+        decode_receipt_wrapper(&retried).unwrap().unwrap().recovery_preparation_failures,
+        1
+    );
 }
 
 #[tokio::test]
@@ -2197,6 +2256,7 @@ async fn committed_legacy_state_is_rejected_without_being_upgraded() {
         share_holding: None,
         no_route_since: None,
         recovery_preparation_failures: 0,
+        last_retry_reason: None,
     };
     wrapper.venue_execution = Some(VenueExecutionState {
         venue: MEXC_VENUE_ID.to_string(),
@@ -2580,6 +2640,11 @@ async fn reconcile_releases_a_row_parked_by_a_budget() {
         row.status = ResultStatus::OperatorRequired;
         row.attempt = MAX_FINALIZER_ATTEMPTS;
         row.error_count = MAX_FINALIZER_ERRORS;
+        let mut wrapper = decode_receipt_wrapper(row).unwrap().unwrap();
+        wrapper.no_route_since = Some(crate::utils::now_ts() - 7_200);
+        wrapper.recovery_preparation_failures = MAX_RECOVERY_PREPARATION_FAILURES;
+        wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation);
+        encode_meta(row, &wrapper).unwrap();
     });
 
     let report = desk.reconcile(request(ReconcileAction::Show)).await.expect("show");
@@ -2595,6 +2660,10 @@ async fn reconcile_releases_a_row_parked_by_a_budget() {
         (row.status, row.error_count, row.attempt),
         (ResultStatus::Enqueued, 0, 0)
     );
+    let wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+    assert_eq!(wrapper.no_route_since, None);
+    assert_eq!(wrapper.recovery_preparation_failures, 0);
+    assert_eq!(wrapper.last_retry_reason, None);
 
     stage.process(&()).await.expect("released cycle");
     assert_eq!(mexc.calls(), 2, "the released row is worked again");
@@ -2927,16 +2996,26 @@ mod share_row_reconcile {
         assert_eq!(status(&wal), ResultStatus::Enqueued);
     }
 
-    /// A row that never asked for shares keeps the existing rule: no swap state, no reconcile.
     #[tokio::test]
-    async fn a_row_without_the_share_flag_is_not_released_this_way() {
+    async fn a_token_row_with_legacy_execution_is_not_released_as_unplanned() {
         let receipt = receipt();
-        let wal = parked(LiqMetaWrapper::new(receipt.clone()));
-        let error = one_venue_finalizer()
-            .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
-            .await
-            .unwrap_err();
-        assert!(error.contains("no multi-venue swap state"), "{error}");
-        assert_eq!(status(&wal), ResultStatus::OperatorRequired);
+        for has_venue_state in [false, true] {
+            let mut wrapper = LiqMetaWrapper::new(receipt.clone());
+            if has_venue_state {
+                wrapper.venue_execution = Some(VenueExecutionState {
+                    venue: MEXC_VENUE_ID.to_string(),
+                    state: serde_json::json!({}),
+                });
+            } else {
+                wrapper.meta = vec![1];
+            }
+            let wal = parked(wrapper);
+            let error = one_venue_finalizer()
+                .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
+                .await
+                .unwrap_err();
+            assert!(error.contains("no multi-venue swap state"), "{error}");
+            assert_eq!(status(&wal), ResultStatus::OperatorRequired);
+        }
     }
 }

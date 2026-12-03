@@ -244,16 +244,15 @@ impl IcpswapFirstPlanner {
             .await?
         {
             Legs(legs) => legs,
-            // Every split with the final ICPSwap quote is below the floor, so the whole amount goes to the exchanges.
-            Miss(OverflowMiss::BelowFloor(reason)) => {
+            // Tries the whole amount on the exchanges when the remainder search finds no usable split.
+            Miss(OverflowMiss::BelowFloor(reason) | OverflowMiss::Inconclusive(reason)) => {
                 let icpswap =
-                    IcpswapEvidence::Unpriced(format!("every split with ICPSwap is below the floor ({reason})"));
+                    IcpswapEvidence::Unpriced(format!("no usable split with ICPSwap was found ({reason})"));
                 return self.plan_full_overflow(input, quoted_at, icpswap).await;
             }
             // A remainder below every exchange minimum says nothing about the whole amount.
             // Thus the row takes the path of a remainder that cannot be split.
             Miss(OverflowMiss::BelowMinimum(_)) => return self.plan_below_minimum_remainder(input, quoted_at).await,
-            Miss(miss) => return Err(miss.into_retry()),
         };
         let mut previews = vec![icpswap];
         previews.extend(overflow);

@@ -300,6 +300,7 @@ impl MultiVenueFinalizer {
         set_meta_v2(wrapper, state)?;
         wrapper.no_route_since = None;
         wrapper.recovery_preparation_failures = 0;
+        wrapper.last_retry_reason = None;
         Ok(self.persist_wrapper(wal, row, wrapper).await?)
     }
 

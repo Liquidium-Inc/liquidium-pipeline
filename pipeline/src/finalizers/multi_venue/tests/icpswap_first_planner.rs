@@ -2077,8 +2077,51 @@ async fn an_unavailable_alternative_does_not_hide_a_profitable_final_split() {
     assert_eq!(venues, vec![ICPSWAP_VENUE_ID.to_string(), MEXC_VENUE_ID.to_string()]);
 }
 
-/// The remainder after ICPSwap is below MEXC's minimum, but MEXC can take the whole amount.
-/// A minimum of the remainder does not prove that the whole amount cannot route, so the row is not swept.
+#[tokio::test]
+async fn an_inconclusive_split_still_tries_the_whole_amount_on_a_healthy_exchange() {
+    for (search_price, final_price) in [(18, 18), (20, 18)] {
+        let mexc_calls = no_calls();
+        let planner = overflow_planner(
+            vec![
+                icpswap_split(search_price, final_price),
+                paying(MEXC_VENUE_ID, mexc_calls.clone(), 20),
+                unavailable(KRAKEN_VENUE_ID),
+            ],
+            config(1.1),
+        );
+
+        let state = planner
+            .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+            .await
+            .expect("MEXC alone clears the floor despite the Kraken outage");
+
+        assert_eq!(leg_amounts(&state), vec![(MEXC_VENUE_ID.to_string(), TOTAL_PAY)]);
+        assert_eq!(recorded(&mexc_calls).last(), Some(&TOTAL_PAY));
+    }
+}
+
+#[tokio::test]
+async fn an_inconclusive_split_and_unprofitable_whole_amount_stay_retryable() {
+    let mexc_calls = no_calls();
+    let planner = overflow_planner(
+        vec![
+            icpswap_split(18, 18),
+            paying(MEXC_VENUE_ID, mexc_calls.clone(), 18),
+            unavailable(KRAKEN_VENUE_ID),
+        ],
+        config(1.1),
+    );
+
+    let error = planner
+        .plan(&input_with_pay_token(native_icp()), QUOTED_AT)
+        .await
+        .expect_err("neither the split nor the whole amount clears the floor");
+
+    assert!(matches!(error, IcpswapFirstPlannerError::NoViableRoute(_)), "{error}");
+    assert_eq!(recorded(&mexc_calls).last(), Some(&TOTAL_PAY));
+}
+
+/// Tries the whole amount when the remainder is below every exchange minimum.
 #[tokio::test]
 async fn a_remainder_below_every_exchange_minimum_does_not_send_the_row_to_recovery() {
     let mexc = PlannerAdapter {

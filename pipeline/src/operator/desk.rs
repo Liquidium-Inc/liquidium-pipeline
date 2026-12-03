@@ -48,8 +48,8 @@ impl OperatorConsole for OperatorDesk {
 }
 
 impl MultiVenueFinalizer {
-    /// Shows a row, or answers and releases one parked leg of it. A release
-    /// only clears the park; the leg acts in a later finalize cycle.
+    /// Shows a row, or releases a parked row or leg after any required answer.
+    /// Queues released work for a later finalize cycle.
     pub async fn reconcile(&self, wal: &dyn WalStore, request: &ReconcileRequest) -> Result<String, String> {
         let mut row = wal_load(wal, &request.liq_id)
             .await?
@@ -60,6 +60,29 @@ impl MultiVenueFinalizer {
             && let Some(report) = self.reconcile_share_row(wal, &mut row, &mut wrapper, request).await?
         {
             return Ok(report);
+        }
+        if wrapper.meta_v2.is_none() && wrapper.venue_execution.is_none() && wrapper.meta.is_empty() {
+            let mut report = format!("row {}: {:?}\n", row.id, row.status);
+            if let Some(error) = &row.last_error {
+                report.push_str(&format!("  last error: {error}\n"));
+            }
+            report.push_str("  no plan is saved: --release queues the row again\n");
+            if matches!(request.action, ReconcileAction::Show) {
+                return Ok(report);
+            }
+            if row.status != ResultStatus::OperatorRequired {
+                return Err(format!("row {} is {:?}, not parked", row.id, row.status));
+            }
+            if request.leg_id.is_some() || !matches!(request.action, ReconcileAction::Release) {
+                return Err(format!(
+                    "row {} has no open leg or question; use --release without --leg",
+                    row.id
+                ));
+            }
+            requeue(&mut row, &mut wrapper);
+            self.persist_wrapper(wal, &mut row, &wrapper).await?;
+            info!(liquidation_id = %row.id, "Operator released a row without a plan");
+            return Ok(format!("{report}released row {}; it is queued again\n", row.id));
         }
         let mut state = match wrapper.meta_v2.as_ref().map(|meta| &meta.payload) {
             Some(FinalizerMetaPayload::MultiVenueSwap(state)) => state.clone(),
@@ -83,7 +106,7 @@ impl MultiVenueFinalizer {
         // A budget parks the row while its legs still run. A release then
         // queues the whole row again.
         if !has_parked_leg(&state) && answer.is_none() && request.leg_id.is_none() {
-            requeue(&mut row);
+            requeue(&mut row, &mut wrapper);
             self.persist_wrapper(wal, &mut row, &wrapper).await?;
             info!(liquidation_id = %row.id, "Operator released a parked row");
             return Ok(format!("{report}released row {}; it is queued again\n", row.id));
@@ -97,7 +120,7 @@ impl MultiVenueFinalizer {
         state.legs[index].status = VenueLegStatus::Running;
         state.outcome = derive_outcome(&state.legs);
         set_meta_v2(&mut wrapper, state).map_err(|error| error.to_string())?;
-        requeue(&mut row);
+        requeue(&mut row, &mut wrapper);
         self.persist_wrapper(wal, &mut row, &wrapper).await?;
         info!(
             liquidation_id = %row.id,
@@ -163,7 +186,7 @@ impl MultiVenueFinalizer {
                 "the share withdraw step"
             }
             None if matches!(request.action, ReconcileAction::Release) => {
-                requeue(row);
+                requeue(row, wrapper);
                 "the swap"
             }
             None => return Err(format!("row {} has no open question; use --release", row.id)),
@@ -383,12 +406,15 @@ fn has_parked_leg(state: &MultiVenueExecutionState) -> bool {
         .any(|leg| leg.status == VenueLegStatus::OperatorRequired)
 }
 
-/// Queues a released row again. Old failures and attempts must not count
-/// against it.
-fn requeue(row: &mut LiqResultRecord) {
+/// Queues a released row with fresh attempt, failure, and route-search budgets.
+fn requeue(row: &mut LiqResultRecord, wrapper: &mut LiqMetaWrapper) {
     row.status = ResultStatus::Enqueued;
     row.error_count = 0;
     row.attempt = 0;
+    row.last_error = None;
+    wrapper.no_route_since = None;
+    wrapper.recovery_preparation_failures = 0;
+    wrapper.last_retry_reason = None;
 }
 
 fn parked_leg_index(state: &MultiVenueExecutionState, leg_id: Option<&str>) -> Result<usize, String> {

@@ -51,6 +51,12 @@ impl From<i32> for ResultStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum FinalizerRetryReason {
+    NoRoute,
+    RecoveryPreparation,
+}
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct LiqMetaWrapper {
     pub receipt: ExecutionReceipt,
@@ -72,6 +78,9 @@ pub struct LiqMetaWrapper {
     /// Counts failed attempts to save a recovery transfer before submission.
     #[serde(default)]
     pub recovery_preparation_failures: u32,
+    /// Records the latest preparation or route-search failure for retry pacing.
+    #[serde(default)]
+    pub last_retry_reason: Option<FinalizerRetryReason>,
 }
 
 impl LiqMetaWrapper {
@@ -97,6 +106,7 @@ impl LiqMetaWrapper {
             share_holding: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
+            last_retry_reason: None,
         }
     }
 }

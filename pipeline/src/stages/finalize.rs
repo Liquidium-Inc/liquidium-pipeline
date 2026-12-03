@@ -434,7 +434,9 @@ where
         }
         let recorded_errors = row.error_count.max(1);
         // Waits after a failed recovery preparation even when the route-search period expired.
-        let delay_secs = if wrapper.is_some_and(|wrapper| wrapper.recovery_preparation_failures > 0) {
+        let delay_secs = if wrapper.is_some_and(|wrapper| {
+            wrapper.last_retry_reason == Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation)
+        }) {
             RECOVERY_PREPARATION_RETRY_SECS as u64
         } else if wrapper.is_some_and(|wrapper| wrapper.route_search_expired(now_ts())) {
             return false;
@@ -577,7 +579,7 @@ where
             }
             _ if exhausted => self.fail_permanently(row, liq_id, receipt, err_msg).await,
             _ => {
-                if let Err(error) = wal_mark_retryable_failed(&*self.wal, &row.id, err_msg).await {
+                if let Err(error) = wal_mark_retryable_failed(&*self.wal, row, err_msg).await {
                     warn!("Failed to mark WAL row {} retryable: {}", row.id, error);
                 }
                 None
@@ -631,6 +633,7 @@ where
         let mut wrapper =
             decode_receipt_wrapper(&stored)?.ok_or_else(|| format!("missing receipt wrapper for {}", row.id))?;
         wrapper.recovery_preparation_failures = wrapper.recovery_preparation_failures.saturating_add(1);
+        wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation);
         let exhausted = wrapper.recovery_preparation_failures >= MAX_RECOVERY_PREPARATION_FAILURES;
         let details = if exhausted {
             format!(
@@ -1303,6 +1306,73 @@ mod tests {
         assert_eq!(execution_id, &liq_id.to_string());
         assert_eq!(pending_step, "route_search_failed_5");
         assert!(details.contains("MEXC unavailable"));
+    }
+
+    #[tokio::test]
+    async fn later_failures_restore_their_backoff_and_keep_the_recovery_preparation_budget() {
+        use crate::persistance::{FinalizerRetryReason, sqlite::SqliteWalStore};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let wal = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+        let receipt = make_swapping_receipt(930);
+        wal.upsert_result(make_row(930, receipt.clone())).await.unwrap();
+        for (error, error_count, expected_reason, preparation_failures) in [
+            (
+                FinalizerError::NoRoute("venue unavailable".to_string()),
+                0,
+                Some(FinalizerRetryReason::NoRoute),
+                1,
+            ),
+            (
+                FinalizerError::NoRoute("venue unavailable".to_string()),
+                MAX_FINALIZER_ERRORS,
+                Some(FinalizerRetryReason::NoRoute),
+                2,
+            ),
+            (
+                FinalizerError::Retryable("plan write failed".to_string()),
+                0,
+                None,
+                3,
+            ),
+        ] {
+            let stage = FinalizeStage::new(
+                wal.clone(),
+                Arc::new(ErrorFinalizer { error }),
+                Arc::new(SimpleProfitCalculator),
+                Arc::new(MockPipelineAgent::new()),
+                Principal::anonymous(),
+                120,
+                600,
+            );
+            let mut row = wal.get_result("930").await.unwrap().unwrap();
+            row.error_count = error_count;
+            wal.upsert_result(row.clone()).await.unwrap();
+            stage
+                .retry_recovery_preparation(&row, 930, &receipt, "WAL unavailable")
+                .await
+                .unwrap();
+            row = wal.get_result("930").await.unwrap().unwrap();
+            let wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+            assert_eq!(wrapper.last_retry_reason, Some(FinalizerRetryReason::RecoveryPreparation));
+            row.updated_at = now_ts() - RECOVERY_PREPARATION_RETRY_SECS - 1;
+            assert!(!stage.retry_not_due(&row, 930, Some(&wrapper)));
+            wal.upsert_result(row).await.unwrap();
+
+            assert!(stage.process(&()).await.unwrap().is_empty());
+            let mut row = wal.get_result("930").await.unwrap().unwrap();
+            let wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+            assert_eq!(wrapper.last_retry_reason, expected_reason);
+            assert_eq!(wrapper.recovery_preparation_failures, preparation_failures);
+            row.updated_at = now_ts() - 60;
+            assert!(
+                stage.retry_not_due(&row, 930, Some(&wrapper)),
+                "route backoff exceeds 30 seconds"
+            );
+            let delay = if error_count == 0 { 120 } else { NO_ROUTE_SLOW_RETRY_SECS };
+            row.updated_at = now_ts() - delay as i64 - 1;
+            assert!(!stage.retry_not_due(&row, 930, Some(&wrapper)));
+        }
     }
 
     #[tokio::test]
@@ -2185,6 +2255,7 @@ mod tests {
             share_holding: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
+            last_retry_reason: None,
         };
         encode_meta(&mut row, &wrapper).expect("encode wrapper");
 
