@@ -73,17 +73,25 @@ struct HeldRow {
     holding: ShareHolding,
 }
 
-/// The pools of one tick: the held rows with shares left in each pool, and the pools with an open withdraw.
+/// The pools of one tick: the rows with shares left in each pool, and the pools with an open withdraw.
 struct PoolSlots {
+    /// Held rows and parked rows both count, because a parked row still owns its shares.
     rows_by_pool: HashMap<Principal, usize>,
-    /// A full page can hide more rows of a pool. Then no row counts as the last one.
+    /// A full page of held or parked rows can hide more rows of a pool. Then no row counts as the last one.
     page_is_full: bool,
     /// Each pool has at most one open withdraw, because a two-step payout has no id to tell two payouts apart.
     busy: HashSet<Principal>,
 }
 
+/// The share state of the rows that wait for an operator.
+struct ParkedHoldings {
+    holdings: Vec<ShareHolding>,
+    /// True when the page is full, so more parked rows can exist.
+    page_is_full: bool,
+}
+
 impl PoolSlots {
-    /// True when the page shows every held row, and no other held row of `pool` has shares left.
+    /// True when the pages show every row, and no other held or parked row of `pool` has shares left.
     fn only_row(&self, pool: Principal) -> bool {
         !self.page_is_full && self.rows_by_pool.get(&pool).copied().unwrap_or(0) <= 1
     }
@@ -157,8 +165,18 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         for entry in held.iter().filter(|entry| entry.holding.remaining() != 0u8) {
             *rows_by_pool.entry(entry.holding.pool).or_insert(0) += 1;
         }
-        // A parked row with an open withdraw counts too, because its payout can still arrive.
-        let mut busy = self.parked_pools_with_open_withdraw().await?;
+        let parked = self.parked_holdings().await?;
+        // A parked row with shares left is not the interest of another row, so it counts as a row of its pool.
+        for holding in parked.holdings.iter().filter(|holding| holding.remaining() != 0u8) {
+            *rows_by_pool.entry(holding.pool).or_insert(0) += 1;
+        }
+        // A parked row with an open withdraw keeps its pool busy, because its payout can still arrive.
+        let mut busy: HashSet<Principal> = parked
+            .holdings
+            .iter()
+            .filter(|holding| holding.open.is_some())
+            .map(|holding| holding.pool)
+            .collect();
         busy.extend(
             held.iter()
                 .filter(|entry| entry.holding.open.is_some())
@@ -166,7 +184,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         );
         Ok(PoolSlots {
             rows_by_pool,
-            page_is_full: held.len() >= HELD_ROWS_PER_TICK,
+            page_is_full: held.len() >= HELD_ROWS_PER_TICK || parked.page_is_full,
             busy,
         })
     }
@@ -204,23 +222,23 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         }
     }
 
-    /// Returns the pools in which a row that waits for an operator still has an open withdraw.
-    async fn parked_pools_with_open_withdraw(&self) -> Result<HashSet<Principal>, String> {
+    /// Returns the share state of every row that waits for an operator.
+    async fn parked_holdings(&self) -> Result<ParkedHoldings, String> {
         let parked = self
             .wal
             .list_by_status(ResultStatus::OperatorRequired, PARKED_ROWS_PER_TICK)
             .await
             .map_err(|error| error.to_string())?;
-        if parked.len() >= PARKED_ROWS_PER_TICK {
+        let page_is_full = parked.len() >= PARKED_ROWS_PER_TICK;
+        if page_is_full {
             warn!("[shares] more than {PARKED_ROWS_PER_TICK} operator rows; a parked share row may be missed");
         }
-        Ok(parked
+        let holdings = parked
             .iter()
             .filter_map(|row| decode_receipt_wrapper(row).ok().flatten())
             .filter_map(|wrapper| wrapper.share_holding)
-            .filter(|holding| holding.open.is_some())
-            .map(|holding| holding.pool)
-            .collect())
+            .collect();
+        Ok(ParkedHoldings { holdings, page_is_full })
     }
 }
 

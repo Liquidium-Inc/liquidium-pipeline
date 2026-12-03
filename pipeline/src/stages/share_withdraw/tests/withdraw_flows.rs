@@ -421,6 +421,24 @@ async fn a_parked_row_with_an_open_withdraw_keeps_its_pool_busy() {
     assert_eq!(fixture.holding("8").await.open, None);
 }
 
+/// A parked row without an open withdraw still owns its shares.
+/// Thus the last held row of the pool withdraws its own amount, and not the whole position as interest.
+#[tokio::test]
+async fn a_parked_row_with_shares_left_keeps_them_out_of_the_last_row_withdraw() {
+    let parked_shares = SEIZED * 3 / 100;
+    let mut parked = held_record("7", parked_shares, 100, true);
+    parked.status = ResultStatus::OperatorRequired;
+    let fixture = Fixture::with_rows(vec![parked, held_record("8", SEIZED, 200, true)]).await;
+
+    // The position is 3% above the held row, which is inside the interest limit of a last row.
+    let mut positions = liquid_pool(1_000_000, SEIZED + parked_shares);
+    accept(&mut positions, SEIZED, SEIZED, "withdraw_1");
+    fixture.tick(positions).await;
+
+    assert_eq!(fixture.holding("8").await.withdrawn, Nat::from(SEIZED));
+    assert_eq!(fixture.holding("7").await.withdrawn, Nat::from(0u8));
+}
+
 #[tokio::test]
 async fn two_rows_of_one_pool_withdraw_one_after_the_other() {
     let fixture = Fixture::with_rows(vec![
