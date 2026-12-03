@@ -852,15 +852,30 @@ pub(crate) async fn wait_for_open_pool(
             return Ok(true);
         }
         Ok(false) => {
-            if step == IcpswapStep::Trade && matches!(client.pool_withdraw_open(pool).await, Ok(true)) {
-                let reason = format!("ICPSwap pool {pool} is in withdraw-only mode; recovering deposited input");
-                warn!(event = "icpswap_pool_withdraw_only_recover", execution_id, %pool, "{reason}");
-                state.step = IcpswapStep::Recover;
-                state.pool_closed_since_nanos = None;
-                state.next_attempt_at_nanos = None;
-                state.last_error = Some(reason);
-                persist(store, execution_id, state).await?;
-                return Ok(true);
+            if matches!(step, IcpswapStep::Trade | IcpswapStep::DepositPending)
+                && matches!(client.pool_withdraw_open(pool).await, Ok(true))
+            {
+                let should_recover = match step {
+                    IcpswapStep::Trade => true,
+                    IcpswapStep::DepositPending => {
+                        state.deposit.input_pool_balance_before.is_some()
+                            && matches!(recon::observe_deposit(client, state).await, Ok(true))
+                    }
+                    _ => false,
+                };
+                if should_recover {
+                    if step == IcpswapStep::DepositPending {
+                        recon::complete_deposit(state);
+                    }
+                    let reason = format!("ICPSwap pool {pool} is in withdraw-only mode; recovering deposited input");
+                    warn!(event = "icpswap_pool_withdraw_only_recover", execution_id, %pool, ?step, "{reason}");
+                    state.step = IcpswapStep::Recover;
+                    state.pool_closed_since_nanos = None;
+                    state.next_attempt_at_nanos = None;
+                    state.last_error = Some(reason);
+                    persist(store, execution_id, state).await?;
+                    return Ok(true);
+                }
             }
             (
                 format!("ICPSwap pool {pool} is closed; the leg waits at {step:?}"),
