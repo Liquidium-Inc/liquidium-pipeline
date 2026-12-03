@@ -28,6 +28,16 @@ pub fn approval_threshold(token: &Principal) -> Nat {
     max_for_ledger(token) / Nat::from(2u8)
 }
 
+/// Returns `left - right`, or 0 when `right` is larger.
+/// `candid::Nat` panics on an underflow, so every clamp uses this one function.
+pub fn nat_saturating_sub(left: &Nat, right: &Nat) -> Nat {
+    if left > right {
+        left.clone() - right.clone()
+    } else {
+        Nat::from(0u8)
+    }
+}
+
 pub fn now_ts() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -4,6 +4,8 @@
 use candid::Nat;
 use tracing::info;
 
+use crate::utils::nat_saturating_sub;
+
 use crate::swappers::icpswap::{
     client::IcpswapManualClient,
     manual::{pool_user_account, saved_deposit_account},
@@ -621,16 +623,6 @@ pub(crate) async fn pool_balances(
         (unused.balance1, unused.balance0)
     };
     Ok(PoolBalances { input, output })
-}
-
-/// `candid::Nat` has no saturating subtraction and panics on underflow, so the
-/// balance-delta comparisons share this one clamp.
-pub(crate) fn nat_saturating_sub(left: &Nat, right: &Nat) -> Nat {
-    if left > right {
-        left.clone() - right.clone()
-    } else {
-        Nat::from(0u8)
-    }
 }
 
 pub(crate) fn is_slippage_error(message: &str) -> bool {

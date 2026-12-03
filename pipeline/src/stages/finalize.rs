@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult};
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::finalizers::profit_calculator::ProfitCalculator;
+use crate::liquidation::collateral_payout_utils::collateral_landed;
 use crate::liquidation::lending_queries::get_liquidation;
 
 use crate::persistance::{LiqMetaWrapper, LiqResultRecord, ResultStatus, WalProfitSnapshot, WalStore};
@@ -293,7 +294,9 @@ where
             .as_ref()
             .ok_or_else(|| "missing liquidation_result in receipt".to_string())?;
         let liq_id = liq.id;
-        let refreshed = !matches!(liq.collateral_tx.status, TransferStatus::Success);
+        // A share payout, or a share request that seized nothing, has no collateral transfer to wait for.
+        let share_receiver = receipt.request.liquidation.collateral_share_receiver;
+        let refreshed = !collateral_landed(share_receiver, liq);
         if refreshed {
             self.refresh_liquidation(&row.id, liq_id, &mut receipt).await;
         }
@@ -302,7 +305,7 @@ where
             .liquidation_result
             .as_ref()
             .ok_or_else(|| "missing liquidation_result in receipt".to_string())?;
-        if !matches!(liq.collateral_tx.status, TransferStatus::Success) {
+        if !collateral_landed(share_receiver, liq) {
             info!(
                 "[finalize] ⏳ collateral_tx status={:?} liq_id={}",
                 liq.collateral_tx.status, liq_id
@@ -339,7 +342,8 @@ where
             receipt.request.debt_asset.symbol()
         );
 
-        if receipt.request.swap_args.is_none() {
+        // A liquidation that seized nothing finishes here, also when the strategy planned a swap for it.
+        if receipt.request.swap_args.is_none() || liq.amounts.paid_nothing() {
             self.refresh_pending_change(&row.id, liq_id, &mut receipt, refreshed)
                 .await;
             let result = FinalizerResult::finished_without_swap(Some("none".to_string()), None);
@@ -829,6 +833,7 @@ mod tests {
                 debt_amount: Nat::from(0u32),
                 receiver_address: Principal::anonymous(),
                 buy_bad_debt: false,
+                collateral_share_receiver: None,
             },
             swap_args: None,
             debt_asset,
@@ -846,8 +851,10 @@ mod tests {
         LiquidationResult {
             id: liq_id,
             amounts: LiquidationAmounts {
-                collateral_received: Nat::from(0u32),
+                // 1 ckUSDT, the amount of `make_swap_request`. A row that seized nothing never swaps.
+                collateral_received: Nat::from(1_000_000u32),
                 debt_repaid: Nat::from(0u32),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,
@@ -863,6 +870,7 @@ mod tests {
                 tx_id: None,
                 status: collateral_status,
             },
+            collateral_share_receiver: None,
         }
     }
 
@@ -1600,6 +1608,53 @@ mod tests {
         assert!(matches!(outcomes[0].status, ExecutionStatus::Success));
     }
 
+    /// A liquidation that seized nothing finishes without a swap, also when the strategy planned one.
+    /// A share request has no collateral transfer to wait for, and a token request has a transfer that succeeded.
+    #[tokio::test]
+    async fn finalize_finishes_a_row_that_seized_nothing_without_a_swap() {
+        let payout_modes = [
+            (Some(Principal::management_canister()), TransferStatus::Pending),
+            (None, TransferStatus::Success),
+        ];
+        for (share_receiver, collateral_tx) in payout_modes {
+            let liq_id = 78u128;
+            let mut receipt = make_swapping_receipt(liq_id);
+            receipt.request.liquidation.collateral_share_receiver = share_receiver;
+            let mut liq = make_liq_result(liq_id, collateral_tx, 0);
+            liq.amounts.collateral_received = Nat::from(0u8);
+            liq.amounts.collateral_received_as_shares_native = None;
+            liq.collateral_share_receiver = None;
+            receipt.liquidation_result = Some(liq);
+            let row = make_row(liq_id, receipt);
+            let row_pending = row.clone();
+            let liq_id_str = liq_id.to_string();
+
+            let mut wal = MockWalStore::new();
+            wal.expect_get_pending()
+                .with(eq(100usize))
+                .times(1)
+                .returning(move |_| Ok(vec![row_pending.clone()]));
+            wal.expect_get_result().returning(move |_| Ok(Some(row.clone())));
+            wal.expect_upsert_result().returning(|_| Ok(()));
+            wal.expect_update_status()
+                .withf(move |id, status, _| id == liq_id_str.as_str() && *status == ResultStatus::Succeeded)
+                .times(1)
+                .returning(|_, _, _| Ok(()));
+
+            // The agent has no expectation: a refresh of the liquidation would fail the test.
+            let calls = Arc::new(Mutex::new(0));
+            let stage = test_stage(wal, NoopFinalizer { calls: calls.clone() });
+
+            let outcomes = stage.process(&()).await.expect("process should succeed");
+            assert_eq!(outcomes.len(), 1, "the row finishes, share receiver {share_receiver:?}");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                0,
+                "no swap runs, share receiver {share_receiver:?}"
+            );
+        }
+    }
+
     /// A row whose collateral settled at once never passes the settlement
     /// watcher, so only finalize can see its change land.
     #[tokio::test]
@@ -1912,6 +1967,7 @@ mod tests {
             }),
             venue_execution: None,
             meta_v2: None,
+            share_holding: None,
         };
         encode_meta(&mut row, &wrapper).expect("encode wrapper");
 

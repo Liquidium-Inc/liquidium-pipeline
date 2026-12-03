@@ -240,6 +240,7 @@ fn status_label(status: ResultStatus) -> &'static str {
         ResultStatus::WaitingProfit => "wait-prof",
         ResultStatus::OperatorRequired => "operator",
         ResultStatus::Unresumable => "unresumable",
+        ResultStatus::HeldAsShares => "shares",
     }
 }
 
@@ -249,7 +250,9 @@ fn status_style(status: ResultStatus) -> Style {
         ResultStatus::FailedPermanent => Style::default().fg(Color::Red),
         ResultStatus::FailedRetryable => Style::default().fg(Color::Yellow),
         ResultStatus::InFlight => Style::default().fg(Color::Cyan),
-        ResultStatus::WaitingCollateral | ResultStatus::WaitingProfit => Style::default().fg(Color::Yellow),
+        ResultStatus::WaitingCollateral | ResultStatus::WaitingProfit | ResultStatus::HeldAsShares => {
+            Style::default().fg(Color::Yellow)
+        }
         ResultStatus::OperatorRequired => Style::default().fg(Color::Magenta),
         ResultStatus::Unresumable => Style::default().fg(Color::Red),
         ResultStatus::Enqueued => Style::default().fg(Color::DarkGray),
@@ -727,6 +730,12 @@ fn append_receipt_lines(lines: &mut Vec<Line<'static>>, receipt: &ExecutionRecei
             ChainTokenAmount::from_raw(req.collateral_asset.clone(), liq.amounts.collateral_received.clone())
                 .formatted()
         )));
+        if let Some(shares) = &liq.amounts.collateral_received_as_shares_native {
+            lines.push(Line::from(format!(
+                "Collateral as shares: {}",
+                ChainTokenAmount::from_raw(req.collateral_asset.clone(), shares.clone()).formatted()
+            )));
+        }
         lines.push(Line::from(format!(
             "Change transfer: {}",
             format_tx_status(&liq.change_tx)

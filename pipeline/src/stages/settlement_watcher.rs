@@ -184,6 +184,7 @@ mod tests {
                 debt_amount: Nat::from(0u32),
                 receiver_address: Principal::anonymous(),
                 buy_bad_debt,
+                collateral_share_receiver: None,
             },
             swap_args,
             debt_asset,
@@ -225,6 +226,7 @@ mod tests {
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(0u32),
                 debt_repaid: Nat::from(1_000_000u64),
+                collateral_received_as_shares_native: None,
             },
             collateral_asset: AssetType::Unknown,
             debt_asset: AssetType::Unknown,
@@ -239,6 +241,7 @@ mod tests {
                 tx_id: None,
                 status: collateral_status,
             },
+            collateral_share_receiver: None,
         }
     }
 
@@ -545,6 +548,7 @@ mod tests {
             }),
             venue_execution: None,
             meta_v2: None,
+            share_holding: None,
         };
         encode_meta(&mut row, &wrapper).expect("encode wrapper");
 

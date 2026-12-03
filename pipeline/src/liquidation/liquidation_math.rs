@@ -332,11 +332,7 @@ mod tests {
         let (seized_again, _fee2) = compute_liquidation_amounts(&rmax, &p_eth, &p_usdc, 18, 6, 500, 100).unwrap();
 
         assert!(seized_again <= seized_usdc_native);
-        let diff = if seized_usdc_native > seized_again {
-            seized_usdc_native.clone() - seized_again
-        } else {
-            Nat::from(0u8)
-        };
+        let diff = crate::utils::nat_saturating_sub(&seized_usdc_native, &seized_again);
         // Tolerance: one smallest native unit of collateral (USDC has 6 decimals here)
         let tol = pow10(6);
         assert!(diff <= tol, "round-trip loss {} exceeds collateral unit {}", diff, tol);

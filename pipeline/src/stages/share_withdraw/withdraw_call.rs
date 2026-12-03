@@ -1,0 +1,156 @@
+//! Starts a withdraw: reads the pool and the position, decides the amount, and calls the canister.
+use super::withdraw_rules::{AfterFailure, WithdrawInputs, WithdrawStep, after_failure, next_withdraw};
+use super::*;
+use crate::liquidation::share_position_adapter::SharePosition;
+
+/// A withdraw whose intent is saved, ready for the call.
+struct SavedIntent {
+    amount: Nat,
+    destination: Principal,
+    expiry_timestamp: u64,
+    /// The newest ledger transaction of the destination before the call.
+    after_index: u64,
+    at: i64,
+}
+
+impl<D: WalStore> ShareWithdrawWatcher<D> {
+    /// Moves a due row by the withdraw rules: releases it, makes it wait, parks it, or withdraws.
+    /// A withdraw saves its intent before the call, so the next tick can resolve a crash or a lost reply.
+    pub(super) async fn start_withdraw(&self, entry: &mut HeldRow, only_row: bool) -> Result<(), String> {
+        let now = now_ts();
+        // The step checks the wait before the reads. A waiting row then costs no canister call.
+        if now < entry.holding.next_try_at {
+            return Ok(());
+        }
+        let (step, position) = self.next_step(entry, only_row).await?;
+        let amount = match step {
+            WithdrawStep::Release => return self.release(entry).await,
+            WithdrawStep::Wait(reason) => return self.wait(entry, reason, RETRY_SECS).await,
+            WithdrawStep::ParkShortPosition => return self.park_short_position(entry, &position.native).await,
+            WithdrawStep::Withdraw(amount) => amount,
+        };
+        let intent = self.save_intent(entry, amount, position.shares, now).await?;
+        self.call_withdraw(entry, intent).await
+    }
+
+    /// Returns the next step of the row by the withdraw rules, and the position that the rules used.
+    async fn next_step(&self, entry: &HeldRow, only_row: bool) -> Result<(WithdrawStep, SharePosition), String> {
+        let pool = entry.holding.pool;
+        let liquidity = self.positions.available_liquidity(pool).await?;
+        let position = self.positions.position(entry.holding.profile, pool).await?;
+        let step = next_withdraw(&WithdrawInputs {
+            remaining: entry.holding.remaining(),
+            min_withdraw: Self::min_withdraw(entry),
+            liquidity,
+            position_value: position.native.clone(),
+            only_row,
+        });
+        Ok((step, position))
+    }
+
+    /// Parks a row whose position holds no more than the least withdraw, while the row still expects more.
+    async fn park_short_position(&self, entry: &mut HeldRow, position_value: &Nat) -> Result<(), String> {
+        let note = format!(
+            "the position holds {}, not more than the least withdraw, but the row still expects {}",
+            Self::shown(entry, position_value),
+            Self::shown(entry, &entry.holding.remaining())
+        );
+        self.park(entry, "withdraw", note).await
+    }
+
+    /// Saves the withdraw as `Submitting` before the call, with the share count and the newest ledger index.
+    /// The next tick then sees a crash or a lost reply.
+    async fn save_intent(
+        &self,
+        entry: &mut HeldRow,
+        amount: Nat,
+        shares_before: Nat,
+        at: i64,
+    ) -> Result<SavedIntent, String> {
+        let destination = self.destination(entry);
+        let token = entry.wrapper.receipt.request.collateral_asset.clone();
+        let after_index = self.positions.newest_index(token, destination).await?;
+        let expiry_timestamp = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
+        entry.holding.open = Some(OpenWithdraw::Submitting {
+            amount: amount.clone(),
+            shares_before,
+            expiry_timestamp: Some(expiry_timestamp),
+            after_index,
+            at,
+        });
+        self.save(entry).await?;
+        Ok(SavedIntent {
+            amount,
+            destination,
+            expiry_timestamp,
+            after_index,
+            at,
+        })
+    }
+
+    /// Calls the canister, and records the withdraw or its failure.
+    async fn call_withdraw(&self, entry: &mut HeldRow, intent: SavedIntent) -> Result<(), String> {
+        let call = self
+            .positions
+            .withdraw(
+                entry.holding.profile,
+                entry.holding.pool,
+                intent.amount.clone(),
+                intent.destination,
+                intent.expiry_timestamp,
+            )
+            .await;
+        match call {
+            Ok(accepted) => self.record_accepted(entry, accepted, &intent).await,
+            Err(failure) => self.record_failure(entry, failure).await,
+        }
+    }
+
+    /// Saves a withdraw that the canister accepted, with its id. The next ticks look for its payout.
+    async fn record_accepted(
+        &self,
+        entry: &mut HeldRow,
+        accepted: WithdrawAccepted,
+        intent: &SavedIntent,
+    ) -> Result<(), String> {
+        entry.holding.withdrawn += accepted.amount.clone();
+        entry.holding.open = Some(OpenWithdraw::Accepted {
+            outflow_id: accepted.outflow_id.clone(),
+            amount: accepted.amount.clone(),
+            after_index: intent.after_index,
+            at: intent.at,
+        });
+        entry.holding.last_note = None;
+        info!(
+            event = "share_withdraw_accepted",
+            liq_id = %entry.row.id,
+            outflow_id = %accepted.outflow_id,
+            amount = %Self::shown(entry, &accepted.amount),
+            remaining = %Self::shown(entry, &entry.holding.remaining()),
+            destination = %intent.destination,
+            "[shares] 📤 withdraw accepted"
+        );
+        self.save(entry).await
+    }
+
+    /// Clears the intent of a refused withdraw, and makes the row wait or parks it.
+    /// A withdraw with an unknown outcome keeps its intent.
+    async fn record_failure(&self, entry: &mut HeldRow, failure: WithdrawFailure) -> Result<(), String> {
+        match after_failure(&failure) {
+            AfterFailure::Retry { secs, note } => {
+                entry.holding.open = None;
+                warn!(liq_id = %entry.row.id, "[shares] {note}");
+                self.wait(entry, &note, secs).await
+            }
+            AfterFailure::Park(note) => {
+                entry.holding.open = None;
+                self.park(entry, "withdraw", note).await
+            }
+            // The saved intent stays, and the next tick reads the share count to decide.
+            AfterFailure::Unknown => {
+                warn!(liq_id = %entry.row.id, "[shares] withdraw outcome unknown: {failure:?}");
+                Ok(())
+            }
+        }
+    }
+}
