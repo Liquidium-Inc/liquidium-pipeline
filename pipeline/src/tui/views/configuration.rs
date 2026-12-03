@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::super::app::App;
+use super::super::app::{App, ConfigSummary, ShareProfileStatus};
 
 pub(super) fn draw_configuration(f: &mut Frame<'_>, area: Rect, app: &App) {
     let buy_bad_debt = if app.config.buy_bad_debt {
@@ -35,6 +35,7 @@ pub(super) fn draw_configuration(f: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled("BUY_BAD_DEBT: ", Style::default().add_modifier(Modifier::BOLD)),
             buy_bad_debt,
         ]),
+        share_payout_line(&app.config, None),
         Line::from(vec![
             Span::styled("LOW_BALANCE_THRESHOLDS: ", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(if app.config.low_balance_thresholds.trim().is_empty() {
@@ -84,6 +85,32 @@ pub(super) fn draw_configuration(f: &mut Frame<'_>, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Configuration"))
         .wrap(Wrap { trim: false });
     f.render_widget(w, area);
+}
+
+/// Returns the configured share-payout setting and the linked profile, shortening the profile in a compact panel.
+pub(super) fn share_payout_line(config: &ConfigSummary, max_profile_width: Option<usize>) -> Line<'static> {
+    let (setting, setting_color) = if config.share_payout_enabled {
+        ("enabled", Color::Green)
+    } else {
+        ("disabled", Color::DarkGray)
+    };
+    let (profile, profile_color) = match &config.share_profile {
+        ShareProfileStatus::Loading => ("loading".to_string(), Color::Yellow),
+        ShareProfileStatus::Available(profile) => (profile.to_text(), Color::Cyan),
+        ShareProfileStatus::Missing => ("not registered".to_string(), Color::Yellow),
+        ShareProfileStatus::Unavailable(_) if max_profile_width.is_some() => ("unavailable".to_string(), Color::Red),
+        ShareProfileStatus::Unavailable(error) => (format!("unavailable ({error})"), Color::Red),
+    };
+    let profile = match max_profile_width {
+        Some(width) => truncate_start(&profile, width),
+        None => profile,
+    };
+    Line::from(vec![
+        Span::styled("Shares: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(setting, Style::default().fg(setting_color)),
+        Span::styled(" · Profile: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(profile, Style::default().fg(profile_color)),
+    ])
 }
 
 fn truncate_start(s: &str, max: usize) -> String {

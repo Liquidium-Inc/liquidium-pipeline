@@ -155,6 +155,7 @@ fn draw_configuration(f: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled("BUY_BAD_DEBT: ", Style::default().add_modifier(Modifier::BOLD)),
             buy_bad_debt,
         ]),
+        super::configuration::share_payout_line(&app.config, Some(area.width.saturating_sub(30) as usize)),
         Line::from(format!("Control socket: {}", app.config.control_socket)),
         Line::from(app.config.log_source.clone()),
         Line::from(format!("Liq ICP: {}", truncate(&app.config.liquidator_principal, 44))),

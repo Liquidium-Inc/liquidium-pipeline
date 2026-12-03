@@ -1,3 +1,4 @@
+use candid::Principal;
 use crossterm::event::KeyEvent;
 
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
@@ -13,6 +14,7 @@ pub(super) enum UiEvent {
     AppendLogLines(Vec<String>),
     PrependLogLines(Vec<String>),
     DaemonPaused(Result<bool, String>),
+    ShareProfile(Result<Option<Principal>, String>),
     Wal(Result<WalSnapshot, String>),
     Balances(Result<BalancesSnapshot, String>),
     Profits(Result<ProfitsSnapshot, String>),

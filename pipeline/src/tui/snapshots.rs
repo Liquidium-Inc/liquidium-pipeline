@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use candid::Principal;
 use chrono::Local;
 
 use liquidium_pipeline_core::tokens::asset_id::AssetId;
@@ -9,6 +10,22 @@ use liquidium_pipeline_core::tokens::token_registry::TokenRegistryTrait;
 
 use super::app::{BalanceRowData, BalancesSnapshot, ProfitBySymbol, ProfitsSnapshot};
 use super::format;
+
+/// Returns the liquidator's linked share profile without registering one.
+pub(super) async fn fetch_share_profile(ctx: &crate::context::PipelineContext) -> Result<Option<Principal>, String> {
+    let caller = ctx.agent.get_principal().map_err(|error| error.to_string())?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::liquidation::share_profile_adapter::get_share_profile(
+            ctx.agent.as_ref(),
+            &ctx.config.lending_canister,
+            caller,
+        ),
+    )
+    .await
+    .map_err(|_| "profile lookup timed out".to_string())?
+    .map_err(|error| error.to_string())
+}
 
 pub(super) async fn fetch_balances_snapshot(
     ctx: Arc<crate::context::PipelineContext>,
