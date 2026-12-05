@@ -43,6 +43,7 @@ mockall::mock! {
         async fn icp_transfer(
             &self,
             ledger: Principal,
+            from_subaccount: Option<[u8; 32]>,
             to_account_id_hex: &str,
             amount_e8s: Nat, _created_at_time_nanos: Option<u64>) -> Result<u64, TransferFailure>;
         async fn icrc1_decimals(&self, ledger: Principal) -> Result<u8, String>;

@@ -4,7 +4,7 @@ use crate::pipeline_agent::PipelineAgent;
 use alloy::hex;
 use async_trait::async_trait;
 use candid::{CandidType, Encode, Nat, Principal};
-use icrc_ledger_types::icrc1::account::Account;
+use icrc_ledger_types::icrc1::account::{Account, Subaccount};
 use icrc_ledger_types::icrc1::transfer::{TransferArg, TransferError};
 use icrc_ledger_types::icrc2::allowance::{Allowance, AllowanceArgs};
 use icrc_ledger_types::icrc2::approve::{ApproveArgs, ApproveError};
@@ -119,11 +119,13 @@ pub trait IcpBackend: Send + Sync {
     async fn icrc1_transfer_with_args(&self, ledger: Principal, args: TransferArg)
     -> Result<Nat, IcrcTransferError>;
 
-    /// `created_at_time_nanos` makes the ledger deduplicate a repeat of the
-    /// same arguments; `None` sends a plain transfer.
+    /// Sends from `from_subaccount` of the agent's principal, or from its default
+    /// subaccount when `None`. `created_at_time_nanos` makes the ledger deduplicate
+    /// a repeat of the same arguments; `None` sends a plain transfer.
     async fn icp_transfer(
         &self,
         ledger: Principal,
+        from_subaccount: Option<Subaccount>,
         to_account_id_hex: &str,
         amount_e8s: Nat,
         created_at_time_nanos: Option<u64>,
@@ -232,6 +234,7 @@ impl<A: PipelineAgent> IcpBackend for IcpBackendImpl<A> {
     async fn icp_transfer(
         &self,
         ledger: Principal,
+        from_subaccount: Option<Subaccount>,
         to_account_id_hex: &str,
         amount_e8s: Nat,
         created_at_time_nanos: Option<u64>,
@@ -252,7 +255,7 @@ impl<A: PipelineAgent> IcpBackend for IcpBackendImpl<A> {
             to,
             fee,
             memo: 0,
-            from_subaccount: None,
+            from_subaccount: from_subaccount.map(|subaccount| subaccount.to_vec()),
             created_at_time: created_at_time_nanos.map(|timestamp_nanos| TimeStamp { timestamp_nanos }),
             amount,
         };
@@ -360,12 +363,37 @@ mod tests {
                 .return_once(move |_, _, _| Ok(answer));
             let backend = IcpBackendImpl::new(Arc::new(agent));
 
-            let result = backend.icp_transfer(ledger, "00", Nat::from(5u64), Some(42)).await;
+            let result = backend
+                .icp_transfer(ledger, None, "00", Nat::from(5u64), Some(42))
+                .await;
 
             match expected {
                 Ok(block) => assert_eq!(result, Ok(block)),
                 Err(_) => assert!(matches!(result, Err(TransferFailure::Ambiguous(_))), "{result:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_icp_transfer_sends_the_source_subaccount_to_the_ledger() {
+        let ledger = Principal::from_slice(&[1]);
+        for (from_subaccount, encoded) in [(Some([7; 32]), Some(vec![7; 32])), (None, None)] {
+            let mut agent = MockPipelineAgent::new();
+            agent
+                .expect_call_update::<Result6>()
+                .times(1)
+                .withf(move |_, method, arg| {
+                    let args: TransferArgs = candid::decode_one(arg).unwrap();
+                    method == "transfer" && args.from_subaccount == encoded
+                })
+                .return_once(|_, _, _| Ok(Result6::Ok(3)));
+            let backend = IcpBackendImpl::new(Arc::new(agent));
+
+            let result = backend
+                .icp_transfer(ledger, from_subaccount, "00", Nat::from(5u64), None)
+                .await;
+
+            assert_eq!(result, Ok(3));
         }
     }
 

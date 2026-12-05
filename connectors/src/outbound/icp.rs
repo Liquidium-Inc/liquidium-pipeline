@@ -48,7 +48,13 @@ impl<B: IcpBackend> IcpSender<B> {
         let result = match &send.to {
             ChainAccount::IcpLedger(account_id_hex) => self
                 .backend
-                .icp_transfer(send.ledger, account_id_hex, send.amount, Some(send.created_at_time_nanos))
+                .icp_transfer(
+                    send.ledger,
+                    self.account.subaccount,
+                    account_id_hex,
+                    send.amount,
+                    Some(send.created_at_time_nanos),
+                )
                 .await
                 .map(Nat::from),
             ChainAccount::Icp(to) => self
@@ -201,13 +207,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_icp_uses_the_account_id_with_the_same_created_at_time() {
+    async fn native_icp_sends_from_the_sender_subaccount_to_the_account_id() {
         let mut backend = MockIcpBackend::new();
         backend
             .expect_icp_transfer()
             .times(1)
-            .withf(|_, account_id, _, created_at| account_id == "00" && created_at.is_some())
-            .returning(|_, _, _, _| Ok(11));
+            .withf(|_, from_subaccount, account_id, _, created_at| {
+                *from_subaccount == Some([7; 32]) && account_id == "00" && created_at.is_some()
+            })
+            .returning(|_, _, _, _, _| Ok(11));
         let sender = sender(backend);
         let prepared = sender.prepare(&intent(ChainAccount::IcpLedger("00".into()))).await.unwrap();
 

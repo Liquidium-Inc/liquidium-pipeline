@@ -59,7 +59,7 @@ impl<B: IcpBackend + Send + Sync> TransferActions for IcpTransferAdapter<B> {
                 // amount_native is in e8s for ICP
                 let block_index = self
                     .backend
-                    .icp_transfer(*ledger, to_account_id_hex, amount_native, None)
+                    .icp_transfer(*ledger, self.account.subaccount, to_account_id_hex, amount_native, None)
                     .await?;
 
                 Ok(block_index.to_string())
@@ -114,5 +114,47 @@ impl<B: IcpBackend + Send + Sync> TransferActions for IcpTransferAdapter<B> {
             (ChainToken::Icp { .. }, _) => Err("IcpTransferAdapter: spender must be an ICP account".to_string()),
             _ => Err("IcpTransferAdapter only supports ChainToken::Icp".to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use candid::Principal;
+
+    use super::*;
+    use crate::backend::icp_backend::MockIcpBackend;
+
+    const RECOVERY_SUBACCOUNT: [u8; 32] = [9; 32];
+
+    fn icp() -> ChainToken {
+        ChainToken::Icp {
+            ledger: Principal::from_slice(&[1]),
+            symbol: "ICP".into(),
+            decimals: 8,
+            fee: Nat::from(10_000u64),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transfer_to_an_account_id_sends_from_the_adapter_subaccount() {
+        let mut backend = MockIcpBackend::new();
+        backend
+            .expect_icp_transfer()
+            .times(1)
+            .withf(|_, from_subaccount, to, _, _| *from_subaccount == Some(RECOVERY_SUBACCOUNT) && to == "00")
+            .returning(|_, _, _, _, _| Ok(4));
+        let adapter = IcpTransferAdapter::new(
+            Arc::new(backend),
+            Account {
+                owner: Principal::from_slice(&[2]),
+                subaccount: Some(RECOVERY_SUBACCOUNT),
+            },
+        );
+
+        let block = adapter
+            .transfer(&icp(), &ChainAccount::IcpLedger("00".into()), Nat::from(5u64))
+            .await;
+
+        assert_eq!(block, Ok("4".to_string()));
     }
 }
