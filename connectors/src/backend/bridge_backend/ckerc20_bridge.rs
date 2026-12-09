@@ -821,11 +821,11 @@ where
             Broadcast::Sent => Ok(BridgeSubmission {
                 bridge_id: handle.bridge_id(tx.hash)?,
             }),
-            Broadcast::Rejected(error) => Err(format!("helper deposit {:#x} refused: {error}", tx.hash).into()),
             // A send error does not prove the transaction stayed local. A
             // repeat after it lands would deposit the same funds twice.
             Broadcast::Unknown(error) => Err(BridgeError::Ambiguous(format!(
-                "helper deposit has no decided answer: {error}"
+                "helper deposit {:#x} has no decided answer: {error}",
+                tx.hash
             ))),
         }
     }

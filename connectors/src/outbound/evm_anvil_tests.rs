@@ -163,7 +163,7 @@ async fn anvil_a_signed_helper_deposit_lands_once() {
 
 #[tokio::test]
 #[ignore = "needs anvil on PATH"]
-async fn anvil_a_refusal_for_missing_funds_never_landed() {
+async fn anvil_a_refusal_for_missing_funds_stays_open_for_chain_settlement() {
     let (_anvil, provider, helper) = start_anvil().await;
     let backend = Arc::new(EvmBackendImpl::new(provider.clone()));
     let tx = backend
@@ -175,8 +175,14 @@ async fn anvil_a_refusal_for_missing_funds_never_landed() {
         .await
         .expect("anvil_setBalance");
 
-    let outcome = EvmSender::new(backend).submit(&evm_prepared_send(&tx).unwrap()).await;
-    assert!(matches!(outcome, SendOutcome::NeverLanded { .. }), "{outcome:?}");
+    let prepared = evm_prepared_send(&tx).unwrap();
+    let sender = EvmSender::new(backend);
+    let outcome = sender.submit(&prepared).await;
+    assert!(matches!(outcome, SendOutcome::Open { .. }), "{outcome:?}");
+    assert!(
+        matches!(sender.settle(&prepared).await, SendOutcome::InFlight { .. }),
+        "the saved transaction stays open until the chain settles its nonce"
+    );
 }
 
 /// Review finding 10: alloy's nonce cache never saw the signed deposits, so

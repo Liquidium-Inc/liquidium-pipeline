@@ -5,7 +5,6 @@ use alloy::{
     primitives::{Address, Bytes, TxHash, U256, keccak256},
     providers::{Provider, WalletProvider},
     rpc::types::TransactionRequest,
-    transports::RpcError,
     sol,
 };
 use async_trait::async_trait;
@@ -104,27 +103,8 @@ pub struct SignedEvmTx {
 pub enum Broadcast {
     /// A node took it into its mempool.
     Sent,
-    /// The node refused this exact transaction, so that node does not hold it.
-    Rejected(String),
-    /// No decided answer: a transport error, or the network may know it already.
+    /// No decided answer: any RPC or transport error leaves the outcome to the chain.
     Unknown(String),
-}
-
-/// Node refusals that prove this exact transaction failed validation, so no
-/// node took it. Any other error object, gateway errors included, leaves the
-/// answer to the chain.
-fn is_validation_refusal(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    [
-        "insufficient funds",
-        "intrinsic gas too low",
-        "exceeds block gas limit",
-        "invalid sender",
-        "max fee per gas less than block base fee",
-        "fee cap less than block base fee",
-    ]
-    .iter()
-    .any(|marker| message.contains(marker))
 }
 
 /// What the chain says about a signed transaction.
@@ -284,20 +264,16 @@ where
     pub(crate) async fn broadcast_signed(&self, tx: &SignedEvmTx) -> Broadcast {
         let broadcast = match self.provider.send_raw_transaction(&tx.raw).await {
             Ok(_) => Broadcast::Sent,
-            Err(RpcError::ErrorResp(error)) if is_validation_refusal(&error.message) => {
-                Broadcast::Rejected(error.message.to_string())
-            }
+            // An RPC error cannot prove the node did not relay the raw bytes.
             Err(error) => Broadcast::Unknown(error.to_string()),
         };
-        // A node may hold the transaction, so the next send takes a later nonce.
-        if !matches!(broadcast, Broadcast::Rejected(_)) {
-            match self.chain_id().await {
-                Ok(chain_id) => {
-                    let mut marks = nonce_marks().lock().expect("nonce marks lock");
-                    note_broadcast(&mut marks, (chain_id, tx.from), tx.nonce, Instant::now());
-                }
-                Err(error) => log::warn!("nonce {} of {} is not marked: {error}", tx.nonce, tx.from),
+        // A node may hold the transaction even after an error, so the next send takes a later nonce.
+        match self.chain_id().await {
+            Ok(chain_id) => {
+                let mut marks = nonce_marks().lock().expect("nonce marks lock");
+                note_broadcast(&mut marks, (chain_id, tx.from), tx.nonce, Instant::now());
             }
+            Err(error) => log::warn!("nonce {} of {} is not marked: {error}", tx.nonce, tx.from),
         }
         broadcast
     }
@@ -489,7 +465,7 @@ where
                         continue;
                     }
                     // A node may hold the approve, so the next send takes a later nonce.
-                    if !is_nonce_too_low_error(&err_message) && !is_validation_refusal(&err_message) {
+                    if !is_nonce_too_low_error(&err_message) {
                         let mut marks = nonce_marks().lock().expect("nonce marks lock");
                         note_broadcast(&mut marks, (chain_id, from), nonce, Instant::now());
                     }
@@ -613,7 +589,116 @@ where
 #[cfg(test)]
 mod tests {
     use super::is_nonce_too_low_error;
-    use super::{Address, Duration, Instant, LOCAL_NONCE_TRUST_WINDOW, NonceMarks, next_nonce, note_broadcast};
+    use super::{
+        Address, AnyNetwork, Broadcast, Bytes, Duration, EvmBackendImpl, EvmReading, Instant,
+        LOCAL_NONCE_TRUST_WINDOW, NonceMarks, SignedEvmTx, TxHash, next_nonce, note_broadcast, read_evm_outcome,
+    };
+    use alloy::{providers::ProviderBuilder, signers::local::PrivateKeySigner};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Anvil's first development key, used only to construct a local wallet provider.
+    const TEST_SIGNER_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+    struct MockRpcServer {
+        url: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockRpcServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn read_http_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Some(buf[header_end..header_end + content_length].to_vec())
+    }
+
+    /// Starts a mock JSON-RPC server that rejects every `eth_sendRawTransaction` with `send_error`.
+    async fn start_refusing_rpc(chain_id: u64, pending_nonce: u64, send_error: &'static str) -> MockRpcServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local rpc");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Some(body) = read_http_body(&mut stream).await else {
+                        return;
+                    };
+                    let Ok(req) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                        return;
+                    };
+                    let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or_default();
+                    let response = match method {
+                        "eth_chainId" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": format!("0x{chain_id:x}"),
+                        }),
+                        "eth_getTransactionCount" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": format!("0x{pending_nonce:x}"),
+                        }),
+                        "eth_sendRawTransaction" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": send_error },
+                        }),
+                        other => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": format!("unexpected method {other}") },
+                        }),
+                    };
+                    let payload = response.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+        MockRpcServer {
+            url: format!("http://127.0.0.1:{port}"),
+            handle,
+        }
+    }
 
     #[test]
     fn a_stale_node_count_never_reissues_a_broadcast_nonce() {
@@ -671,7 +756,6 @@ mod tests {
 
     #[test]
     fn the_chain_decides_a_signed_transaction() {
-        use super::{EvmReading, read_evm_outcome};
         assert_eq!(read_evm_outcome(Some(true), 0, 5), EvmReading::Landed);
         assert_eq!(read_evm_outcome(Some(false), 9, 5), EvmReading::Reverted);
         // A revert in a block that can still reorg is not acted on yet.
@@ -683,21 +767,46 @@ mod tests {
         assert_eq!(read_evm_outcome(None, 0, 5), EvmReading::Pending);
     }
 
-    #[test]
-    fn only_validation_refusals_count_as_never_sent() {
-        use super::is_validation_refusal;
-        for message in ["insufficient funds for gas * price + value", "intrinsic gas too low"] {
-            assert!(is_validation_refusal(message), "{message}");
-        }
-        for message in [
-            "already known",
-            "nonce too low: next nonce 8, tx nonce 7",
-            "replacement transaction underpriced",
-            "transaction underpriced",
-            "Internal error",
-            "limit exceeded",
-        ] {
-            assert!(!is_validation_refusal(message), "{message}");
+    #[tokio::test]
+    async fn broadcast_validation_errors_stay_unknown_and_mark_the_nonce() {
+        let signer: PrivateKeySigner = TEST_SIGNER_KEY.parse().unwrap();
+        for (idx, message) in [
+            "insufficient funds for gas * price + value",
+            "intrinsic gas too low",
+            "exceeds block gas limit",
+            "invalid sender",
+            "max fee per gas less than block base fee",
+            "fee cap less than block base fee",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Distinct chain ids keep each case isolated in the process-wide nonce marks.
+            let chain_id = 900_000 + idx as u64;
+            let nonce = 7;
+            let server = start_refusing_rpc(chain_id, nonce, message).await;
+            let provider = ProviderBuilder::new()
+                .network::<AnyNetwork>()
+                .wallet(signer.clone())
+                .connect_http(server.url.parse().unwrap());
+            let backend = EvmBackendImpl::new(provider);
+            let tx = SignedEvmTx {
+                raw: Bytes::from_static(&[0x02, 0x01]),
+                hash: TxHash::from([idx as u8 + 1; 32]),
+                from: Address::repeat_byte(0x20 + idx as u8),
+                nonce,
+            };
+
+            let outcome = backend.broadcast_signed(&tx).await;
+            assert!(
+                matches!(&outcome, Broadcast::Unknown(err) if err.contains(message)),
+                "validation error `{message}` must stay Unknown, got {outcome:?}"
+            );
+            assert_eq!(
+                backend.next_nonce_for(chain_id, tx.from).await.unwrap(),
+                nonce + 1,
+                "a broadcast error must still advance the local nonce mark for `{message}`"
+            );
         }
     }
 }
