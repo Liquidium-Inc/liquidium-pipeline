@@ -729,6 +729,11 @@ where
         route: &BridgeRouteSpec,
         request: &BridgeRequest,
     ) -> Result<(SignedEvmTx, super::mint_events::PendingMintHandle), BridgeError> {
+        if self.evm_backend.has_pending_transactions().await? {
+            return Err(BridgeError::Deferred(
+                "bridge wallet has pending transactions; retry after inclusion".to_string(),
+            ));
+        }
         let signer = self.evm_backend.signer_address();
         ensure_source_matches_signer(&request.source_address, signer)?;
 
