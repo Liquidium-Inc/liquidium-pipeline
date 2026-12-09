@@ -60,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/Liquidium-Inc/liquidium-pipeline/ma
 
 ### Upgrade and Rollback Notes
 
-- **Drain before major cutovers or rollbacks:** pause the running binary, let all `Enqueued`, `InFlight`, `FailedRetryable`, and `held_shares` rows finish, and reconcile or manually recover every `OperatorRequired` row before upgrading from a pre-multi-venue binary or rolling back to an older binary. Older binaries cannot resume `meta_v2`, isolated ICPSwap legs, or `held_shares` rows.
+- **Drain before major cutovers or rollbacks:** pause the running binary, let all `Enqueued`, `InFlight`, `FailedRetryable`, and `held_shares` rows finish, and reconcile or manually recover every `OperatorRequired` and `Unresumable` row before upgrading from a pre-multi-venue binary or rolling back to an older binary. Older binaries cannot resume `meta_v2`, isolated ICPSwap legs, or `held_shares` rows.
 - **ICPSwap multi-hop upgrade:** set `MULTI_VENUE_MAX_ORACLE_DISCOUNT_BPS=500` in `config.env` before restarting; startup stops if it is at or below `ICPSWAP_MAX_ROUTE_COST_BPS` (default `300`).
 - **Default venues on upgrade:** `ENABLED_SWAP_VENUES` defaults to `icpswap,mexc`. Set `ENABLED_SWAP_VENUES=mexc` explicitly for a CEX-only deployment.
 - **Legacy env alias:** `CEX_BUY_INVERSE_OVESPEND_BPS` remains accepted; `CEX_BUY_INVERSE_OVERSPEND_BPS` is canonical.
