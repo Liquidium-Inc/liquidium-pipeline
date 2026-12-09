@@ -86,7 +86,7 @@ ITEM_RE = re.compile(
 )
 POW10_RE = re.compile(r"\b10(?:_?(?:u128|u64|u32|i32|f64)|\.0(?:_?f64)?)?\.pow[if]?\(")
 ERR_STRING_RE = re.compile(
-    r"\b(?:err|error|msg|message)(?:\s*\.\s*to_(?:ascii_)?lowercase\(\))?\s*\.\s*(?:contains|starts_with)\("
+    r"\b(?:err|error|msg|message)(?:\s*\.\s*(?:to_string|to_(?:ascii_)?lowercase)\(\))*\s*\.\s*(?:contains|starts_with)\("
 )
 
 

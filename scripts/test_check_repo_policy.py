@@ -49,6 +49,7 @@ class RepoPolicyTests(unittest.TestCase):
         lines = [
             "fn convert(raw: u128) -> u128 { raw / 10u128.pow(8) }",
             'fn classify(err: &str) -> bool { err.contains("timeout") }',
+            'fn classify_owned(err: impl std::fmt::Display) -> bool { err.to_string().to_lowercase().contains("timeout") }',
             "fn typed_ok(error: &RetryError, retryable: &[RetryError]) -> bool {",
             "    matches!(error, RetryError::Temporary) && retryable.contains(error)",
             "}",
@@ -61,6 +62,7 @@ class RepoPolicyTests(unittest.TestCase):
         self.assertEqual(len(errors), 2)
         self.assertIn("[use-chain-token-amount]", errors[0])
         self.assertIn("[typed-errors]", errors[1])
+        self.assertIn("2 error-string match(es)", errors[1])
 
     def test_flags_dead_config_env_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
