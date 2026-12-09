@@ -49,6 +49,9 @@ class RepoPolicyTests(unittest.TestCase):
         lines = [
             "fn convert(raw: u128) -> u128 { raw / 10u128.pow(8) }",
             'fn classify(err: &str) -> bool { err.contains("timeout") }',
+            "fn typed_ok(error: &RetryError, retryable: &[RetryError]) -> bool {",
+            "    matches!(error, RetryError::Temporary) && retryable.contains(error)",
+            "}",
             "#[cfg(test)]",
             "mod tests {",
             '    fn ok() { let _ = 10u128.pow(8); let err = ""; let _ = err.contains("x"); }',
@@ -63,11 +66,15 @@ class RepoPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "pipeline/src").mkdir(parents=True)
-            (root / "pipeline/src/config.rs").write_text('env::var("REAL_KEY")', encoding="utf-8")
-            (root / "config.env").write_text("REAL_KEY=1\nDEAD_KEY=2\n# COMMENTED_DEAD=3\n", encoding="utf-8")
+            (root / "pipeline/src/config.rs").write_text('env::var("REAL_KEY_FULL")', encoding="utf-8")
+            (root / "config.env").write_text(
+                "REAL_KEY_FULL=1\nREAL_KEY=2\nDEAD_KEY=3\n# COMMENTED_DEAD=4\n",
+                encoding="utf-8",
+            )
             errors = policy.check_config_env_keys(root)
-            self.assertEqual(len(errors), 1)
-            self.assertIn("DEAD_KEY", errors[0])
+            self.assertEqual(len(errors), 2)
+            self.assertIn("REAL_KEY", errors[0])
+            self.assertIn("DEAD_KEY", errors[1])
 
     def test_flags_removed_cli_subcommand_in_code_but_ignores_prose(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,6 +86,7 @@ class RepoPolicyTests(unittest.TestCase):
             )
             (root / "readme.md").write_text(
                 "Check the liquidator profile in prose.\n"
+                "```bash\n# liquidator changed here\nliquidator run\n```\n"
                 "Run `liquidator run` and `./target/release/liquidator ghost-cmd`.\n",
                 encoding="utf-8",
             )

@@ -85,7 +85,9 @@ ITEM_RE = re.compile(
     r"(fn|struct|enum|const|static|type)\s+([A-Za-z_][A-Za-z0-9_]*)"
 )
 POW10_RE = re.compile(r"\b10(?:_?(?:u128|u64|u32|i32|f64)|\.0(?:_?f64)?)?\.pow[if]?\(")
-ERR_STRING_RE = re.compile(r"\b(?:err|error|msg|message)\b[^;\n]*\.(?:contains|starts_with)\(")
+ERR_STRING_RE = re.compile(
+    r"\b(?:err|error|msg|message)(?:\s*\.\s*to_(?:ascii_)?lowercase\(\))?\s*\.\s*(?:contains|starts_with)\("
+)
 
 
 def strip_rust_comments_and_strings(lines: list[str]) -> list[str]:
@@ -351,7 +353,7 @@ def check_config_env_keys(root: Path = ROOT) -> list[str]:
 
     errors: list[str] = []
     for line_no, key in active_keys:
-        if key not in corpus:
+        if not re.search(rf"\b{re.escape(key)}\b", corpus):
             errors.append(
                 f"[config-env-drift] config.env:{line_no}: active key `{key}` is never referenced in code."
             )
@@ -378,8 +380,11 @@ def check_readme_cli_commands(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     in_fence = False
     for line_no, line in enumerate(readme.splitlines(), 1):
-        if line.strip().startswith("```"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
             in_fence = not in_fence
+            continue
+        if in_fence and stripped.startswith("#"):
             continue
         snippets = [line] if in_fence else re.findall(r"`([^`]+)`", line)
         for snippet in snippets:

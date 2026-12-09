@@ -60,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/Liquidium-Inc/liquidium-pipeline/ma
 
 ### Upgrade and Rollback Notes
 
-- **Drain before major cutovers or rollbacks:** pause the running binary and let all `Enqueued`, `InFlight`, `FailedRetryable`, and `held_shares` rows finish before upgrading from a pre-multi-venue binary or rolling back to an older binary. Older binaries cannot resume `meta_v2`, isolated ICPSwap legs, or `held_shares` rows.
+- **Drain before major cutovers or rollbacks:** pause the running binary, let all `Enqueued`, `InFlight`, `FailedRetryable`, and `held_shares` rows finish, and reconcile or manually recover every `OperatorRequired` row before upgrading from a pre-multi-venue binary or rolling back to an older binary. Older binaries cannot resume `meta_v2`, isolated ICPSwap legs, or `held_shares` rows.
 - **ICPSwap multi-hop upgrade:** set `MULTI_VENUE_MAX_ORACLE_DISCOUNT_BPS=500` in `config.env` before restarting; startup stops if it is at or below `ICPSWAP_MAX_ROUTE_COST_BPS` (default `300`).
 - **Default venues on upgrade:** `ENABLED_SWAP_VENUES` defaults to `icpswap,mexc`. Set `ENABLED_SWAP_VENUES=mexc` explicitly for a CEX-only deployment.
 - **Legacy env alias:** `CEX_BUY_INVERSE_OVESPEND_BPS` remains accepted; `CEX_BUY_INVERSE_OVERSPEND_BPS` is canonical.
@@ -78,7 +78,7 @@ The bot loads configuration in order of precedence:
 See [`config.env`](config.env) for the complete, annotated list of configuration keys and defaults (and `pipeline/src/config.rs` for validation rules). Key operational settings:
 
 - **Monitoring:** `WATCHDOG_WEBHOOK` sends JSON POST alerts; `SLACK_WEBHOOK_URL` enables Slack alerts for low balances (`LOW_BALANCE_THRESHOLDS`, `BALANCE_CHECK_EXCLUDE`), lifecycle changes, and finalized liquidations (tagged with `BOT_NAME`).
-- **Bad debt:** `BUY_BAD_DEBT=true` liquidates unprofitable positions using `MULTI_VENUE_BAD_DEBT_MIN_NET_EDGE_BPS` (default `-500`). Normal settlement uses `MULTI_VENUE_SETTLEMENT_MIN_NET_EDGE_BPS` (default `-150`).
+- **Bad debt:** `BUY_BAD_DEBT=true` also repays unprofitable and zero-collateral debt (a zero-collateral repayment can lose the full repaid amount); `MULTI_VENUE_BAD_DEBT_MIN_NET_EDGE_BPS` (default `-500`) only governs swap planning afterwards. Normal settlement uses `MULTI_VENUE_SETTLEMENT_MIN_NET_EDGE_BPS` (default `-150`).
 - **Share payout:** `SHARE_PAYOUT_ENABLED` (default `true`) takes collateral as pool supply shares when free liquidity is below seized collateral plus `SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS` (default `500`), then withdraws when liquidity returns.
   - **No cap & price risk:** nothing caps total held shares; watch `share_holding_total`, `share_holding_total_usd`, and low-balance alerts. Turning `SHARE_PAYOUT_ENABLED=false` stops new share liquidations while still withdrawing existing held rows.
 
@@ -107,6 +107,8 @@ Common share-payout park cases:
 | Credited profile mismatch | Lending position and liquidation result | Reconcile position and transfers before releasing. |
 
 A parked share row with an open withdraw blocks new withdraws from that same pool until resolved.
+
+**Interrupted liquidation calls:** a `liquidation-call-unanswered` `OperatorRequired` alert carries an intent UUID rather than a WAL `liq_id`, so `liquidator reconcile` cannot open it (`no WAL row`). Automatic recovery runs at execution-worker startup and hourly to match ICP debt-ledger transfers and create the WAL row (skipping entries older than 7 days; native SOL debt stays ambiguous). Watch for `[recovery] entry stays open` warnings and inspect the debt/collateral ledgers directly before moving funds manually.
 
 ---
 
@@ -181,7 +183,7 @@ liquidator withdraw \
    ENABLED_SWAP_VENUES=icpswap,mexc liquidator run
    ```
 3. Configure `WATCHDOG_WEBHOOK` / `SLACK_WEBHOOK_URL` and monitor `EXPORT_PATH` and `DB_PATH`.
-4. Reconcile any `OperatorRequired` alerts with `liquidator reconcile <liq_id>` and sweep funds with `liquidator withdraw`.
+4. Handle `OperatorRequired` alerts: use `liquidator reconcile <liq_id>` for parked WAL rows, check automatic recovery / on-chain ledgers for `liquidation-call-unanswered` intent alerts, and sweep funds with `liquidator withdraw`.
 
 ---
 
