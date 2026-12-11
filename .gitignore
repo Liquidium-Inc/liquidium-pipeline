@@ -11,6 +11,7 @@ _key
 key_
 liquidations.db
 *.daemon.lock
+__pycache__/
 
 # Leg files of `rift-swap-check` runs
 rift-check-*.json
