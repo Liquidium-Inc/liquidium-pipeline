@@ -336,6 +336,14 @@ pub struct IcpswapAvailability {
     pub available: bool,
 }
 
+/// Pool trading mode returned by ICPSwap v3.7.6+ `getMode`.
+/// Pools in `WithdrawOnly` reject swaps and quotes even while `available` stays true.
+#[derive(CandidType, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IcpswapPoolMode {
+    Normal,
+    WithdrawOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcpswapTokenMetadata {
     pub token: ChainToken,

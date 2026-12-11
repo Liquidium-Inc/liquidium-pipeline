@@ -291,6 +291,10 @@ impl IcpswapManualClient for TestIcpswapClient {
     async fn pool_open(&self, _pool: Principal) -> Result<bool, IcpswapClientError> {
         Ok(self.pool_open)
     }
+
+    async fn pool_withdraw_open(&self, _pool: Principal) -> Result<bool, IcpswapClientError> {
+        Ok(self.pool_open)
+    }
 }
 
 #[async_trait]

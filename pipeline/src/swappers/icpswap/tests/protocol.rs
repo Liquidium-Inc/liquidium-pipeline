@@ -18,9 +18,9 @@ use super::{
     plan::{amount_out_minimum, nat_to_decimal_text, net_expected_output, resolve_direction},
     transfer_state::{IcpswapFundingState, IcpswapLedgerTransferState, IcpswapSettlementState},
     types::{
-        IcpswapClientError, IcpswapDepositArgs, IcpswapError, IcpswapExecutionPlan, IcpswapExecutionState,
-        IcpswapGetPoolArgs, IcpswapPlanError, IcpswapPoolData, IcpswapPoolMetadata, IcpswapResult, IcpswapStep,
-        IcpswapSwapArgs, IcpswapToken, IcpswapWithdrawArgs,
+        IcpswapAvailability, IcpswapClientError, IcpswapDepositArgs, IcpswapError, IcpswapExecutionPlan,
+        IcpswapExecutionState, IcpswapGetPoolArgs, IcpswapPlanError, IcpswapPoolData, IcpswapPoolMetadata,
+        IcpswapPoolMode, IcpswapResult, IcpswapStep, IcpswapSwapArgs, IcpswapToken, IcpswapWithdrawArgs,
     },
 };
 
@@ -82,7 +82,10 @@ fn rejects_pair_not_matching_pool_tokens() {
 fn calculates_minimum_output_with_integer_flooring() {
     assert_eq!(amount_out_minimum(&Nat::from(1_001u64), 100), Ok(Nat::from(990u64)));
     assert_eq!(amount_out_minimum(&Nat::from(1_001u64), 0), Ok(Nat::from(1_001u64)));
-    assert_eq!(amount_out_minimum(&Nat::from(1_001u64), 10_000), Ok(Nat::from(0u8)));
+    assert_eq!(
+        amount_out_minimum(&Nat::from(1_001u64), 10_000),
+        Err(IcpswapPlanError::InvalidSlippage(10_000))
+    );
     assert_eq!(
         amount_out_minimum(&Nat::from(1_001u64), 10_001),
         Err(IcpswapPlanError::InvalidSlippage(10_001))
@@ -814,5 +817,47 @@ async fn client_keeps_transfer_window_rejections_out_of_the_generic_failure_arm(
         let client = IcpswapClient::new(Arc::new(MockPipelineAgent::new()), Arc::new(backend), principal(7));
 
         assert_eq!(client.ledger_transfer(ledger, args.clone()).await, Err(expected));
+    }
+}
+
+#[tokio::test]
+async fn pool_open_treats_withdraw_only_mode_as_closed_while_withdraw_open_stays_true() {
+    let pool = principal(41);
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_query::<IcpswapAvailability>()
+        .times(2)
+        .withf(move |canister, method, _| *canister == pool && method == "getAvailabilityState")
+        .returning(|_, _, _| Ok(IcpswapAvailability { available: true }));
+    agent
+        .expect_call_query::<IcpswapPoolMode>()
+        .times(1)
+        .withf(move |canister, method, _| *canister == pool && method == "getMode")
+        .return_once(|_, _, _| Ok(IcpswapPoolMode::WithdrawOnly));
+
+    let client = IcpswapClient::new(Arc::new(agent), Arc::new(MockIcpBackend::new()), principal(7));
+    assert_eq!(IcpswapReadClient::pool_open(&client, pool).await, Ok(false));
+    assert_eq!(IcpswapManualClient::pool_withdraw_open(&client, pool).await, Ok(true));
+}
+
+#[tokio::test]
+async fn pool_open_allows_normal_mode_and_pre_v3_7_6_missing_get_mode() {
+    let pool = principal(42);
+    for mode_response in [
+        Ok(IcpswapPoolMode::Normal),
+        Err("Canister has no query method 'getMode'".to_string()),
+    ] {
+        let mut agent = MockPipelineAgent::new();
+        agent
+            .expect_call_query::<IcpswapAvailability>()
+            .times(1)
+            .return_once(|_, _, _| Ok(IcpswapAvailability { available: true }));
+        agent
+            .expect_call_query::<IcpswapPoolMode>()
+            .times(1)
+            .return_once(move |_, _, _| mode_response);
+
+        let client = IcpswapClient::new(Arc::new(agent), Arc::new(MockIcpBackend::new()), principal(7));
+        assert_eq!(IcpswapReadClient::pool_open(&client, pool).await, Ok(true));
     }
 }
