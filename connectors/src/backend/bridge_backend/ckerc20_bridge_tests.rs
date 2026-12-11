@@ -726,7 +726,7 @@ async fn native_forward_bridge_uses_deposit_eth_with_subaccount_helper() {
             })
         });
 
-    let mut mock_evm = MockBridgeEvmBackend::new();
+    let mut mock_evm = idle_wallet();
     mock_evm.expect_signer_address().times(1).returning(move || signer);
     mock_evm
         .expect_native_tx_gas_reserve()
@@ -810,7 +810,7 @@ async fn native_forward_bridge_falls_back_to_legacy_eth_helper_for_default_subac
             })
         });
 
-    let mut mock_evm = MockBridgeEvmBackend::new();
+    let mut mock_evm = idle_wallet();
     mock_evm.expect_signer_address().times(1).returning(move || signer);
     mock_evm
         .expect_native_tx_gas_reserve()
@@ -881,7 +881,7 @@ async fn native_forward_bridge_rejects_insufficient_eth_after_gas_reserve() {
             })
         });
 
-    let mut mock_evm = MockBridgeEvmBackend::new();
+    let mut mock_evm = idle_wallet();
     mock_evm.expect_signer_address().times(1).returning(move || signer);
     mock_evm
         .expect_native_tx_gas_reserve()
@@ -946,7 +946,7 @@ async fn native_forward_bridge_propagates_dynamic_gas_reserve_errors() {
             })
         });
 
-    let mut mock_evm = MockBridgeEvmBackend::new();
+    let mut mock_evm = idle_wallet();
     mock_evm.expect_signer_address().times(1).returning(move || signer);
     mock_evm
         .expect_native_tx_gas_reserve()
@@ -984,6 +984,47 @@ async fn native_forward_bridge_propagates_dynamic_gas_reserve_errors() {
         .expect_err("gas reserve failure should stop native forward bridge")
         .to_string();
     assert!(err.contains("native gas price fetch failed"));
+}
+
+#[tokio::test]
+async fn native_forward_bridge_defers_when_wallet_has_pending_transactions() {
+    let signer = "0x1111111111111111111111111111111111111111"
+        .parse::<Address>()
+        .expect("address");
+    let mut mock_evm = MockBridgeEvmBackend::new();
+    mock_evm
+        .expect_has_pending_transactions()
+        .times(1)
+        .returning(|| Ok(true));
+    mock_evm.expect_sign_helper_deposit_eth_native().times(0);
+    mock_evm.expect_sign_helper_deposit_eth_with_subaccount().times(0);
+
+    let backend = CkErc20BridgeBackend::new(
+        Arc::new(MockPipelineAgent::new()),
+        Arc::new(MockIcpBackend::new()),
+        Arc::new(mock_evm),
+        Principal::management_canister(),
+        Principal::management_canister(),
+    );
+
+    let request = BridgeRequest {
+        asset: "ETH".to_string(),
+        source_chain: "ETH".to_string(),
+        source_address: signer.to_string(),
+        target_asset: "ckETH".to_string(),
+        destination: BridgeDestination::IcpAccount(Account {
+            owner: Principal::management_canister(),
+            subaccount: None,
+        }),
+        amount: 1.0,
+        provider_fee_budget_native_units: None,
+    };
+
+    let err = backend
+        .prepare_bridge_send(&request)
+        .await
+        .expect_err("pending wallet must defer native forward deposit");
+    assert!(matches!(err, BridgeError::Deferred(_)), "{err:?}");
 }
 
 #[tokio::test]

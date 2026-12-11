@@ -729,6 +729,11 @@ where
         route: &BridgeRouteSpec,
         request: &BridgeRequest,
     ) -> Result<(SignedEvmTx, super::mint_events::PendingMintHandle), BridgeError> {
+        if self.evm_backend.has_pending_transactions().await? {
+            return Err(BridgeError::Deferred(
+                "bridge wallet has pending transactions; retry after inclusion".to_string(),
+            ));
+        }
         let signer = self.evm_backend.signer_address();
         ensure_source_matches_signer(&request.source_address, signer)?;
 
@@ -821,11 +826,11 @@ where
             Broadcast::Sent => Ok(BridgeSubmission {
                 bridge_id: handle.bridge_id(tx.hash)?,
             }),
-            Broadcast::Rejected(error) => Err(format!("helper deposit {:#x} refused: {error}", tx.hash).into()),
             // A send error does not prove the transaction stayed local. A
             // repeat after it lands would deposit the same funds twice.
             Broadcast::Unknown(error) => Err(BridgeError::Ambiguous(format!(
-                "helper deposit has no decided answer: {error}"
+                "helper deposit {:#x} has no decided answer: {error}",
+                tx.hash
             ))),
         }
     }

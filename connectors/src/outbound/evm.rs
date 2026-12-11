@@ -58,7 +58,6 @@ impl<E: BridgeEvmBackend> OutboundSender for EvmSender<E> {
             Broadcast::Sent => SendOutcome::Open {
                 reason: format!("{:#x} broadcast; waiting for a receipt", tx.hash),
             },
-            Broadcast::Rejected(reason) => SendOutcome::NeverLanded { reason },
             Broadcast::Unknown(reason) => SendOutcome::Open { reason },
         }
     }
@@ -100,7 +99,7 @@ mod tests {
         let mut backend = MockBridgeEvmBackend::new();
         let answers = std::sync::Mutex::new(vec![
             Broadcast::Unknown("connection reset".into()),
-            Broadcast::Rejected("insufficient funds".into()),
+            Broadcast::Unknown("insufficient funds for gas * price + value".into()),
             Broadcast::Sent,
         ]);
         backend
@@ -121,8 +120,8 @@ mod tests {
             "sent: wait for a receipt"
         );
         assert!(
-            matches!(sender.submit(&restored).await, SendOutcome::NeverLanded { .. }),
-            "refused"
+            matches!(sender.submit(&restored).await, SendOutcome::Open { .. }),
+            "validation-error phrase still waits on the chain"
         );
         assert!(
             matches!(sender.submit(&restored).await, SendOutcome::Open { .. }),
