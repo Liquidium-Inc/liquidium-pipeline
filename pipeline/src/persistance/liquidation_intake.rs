@@ -104,6 +104,10 @@ impl TryFrom<IntentSqlRow> for LiquidationIntentRecord {
 
 #[async_trait]
 impl LiquidationIntentStore for SqliteWalStore {
+    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool> {
+        self.supply_pool_busy(pool)
+    }
+
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()> {
         self.ensure_writable()?;
         let request_json = serde_json::to_string(request).context("encode liquidation intent request")?;
