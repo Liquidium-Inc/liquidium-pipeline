@@ -1,0 +1,112 @@
+//! Checks a queued request before preparing its funding or withdrawal.
+use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase};
+use crate::liquidation::{
+    share_position_adapter::SharePositions,
+    share_profile_adapter::{get_share_profile, resolve_share_profile},
+    supply_adapter::list_supply_pools,
+};
+use candid::{Nat, Principal};
+use liquidium_pipeline_core::{
+    tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
+    types::protocol_types::AssetType,
+};
+
+#[derive(Debug)]
+pub(super) enum PreparationError {
+    /// Closes a request that failed validation before funds could move.
+    Rejected(String),
+    /// Keeps the saved phase unchanged when a dependency cannot answer.
+    Pending(String),
+}
+
+impl From<String> for PreparationError {
+    fn from(reason: String) -> Self {
+        Self::Pending(reason)
+    }
+}
+
+/// Returns the available amount for `all`, or parses an exact amount with the token's decimals.
+pub(super) fn requested_amount(
+    token: ChainToken,
+    request: &str,
+    available: Nat,
+) -> Result<ChainTokenAmount, PreparationError> {
+    if request.trim().eq_ignore_ascii_case("all") {
+        Ok(ChainTokenAmount::from_raw(token, available))
+    } else {
+        ChainTokenAmount::from_decimal_str(token, request).map_err(PreparationError::Rejected)
+    }
+}
+
+impl SupplyOperations {
+    /// Rejects invalid requests and leaves dependency failures pending for a later tick.
+    pub(super) async fn prepare(&self, operation: &mut SupplyOperation) -> Result<(), String> {
+        match self.prepare_request(operation).await {
+            Ok(()) => Ok(()),
+            Err(PreparationError::Rejected(reason)) => {
+                operation.phase = SupplyPhase::Rejected { reason };
+                Ok(())
+            }
+            Err(PreparationError::Pending(reason)) => Err(reason),
+        }
+    }
+
+    async fn prepare_request(&self, operation: &mut SupplyOperation) -> Result<(), PreparationError> {
+        let pool = operation.request.pool;
+        let deposit = matches!(operation.request.action, SupplyAction::Deposit { .. });
+        let token = self.checked_pool_token(pool, deposit).await?;
+        operation.token = Some(token.clone());
+        let profile = self.supply_profile(operation.owner, deposit).await?;
+        let position = self.positions.position(profile, pool).await?;
+        match operation.request.action {
+            SupplyAction::Deposit { source } => self.prepare_deposit(operation, source, token, profile, position).await,
+            SupplyAction::Withdraw => self.prepare_withdrawal(operation, token, profile, position).await,
+        }
+    }
+
+    /// Returns a registered pool's token only when manual supply changes are allowed.
+    async fn checked_pool_token(&self, pool: Principal, deposit: bool) -> Result<ChainToken, PreparationError> {
+        // Blocks withdrawals against held liquidation shares and all actions during uncertain share changes.
+        if self
+            .wal
+            .liquidation_supply_busy(pool, deposit)
+            .map_err(|e| e.to_string())?
+        {
+            return Err(PreparationError::Rejected(
+                "pool has liquidation-owned shares or an unresolved share withdrawal/payout".into(),
+            ));
+        }
+        let pools = list_supply_pools(self.ctx.agent.as_ref(), self.ctx.config.lending_canister).await?;
+        let pool_info = pools
+            .iter()
+            .find(|pool_info| pool_info.principal == pool)
+            .ok_or_else(|| PreparationError::Rejected("pool is not registered".into()))?;
+        if pool_info.frozen {
+            return Err(PreparationError::Rejected("pool is frozen".into()));
+        }
+        let AssetType::CkAsset(ledger) = pool_info.asset_type else {
+            return Err(PreparationError::Rejected("pool ledger is unknown".into()));
+        };
+        self.ctx
+            .registry
+            .tokens
+            .values()
+            .find(|t| matches!(t, ChainToken::Icp { ledger: l, .. } if *l == ledger))
+            .cloned()
+            .ok_or_else(|| PreparationError::Rejected("pool ledger is not in the token registry".into()))
+    }
+
+    /// Creates a profile for deposits and requires an existing profile for withdrawals.
+    async fn supply_profile(&self, owner: Principal, deposit: bool) -> Result<Principal, PreparationError> {
+        if deposit {
+            resolve_share_profile(self.ctx.agent.as_ref(), &self.ctx.config.lending_canister, owner)
+                .await
+                .map_err(|error| PreparationError::Pending(error.to_string()))
+        } else {
+            get_share_profile(self.ctx.agent.as_ref(), &self.ctx.config.lending_canister, owner)
+                .await
+                .map_err(|error| PreparationError::Pending(error.to_string()))?
+                .ok_or_else(|| PreparationError::Rejected("no lending profile".into()))
+        }
+    }
+}
