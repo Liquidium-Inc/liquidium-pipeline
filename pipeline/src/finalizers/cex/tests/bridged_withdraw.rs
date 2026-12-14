@@ -157,6 +157,194 @@ fn bridge_reading(payment: TransactionPayment) -> MockBridgeBackend {
     bridge
 }
 
+/// Anvil's first development key, used only to build a local alloy wallet provider.
+const LYING_RPC_SIGNER_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+struct LyingRpcState {
+    relayed_raws: Vec<String>,
+    pending_nonce: u64,
+    finalized_nonce: u64,
+    mined: bool,
+    tx_hash: String,
+    from: String,
+}
+
+struct LyingRpcServer {
+    url: String,
+    state: Arc<std::sync::Mutex<LyingRpcState>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LyingRpcServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn read_rpc_http_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(buf[header_end..header_end + content_length].to_vec())
+}
+
+/// Starts a mock EVM RPC that relays raw bytes, advances its pending nonce,
+/// and still returns a validation-error message to the caller.
+async fn start_lying_evm_rpc(chain_id: u64, initial_nonce: u64, tx_hash: String, from: String) -> LyingRpcServer {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local lying rpc");
+    let port = listener.local_addr().expect("local addr").port();
+    let state = Arc::new(std::sync::Mutex::new(LyingRpcState {
+        relayed_raws: Vec::new(),
+        pending_nonce: initial_nonce,
+        finalized_nonce: initial_nonce,
+        mined: false,
+        tx_hash,
+        from,
+    }));
+    let server_state = state.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = server_state.clone();
+            tokio::spawn(async move {
+                let Some(body) = read_rpc_http_body(&mut stream).await else {
+                    return;
+                };
+                let Ok(req) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                    return;
+                };
+                let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or_default();
+                let params = req.get("params").and_then(|p| p.as_array());
+                let response = match method {
+                    "eth_chainId" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": format!("0x{chain_id:x}"),
+                    }),
+                    "eth_sendRawTransaction" => {
+                        let raw = params
+                            .and_then(|p| p.first())
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let mut guard = state.lock().unwrap();
+                        guard.relayed_raws.push(raw);
+                        // Simulate a node that relayed the transaction so its pending nonce advances.
+                        guard.pending_nonce = guard.pending_nonce.max(initial_nonce + 1);
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32000,
+                                "message": "insufficient funds for gas * price + value",
+                            },
+                        })
+                    }
+                    "eth_getTransactionCount" => {
+                        let tag = params.and_then(|p| p.get(1)).and_then(|v| v.as_str()).unwrap_or("latest");
+                        let guard = state.lock().unwrap();
+                        let count = if tag == "finalized" {
+                            guard.finalized_nonce
+                        } else {
+                            guard.pending_nonce
+                        };
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": format!("0x{count:x}"),
+                        })
+                    }
+                    "eth_getTransactionReceipt" => {
+                        let guard = state.lock().unwrap();
+                        let result = if guard.mined {
+                            serde_json::json!({
+                                "transactionHash": guard.tx_hash,
+                                "transactionIndex": "0x0",
+                                "blockHash": format!("0x{}", "11".repeat(32)),
+                                "blockNumber": "0x1",
+                                "from": guard.from,
+                                "to": "0x4242424242424242424242424242424242424242",
+                                "cumulativeGasUsed": "0x5208",
+                                "effectiveGasPrice": "0x3b9aca00",
+                                "gasUsed": "0x5208",
+                                "contractAddress": null,
+                                "logs": [],
+                                "logsBloom": format!("0x{}", "00".repeat(256)),
+                                "status": "0x1",
+                                "type": "0x2",
+                            })
+                        } else {
+                            serde_json::Value::Null
+                        };
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result,
+                        })
+                    }
+                    "eth_getTransactionByHash" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": serde_json::Value::Null,
+                    }),
+                    other => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("unexpected method {other}") },
+                    }),
+                };
+                let payload = response.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+    LyingRpcServer {
+        url: format!("http://127.0.0.1:{port}"),
+        state,
+        handle,
+    }
+}
+
 #[tokio::test]
 async fn mexc_withdraw_bridge_waits_when_source_balance_below_expected_net() {
     let mut cex = MockCexBackend::new();
@@ -696,4 +884,166 @@ async fn a_withdrawal_without_a_chain_transaction_keeps_the_balance_check() {
     finalizer.withdraw(&mut state).await.expect("the leg waits for the balance");
 
     assert!(matches!(state.step, CexStep::WithdrawPending));
+}
+
+/// Regression for DEV-3561: an RPC that relays a signed EVM bridge deposit and
+/// returns a validation-error message must not clear the saved record or cause
+/// a second deposit to be signed at the advanced pending nonce.
+#[tokio::test]
+async fn lying_rpc_validation_error_retains_and_settles_original_evm_deposit() {
+    use alloy::network::AnyNetwork;
+    use alloy::primitives::{Address, Bytes, TxHash};
+    use alloy::providers::ProviderBuilder;
+    use alloy::signers::local::PrivateKeySigner;
+    use liquidium_pipeline_connectors::backend::bridge_backend::BridgeSend;
+    use liquidium_pipeline_connectors::backend::evm_backend::{EvmBackendImpl, SignedEvmTx};
+    use liquidium_pipeline_connectors::outbound::{EvmSender, encode_payload};
+    use liquidium_pipeline_core::outbound::PreparedSend;
+
+    let signer: PrivateKeySigner = LYING_RPC_SIGNER_KEY.parse().unwrap();
+    let from = Address::repeat_byte(0x22);
+    let initial_nonce = 5u64;
+    let tx = SignedEvmTx {
+        raw: Bytes::from_static(&[0x02, 0xf8, 0x01, 0x05]),
+        hash: TxHash::from([0xab; 32]),
+        from,
+        nonce: initial_nonce,
+    };
+    let expected_hash = format!("{:#x}", tx.hash);
+    let expected_raw_hex = format!("{:#x}", tx.raw);
+    let rpc = start_lying_evm_rpc(
+        910_001,
+        initial_nonce,
+        expected_hash.clone(),
+        format!("{from:#x}"),
+    )
+    .await;
+    let provider = ProviderBuilder::new()
+        .network::<AnyNetwork>()
+        .wallet(signer)
+        .connect_http(rpc.url.parse().unwrap());
+    let evm_sender = Arc::new(EvmSender::new(Arc::new(EvmBackendImpl::new(provider))));
+
+    let prepared = PreparedSend {
+        sender: "evm".to_string(),
+        identity: expected_hash.clone(),
+        payload: encode_payload(&tx).unwrap(),
+        replay_safe: true,
+    };
+
+    let mut cex = MockCexBackend::new();
+    cex.expect_get_withdraw_status_snapshot_by_id().returning(|_, _| {
+        Ok(WithdrawStatusSnapshot {
+            status: WithdrawStatus::Completed,
+            txid: Some("0xcompleted".to_string()),
+            transaction_fee: Some(0.000043),
+        })
+    });
+
+    let mut bridge = MockBridgeBackend::new();
+    bridge.expect_get_source_balance().times(1).returning(|_, _, _| Ok(0.025));
+    // Must only ever prepare ONE deposit even after the false RPC error and advanced nonce.
+    let prepared_once = prepared.clone();
+    bridge.expect_prepare_bridge_send().times(1).returning(move |_| {
+        Ok(BridgeSend {
+            send: prepared_once.clone(),
+            handle: "mint-handle".to_string(),
+        })
+    });
+    let hash_for_track = expected_hash.clone();
+    bridge
+        .expect_track_deposit()
+        .times(1)
+        .returning(move |_, _, _, _, receipt| {
+            assert_eq!(receipt, hash_for_track);
+            Ok(DepositNotice::Accepted(BridgeSubmission {
+                bridge_id: "bridge-relayed-after-rpc-error".to_string(),
+            }))
+        });
+
+    let finalizer = CexVenueFinalizer::new(
+        Arc::new(cex),
+        Arc::new(MockTransferActions::new()),
+        Principal::management_canister(),
+        TEST_MAX_SELL_SLIPPAGE_BPS,
+        TEST_CEX_MIN_EXEC_USD,
+        TEST_CEX_SLICE_TARGET_RATIO,
+    )
+    .with_bridge_runtime(bridge_dependencies(Arc::new(bridge)).with_outbound(evm_sender));
+
+    let receipt = make_execution_receipt_with_assets(114, native_icp_token(), cketh_token());
+    let mut state = finalizer.prepare("114", &receipt).await.expect("prepare");
+    state.step = CexStep::WithdrawPending;
+    state.withdraw.size_out = Some(ChainTokenAmount::from_formatted(
+        state.withdraw.withdraw_asset.clone(),
+        0.02,
+    ));
+    state.withdraw.withdraw_id = Some("withdraw-dev-3561".to_string());
+    state.withdraw.withdraw_accepted_at_ts = Some(crate::utils::now_ts());
+
+    // Cycle 1: prepares and saves the single signed EVM deposit.
+    finalizer.withdraw(&mut state).await.expect("prepare saved");
+    let saved = state
+        .withdraw
+        .bridge
+        .withdraw_bridge_funding
+        .as_ref()
+        .expect("saved funding send");
+    assert_eq!(saved.phase, crate::outbound::driver::OutboundPhase::Prepared);
+    assert_eq!(saved.prepared.identity, expected_hash);
+
+    // Cycle 2: broadcast hits the lying RPC (relays raw bytes, advances pending nonce, returns validation error).
+    finalizer.withdraw(&mut state).await.expect("stays open after rpc error");
+    let saved = state
+        .withdraw
+        .bridge
+        .withdraw_bridge_funding
+        .as_ref()
+        .expect("record must be retained after rpc validation error");
+    assert!(
+        matches!(saved.phase, crate::outbound::driver::OutboundPhase::Submitted { .. }),
+        "expected Submitted phase, got {:?}",
+        saved.phase
+    );
+    assert_eq!(saved.prepared.identity, expected_hash);
+    assert!(state.withdraw.bridge.deposit_send_started());
+    {
+        let guard = rpc.state.lock().unwrap();
+        assert_eq!(guard.relayed_raws, vec![expected_raw_hex.clone()]);
+        assert_eq!(guard.pending_nonce, initial_nonce + 1);
+    }
+
+    // Cycle 3: while unmined with advanced pending nonce, settles the original hash and never signs a second deposit.
+    finalizer.withdraw(&mut state).await.expect("waits in flight");
+    assert!(
+        state.withdraw.bridge.withdraw_bridge_funding.is_some(),
+        "saved record remains until settled on chain"
+    );
+    {
+        let guard = rpc.state.lock().unwrap();
+        assert!(
+            guard.relayed_raws.iter().all(|raw| raw == &expected_raw_hex),
+            "only the original signed raw bytes may ever be sent"
+        );
+    }
+
+    // Cycle 4: once the relayed transaction is mined, the original hash settles as landed.
+    {
+        let mut guard = rpc.state.lock().unwrap();
+        guard.mined = true;
+        guard.finalized_nonce = initial_nonce + 1;
+    }
+    finalizer.withdraw(&mut state).await.expect("settles as landed");
+    assert!(state.withdraw.bridge.withdraw_bridge_funding.is_none());
+    assert_eq!(
+        state.withdraw.bridge.withdraw_bridge_funding_txid.as_deref(),
+        Some(expected_hash.as_str())
+    );
+
+    // Cycle 5: tracks the original deposit hash with the bridge provider.
+    finalizer.withdraw(&mut state).await.expect("tracks original deposit");
+    assert_eq!(
+        state.withdraw.bridge.withdraw_bridge_id.as_deref(),
+        Some("bridge-relayed-after-rpc-error")
+    );
 }
