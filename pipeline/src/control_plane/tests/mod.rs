@@ -11,7 +11,7 @@ use tokio::net::UnixStream;
 
 use super::*;
 use super::daemon::acquire_db_lock;
-use super::protocol::{ClientRequestError, MAX_COMMAND_LEN, RECONCILE_PREFIX};
+use super::protocol::{ClientRequestError, MAX_COMMAND_LEN, RECONCILE_PREFIX, SUPPLY_PREFIX};
 
 fn sock_path(tmp: &TempDir) -> std::path::PathBuf {
     tmp.path().join("ctl.sock")
@@ -68,10 +68,20 @@ impl crate::operator::OperatorConsole for EchoConsole {
     }
 }
 
-struct RecordingConsole;
+#[derive(Default)]
+struct RecordingConsole {
+    supply_ids: Mutex<Vec<String>>,
+}
 
 #[async_trait::async_trait]
 impl OperatorConsole for RecordingConsole {
+    async fn supply(&self, command: SupplyCommand) -> Result<SupplyOperation, SupplyError> {
+        if let SupplyCommand::Status { id } = command {
+            self.supply_ids.lock().unwrap().push(id);
+        }
+        Err(SupplyError::NotFound)
+    }
+
     async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String> {
         Ok(format!("row {}: ready\n", request.liq_id))
     }

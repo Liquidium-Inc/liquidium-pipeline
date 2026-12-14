@@ -6,11 +6,13 @@ use super::ControlCommand;
 /// A reconcile request carries ids and receipts, so the line may be long.
 pub(super) const MAX_COMMAND_LEN: usize = 2048;
 pub(super) const RECONCILE_PREFIX: &str = "reconcile ";
+pub(super) const SUPPLY_PREFIX: &str = "supply ";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ClientRequest<'a> {
     Control(ControlCommand),
     Reconcile(&'a str),
+    Supply(&'a str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +52,9 @@ pub(super) fn parse_client_request(line: &str) -> Result<ClientRequest<'_>, Clie
     let command = line.trim();
     if command.is_empty() {
         return Err(ClientRequestError::Empty);
+    }
+    if let Some(payload) = command.strip_prefix(SUPPLY_PREFIX) {
+        return Ok(ClientRequest::Supply(payload));
     }
     if let Some(payload) = command.strip_prefix(RECONCILE_PREFIX) {
         return Ok(ClientRequest::Reconcile(payload));
