@@ -8,6 +8,8 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap}
 
 use super::super::app::{App, BalancesPanel, WithdrawDestination, WithdrawField, WithdrawSource};
 use super::super::withdraw::mexc_deposit_lookup_for_asset;
+use super::super::supply_ui::{SupplyField, SupplyForm};
+use crate::liquidation::supply_service::SupplyAction;
 
 pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
@@ -103,10 +105,14 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     f.render_widget(table, body[0]);
 
-    match app.balances_panel {
-        BalancesPanel::None => draw_balances_actions(f, body[1], app),
-        BalancesPanel::Withdraw => draw_withdraw(f, body[1], app),
-        BalancesPanel::Deposit => draw_deposit(f, body[1], app),
+    if let Some(form) = &app.supply_form {
+        draw_supply_form(f, body[1], app, form);
+    } else {
+        match app.balances_panel {
+            BalancesPanel::None => draw_balances_actions(f, body[1], app),
+            BalancesPanel::Withdraw => draw_withdraw(f, body[1], app),
+            BalancesPanel::Deposit => draw_deposit(f, body[1], app),
+        }
     }
 
     if matches!(app.balances_panel, BalancesPanel::Withdraw)
@@ -114,6 +120,79 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     {
         draw_withdraw_destination_popup(f, area, app);
     }
+}
+
+/// Shows the fixed request fields and the latest known supply value for its selected pool.
+fn draw_supply_form(f: &mut Frame<'_>, area: Rect, app: &App, form: &SupplyForm) {
+    let deposit = matches!(form.action, SupplyAction::Deposit { .. });
+    let marker = |field| if form.field == field { ">" } else { " " };
+    let pool = form.selected_pool();
+    let mut lines = vec![
+        Line::from(format!("{}:{}", form.asset.chain, form.asset.symbol)),
+        Line::from(format!(
+            "{} Pool: {}",
+            marker(SupplyField::Pool),
+            pool.map(|pool| pool.to_text()).unwrap_or_else(|| "unavailable".into())
+        )),
+        Line::from(format!(
+            "{} {}: {:?}",
+            marker(SupplyField::Account),
+            if deposit { "From" } else { "To" },
+            form.account()
+        )),
+        Line::from(format!("{} Amount: {}", marker(SupplyField::Amount), form.amount)),
+        Line::from(format!("{} Submit: Enter", marker(SupplyField::Submit))),
+        Line::from(""),
+    ];
+    let position = app.supplies.as_ref().and_then(|snapshot| {
+        snapshot
+            .positions
+            .iter()
+            .find(|position| position.asset == form.asset && Some(position.pool.principal) == pool)
+    });
+    if let Some(position) = position {
+        let supplied = position
+            .supplied
+            .as_ref()
+            .map(ChainTokenAmount::formatted)
+            .unwrap_or_else(|error| format!("lookup failed: {error}"));
+        lines.push(Line::from(format!("Supplied: {supplied}")));
+        if let Ok(amount) = &position.supplied {
+            let fee = ChainTokenAmount::from_raw(amount.token.clone(), amount.token.fee());
+            lines.push(Line::from(format!("Ledger fee: {}", fee.formatted())));
+        }
+        if position.pool.frozen {
+            lines.push(Line::from("Pool is frozen; requests will be refused."));
+        }
+    } else {
+        lines.push(Line::from("Supply lookup unavailable; refresh balances."));
+    }
+    lines.extend([
+        Line::from(""),
+        Line::from("Amount: exact decimal or all."),
+        Line::from(if deposit {
+            "Deposit amount is sent before pool sweep fees."
+        } else {
+            "Withdrawal proceeds go to Main after payout fees."
+        }),
+        Line::from(""),
+        Line::from("↑/↓ select · ←/→ change · Enter edit/save/submit · Esc close/cancel"),
+    ]);
+    if form.editing() {
+        lines.push(Line::from(
+            "Editing amount: Enter saves; Esc restores the previous value.",
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title(if deposit {
+                "Pool Deposit"
+            } else {
+                "Pool Withdraw → Main"
+            }))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn supplied_cell(app: &App, asset: &AssetId) -> String {

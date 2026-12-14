@@ -36,6 +36,36 @@ fn snapshot(positions: Vec<SupplyBalance>) -> SuppliesSnapshot {
     }
 }
 
+fn app_with_pool() -> App {
+    let mut app = test_app();
+    let position = position(1, "ckBTC");
+    app.tab = Tab::Balances;
+    app.balances = Some(BalancesSnapshot {
+        at: chrono::Local::now(),
+        rows: vec![BalanceRowData {
+            asset: position.asset.clone(),
+            main: "2".into(),
+            trader: "0".into(),
+            recovery: "0".into(),
+            bridge: "0".into(),
+        }],
+    });
+    app.apply_supplies(Ok(snapshot(vec![position])));
+    app
+}
+
+fn rendered_balances(app: &App) -> String {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 40)).unwrap();
+    terminal.draw(|frame| draw_balances(frame, frame.size(), app)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
 #[test]
 fn a_failed_refresh_keeps_the_last_known_supply_and_a_later_success_clears_the_error() {
     let mut app = test_app();
@@ -96,4 +126,63 @@ fn one_pool_error_does_not_hide_another_assets_supply_or_a_successful_position()
     assert!(app.supplies_error.is_none());
     assert_eq!(supplied_cell(&app, &failed_asset), "error");
     assert_eq!(supplied_cell(&app, &available_asset), "1.000000");
+}
+
+#[test]
+fn a_supply_form_uses_only_the_selected_assets_active_registered_pools() {
+    let mut app = app_with_pool();
+    let expected_pool = app.supplies.as_ref().unwrap().positions[0].pool.principal;
+    let mut frozen = position(1, "ckBTC");
+    frozen.pool.frozen = true;
+    frozen.pool.principal = Principal::from_slice(&[50]);
+    app.supplies.as_mut().unwrap().positions.insert(0, position(2, "ICP"));
+    app.supplies.as_mut().unwrap().positions.insert(1, frozen);
+    app.open_supply_form(SupplyAction::Deposit {
+        source: crate::liquidation::supply_service::SupplyWallet::Main,
+    });
+    let form = app.supply_form.as_ref().unwrap();
+    assert_eq!(form.selected_pool(), Some(expected_pool));
+    assert_eq!(form.asset, app.balances.as_ref().unwrap().rows[0].asset);
+    assert!(matches!(app.balances_panel, BalancesPanel::None));
+}
+
+#[test]
+fn a_withdrawal_form_renders_main_and_supplied_tokens_without_a_liquidity_lookup() {
+    let mut app = app_with_pool();
+    app.open_supply_form(SupplyAction::Withdraw);
+    let text = rendered_balances(&app);
+    assert!(text.contains("Pool Withdraw → Main"));
+    assert!(text.contains("To: Main"));
+    assert!(text.contains("Supplied: ckBTC: 1.00000000"));
+    assert!(!text.contains("Pool liquidity"));
+}
+
+#[test]
+fn a_failed_position_lookup_is_shown_as_an_error_instead_of_zero_supply() {
+    let mut app = app_with_pool();
+    app.supplies.as_mut().unwrap().positions[0].supplied = Err(SupplyQueryError::Timeout);
+    app.open_supply_form(SupplyAction::Deposit {
+        source: crate::liquidation::supply_service::SupplyWallet::Recovery,
+    });
+    let text = rendered_balances(&app);
+    assert!(text.contains("Pool Deposit"));
+    assert!(text.contains("From: Recovery"));
+    assert!(text.contains("Supplied: lookup failed:"));
+}
+
+#[test]
+fn opening_a_form_without_balances_supplies_or_an_active_pool_is_refused() {
+    let mut no_balances = test_app();
+    no_balances.open_supply_form(SupplyAction::Withdraw);
+    assert!(no_balances.supply_form.is_none());
+
+    let mut no_supplies = app_with_pool();
+    no_supplies.supplies = None;
+    no_supplies.open_supply_form(SupplyAction::Withdraw);
+    assert!(no_supplies.supply_form.is_none());
+
+    let mut frozen = app_with_pool();
+    frozen.supplies.as_mut().unwrap().positions[0].pool.frozen = true;
+    frozen.open_supply_form(SupplyAction::Withdraw);
+    assert!(frozen.supply_form.is_none());
 }
