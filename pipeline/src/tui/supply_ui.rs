@@ -3,9 +3,10 @@ use candid::Principal;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use liquidium_pipeline_core::tokens::asset_id::AssetId;
 
-use crate::liquidation::supply_service::{SupplyAction, SupplyRequest, SupplyWallet};
+use crate::liquidation::supply_service::{SupplyAction, SupplyError, SupplyOperation, SupplyRequest, SupplyWallet};
 
 const MAX_AMOUNT_INPUT_BYTES: usize = 100;
+const PANEL_SCROLL_LINES: u16 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SupplyField {
@@ -39,6 +40,7 @@ pub(super) enum SupplyInput {
     Handled,
     Close,
     Submit(SupplyRequest),
+    Status(SupplyRequest),
 }
 
 pub(super) struct SupplyForm {
@@ -46,6 +48,8 @@ pub(super) struct SupplyForm {
     pub(super) action: SupplyAction,
     pub(super) field: SupplyField,
     pub(super) amount: String,
+    pub(super) reply: Option<Result<SupplyOperation, SupplyError>>,
+    pub(super) scroll: u16,
     pools: Vec<Principal>,
     pool_index: usize,
     edit_backup: Option<String>,
@@ -60,6 +64,8 @@ impl SupplyForm {
             action,
             field: SupplyField::Pool,
             amount: "all".into(),
+            reply: None,
+            scroll: 0,
             pools,
             pool_index: 0,
             edit_backup: None,
@@ -73,6 +79,24 @@ impl SupplyForm {
 
     pub(super) fn editing(&self) -> bool {
         self.edit_backup.is_some()
+    }
+
+    pub(super) fn request_id(&self) -> Option<&str> {
+        self.request.as_ref().map(|request| request.id.as_str())
+    }
+
+    /// Applies a reply only to the same submitted request, leaving its retry identity unchanged.
+    pub(super) fn apply_reply(&mut self, id: &str, reply: Result<SupplyOperation, SupplyError>) -> bool {
+        let Some(request) = self.request.as_ref().filter(|request| request.id == id) else {
+            return false;
+        };
+        self.reply = Some(match reply {
+            Ok(operation) if operation.request != *request => Err(SupplyError::Unavailable(
+                "daemon reply does not match the submitted request; refresh its status".into(),
+            )),
+            reply => reply,
+        });
+        true
     }
 
     /// Returns the account shown on the form, fixing withdrawals to Main.
@@ -91,6 +115,13 @@ impl SupplyForm {
         }
         match key.code {
             KeyCode::Esc => return SupplyInput::Close,
+            KeyCode::Char('r') if key.modifiers == KeyModifiers::NONE => {
+                if let Some(request) = &self.request {
+                    return SupplyInput::Status(request.clone());
+                }
+            }
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(PANEL_SCROLL_LINES),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(PANEL_SCROLL_LINES),
             KeyCode::Down => self.field = self.field.next(),
             KeyCode::Up => self.field = self.field.previous(),
             KeyCode::Left | KeyCode::Right if self.request.is_none() => {
