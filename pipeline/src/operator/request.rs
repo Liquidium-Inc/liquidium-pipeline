@@ -27,5 +27,15 @@ pub enum ReconcileAction {
 /// Serves operator requests inside the daemon.
 #[async_trait]
 pub trait OperatorConsole: Send + Sync {
+    async fn supply(
+        &self,
+        _command: crate::liquidation::supply_service::SupplyCommand,
+    ) -> Result<crate::liquidation::supply_service::SupplyOperation, crate::liquidation::supply_service::SupplyError>
+    {
+        Err(crate::liquidation::supply_service::SupplyError::Unavailable(
+            "daemon does not support supply operations".into(),
+        ))
+    }
+
     async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String>;
 }
