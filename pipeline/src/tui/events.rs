@@ -3,7 +3,9 @@ use crossterm::event::KeyEvent;
 
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
 
-use super::app::{BalancesSnapshot, ExecutionsSnapshot, ProfitsSnapshot, WalSnapshot};
+use super::app::{
+    BalancesSnapshot, ExecutionsSnapshot, ProfitsSnapshot, SuppliesSnapshot, SupplySnapshotError, WalSnapshot,
+};
 
 pub(super) enum UiEvent {
     Input(KeyEvent),
@@ -17,6 +19,7 @@ pub(super) enum UiEvent {
     ShareProfile(Result<Option<Principal>, String>),
     Wal(Result<WalSnapshot, String>),
     Balances(Result<BalancesSnapshot, String>),
+    Supplies(Result<SuppliesSnapshot, SupplySnapshotError>),
     Profits(Result<ProfitsSnapshot, String>),
     Executions(Result<ExecutionsSnapshot, String>),
     Withdraw(Result<String, String>),

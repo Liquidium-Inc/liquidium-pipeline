@@ -16,13 +16,13 @@ struct SavedIntent {
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// Moves a due row by the withdraw rules: releases it, makes it wait, parks it, or withdraws.
     /// A withdraw saves its intent before the call, so the next tick can resolve a crash or a lost reply.
-    pub(super) async fn start_withdraw(&self, entry: &mut HeldRow, only_row: bool) -> Result<(), String> {
+    pub(super) async fn start_withdraw(&self, entry: &mut HeldRow) -> Result<(), String> {
         let now = now_ts();
         // The step checks the wait before the reads. A waiting row then costs no canister call.
         if now < entry.holding.next_try_at {
             return Ok(());
         }
-        let (step, position) = self.next_step(entry, only_row).await?;
+        let (step, position) = self.next_step(entry).await?;
         let amount = match step {
             WithdrawStep::Release => return self.release(entry).await,
             WithdrawStep::Wait(reason) => return self.wait(entry, reason, RETRY_SECS).await,
@@ -34,7 +34,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     }
 
     /// Returns the next step of the row by the withdraw rules, and the position that the rules used.
-    async fn next_step(&self, entry: &HeldRow, only_row: bool) -> Result<(WithdrawStep, SharePosition), String> {
+    async fn next_step(&self, entry: &HeldRow) -> Result<(WithdrawStep, SharePosition), String> {
         let pool = entry.holding.pool;
         let liquidity = self.positions.available_liquidity(pool).await?;
         let position = self.positions.position(entry.holding.profile, pool).await?;
@@ -43,7 +43,6 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             min_withdraw: Self::min_withdraw(entry),
             liquidity,
             position_value: position.native.clone(),
-            only_row,
         });
         Ok((step, position))
     }

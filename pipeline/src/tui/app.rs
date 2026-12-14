@@ -12,7 +12,10 @@ pub(super) use crate::commands::withdrawal::{WithdrawDestination, WithdrawSource
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::persistance::ResultStatus;
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
-use liquidium_pipeline_core::tokens::asset_id::AssetId;
+use liquidium_pipeline_core::{
+    tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount},
+    types::protocol_types::LendingSupplyPool,
+};
 
 const LOG_MAX_ENTRIES: usize = LOG_BUFFER_MAX;
 const MAX_LOG_LINE_CHARS: usize = 4096;
@@ -94,6 +97,38 @@ pub(super) struct BalanceRowData {
     pub(super) trader: String,
     pub(super) recovery: String,
     pub(super) bridge: String,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub(super) enum SupplySnapshotError {
+    #[error("supply lookup timed out")]
+    Timeout,
+    #[error("pool discovery failed: {0}")]
+    Pools(String),
+    #[error("profile lookup failed: {0}")]
+    Profile(String),
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub(super) enum SupplyQueryError {
+    #[error("lookup timed out")]
+    Timeout,
+    #[error("{0}")]
+    Query(String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SupplyBalance {
+    pub(super) asset: AssetId,
+    pub(super) pool: LendingSupplyPool,
+    pub(super) supplied: Result<ChainTokenAmount, SupplyQueryError>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SuppliesSnapshot {
+    pub(super) profile: Option<Principal>,
+    pub(super) positions: Vec<SupplyBalance>,
+    pub(super) at: DateTime<Local>,
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +323,9 @@ pub(super) struct App {
     pub(super) balances: Option<BalancesSnapshot>,
     pub(super) balances_error: Option<String>,
     pub(super) balances_selected: usize,
+    pub(super) supplies: Option<SuppliesSnapshot>,
+    pub(super) supplies_error: Option<SupplySnapshotError>,
+    pub(super) supplies_loading: bool,
 
     pub(super) profits: Option<ProfitsSnapshot>,
     pub(super) profits_error: Option<String>,
@@ -309,6 +347,18 @@ pub(super) struct App {
 }
 
 impl App {
+    /// Keeps the last successful supply snapshot when a refresh fails.
+    pub(super) fn apply_supplies(&mut self, result: Result<SuppliesSnapshot, SupplySnapshotError>) {
+        self.supplies_loading = false;
+        match result {
+            Ok(snapshot) => {
+                self.supplies = Some(snapshot);
+                self.supplies_error = None;
+            }
+            Err(error) => self.supplies_error = Some(error),
+        }
+    }
+
     pub(super) fn new(withdraw_assets: Vec<AssetId>, config: ConfigSummary) -> Self {
         Self {
             bad_debt_confirmed: !config.buy_bad_debt,
@@ -342,6 +392,9 @@ impl App {
             balances: None,
             balances_error: None,
             balances_selected: 0,
+            supplies: None,
+            supplies_error: None,
+            supplies_loading: false,
 
             profits: None,
             profits_error: None,

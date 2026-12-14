@@ -9,3 +9,4 @@ pub mod settlement_speed;
 pub mod share_payout_policy;
 pub mod share_position_adapter;
 pub mod share_profile_adapter;
+pub mod supply_adapter;

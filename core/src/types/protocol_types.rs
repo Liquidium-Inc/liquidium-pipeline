@@ -382,3 +382,16 @@ mod share_payout_tests {
         }
     }
 }
+
+/// Returns the pool fields used for supply management.
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone)]
+pub struct LendingSupplyPool {
+    pub principal: Principal,
+    pub asset_type: AssetType,
+    pub frozen: bool,
+}
+
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone)]
+pub enum LendingInflowSubaccount {
+    Deposit(Principal),
+}

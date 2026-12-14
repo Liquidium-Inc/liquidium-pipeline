@@ -23,7 +23,7 @@ use super::app::{
 use super::events::UiEvent;
 use super::log_source::{describe_log_source, start_log_source};
 use super::logging::TerminalGuard;
-use super::snapshots::{compute_profits_snapshot, fetch_balances_snapshot, fetch_share_profile};
+use super::snapshots::{compute_profits_snapshot, fetch_balances_snapshot, fetch_share_profile, refresh_supplies};
 use super::views::draw_ui;
 use super::withdraw::build_withdrawable_assets;
 use super::{input, withdraw};
@@ -266,6 +266,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     };
 
     let mut app = App::new(withdraw_assets, config);
+    refresh_supplies(&mut app, ctx.clone(), &ui_tx);
     if let Ok(size) = terminal.size() {
         app.update_log_viewport_widths(size);
     }
@@ -325,6 +326,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                     app.wal_error = Some(err);
                 }
             },
+            UiEvent::Supplies(result) => app.apply_supplies(result),
             UiEvent::Balances(res) => match res {
                 Ok(snapshot) => {
                     app.balances = Some(snapshot);
