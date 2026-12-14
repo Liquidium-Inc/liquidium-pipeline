@@ -73,6 +73,17 @@ impl SupplyForm {
         }
     }
 
+    /// Restores the saved request and locks its original fields against accidental resubmission as a new operation.
+    pub(super) fn resume(asset: AssetId, operation: SupplyOperation) -> Self {
+        let request = operation.request.clone();
+        let mut form = Self::new(asset, vec![request.pool], request.action.clone());
+        form.amount = request.amount.clone();
+        form.field = SupplyField::Submit;
+        form.request = Some(request);
+        form.reply = Some(Ok(operation));
+        form
+    }
+
     pub(super) fn selected_pool(&self) -> Option<Principal> {
         self.pools.get(self.pool_index).copied()
     }

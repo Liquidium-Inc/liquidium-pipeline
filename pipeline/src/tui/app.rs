@@ -363,6 +363,16 @@ impl App {
             return;
         };
         let asset = row.asset.clone();
+        let saved = self
+            .supply_history_for_asset(&asset)
+            .find(|operation| operation.active() && self.supply_context_matches(operation))
+            .cloned();
+        if let Some(operation) = saved {
+            // Restores an active journal entry before creating a request with a fresh id.
+            self.supply_form = Some(SupplyForm::resume(asset, operation));
+            self.balances_panel = BalancesPanel::None;
+            return;
+        }
         let Some(supplies) = &self.supplies else {
             self.push_log("pool: wait for registered pools to load");
             return;
@@ -380,6 +390,29 @@ impl App {
         // Captures only this asset's pools so later refreshes cannot change the form's destination.
         self.supply_form = Some(SupplyForm::new(asset, pools, action));
         self.balances_panel = BalancesPanel::None;
+    }
+
+    /// Returns history for the selected token, including saved operations whose pool is no longer discoverable.
+    pub(super) fn supply_history_for_asset<'a>(
+        &'a self,
+        asset: &'a AssetId,
+    ) -> impl Iterator<Item = &'a SupplyOperation> {
+        self.supply_history.iter().filter(move |operation| {
+            operation.token.as_ref().is_some_and(|token| token.asset_id() == *asset)
+                || self.supplies.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .positions
+                        .iter()
+                        .any(|position| position.asset == *asset && position.pool.principal == operation.request.pool)
+                })
+        })
+    }
+
+    /// Returns true only for this Main account, lending canister, and IC endpoint.
+    pub(super) fn supply_context_matches(&self, operation: &SupplyOperation) -> bool {
+        operation.owner.to_text() == self.config.liquidator_principal
+            && operation.lending_canister.to_text() == self.config.lending_canister
+            && operation.ic_url == self.config.ic_url
     }
 
     /// Keeps the last successful journal history when a read-only refresh fails.

@@ -28,6 +28,13 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         )));
     }
 
+    if let Some(error) = &app.supply_history_error {
+        lines.push(Line::from(Span::styled(
+            format!("Supply history error: {error}"),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
     if app.supplies_loading {
         lines.push(Line::from("Supplies: refreshing…"));
     }
@@ -310,6 +317,7 @@ fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
                 lines.push(Line::from(format!("Supplied: {amount}")));
             }
         }
+        lines.extend(supply_history_lines(app, &selected.asset));
         lines.push(Line::from("Liquidator deposit address:"));
         if selected.asset.chain.eq_ignore_ascii_case("icp") {
             lines.push(Line::from(format!("  ICP: {}", app.config.liquidator_principal)));
@@ -356,6 +364,43 @@ fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Panel"))
         .wrap(Wrap { trim: false });
     f.render_widget(w, area);
+}
+
+/// Shows saved requests for the selected token without letting another configuration appear resumable.
+fn supply_history_lines(app: &App, asset: &AssetId) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut history: Vec<_> = app.supply_history_for_asset(asset).collect();
+    // Shows unresolved operations first so recent completed requests cannot hide them.
+    history.sort_by_key(|operation| !operation.active());
+    for operation in history {
+        if lines.is_empty() {
+            lines.push(Line::from("Pool operation history:"));
+        }
+        let action = match operation.request.action {
+            SupplyAction::Deposit { .. } => "deposit",
+            SupplyAction::Withdraw => "withdraw to Main",
+        };
+        let context = if app.supply_context_matches(operation) {
+            ""
+        } else {
+            " (other owner/network)"
+        };
+        lines.push(Line::from(format!(
+            "{}: {} {} — {}{}",
+            operation.request.id,
+            action,
+            operation.request.amount,
+            operation.status(),
+            context
+        )));
+    }
+    if !lines.is_empty() {
+        lines.push(Line::from(
+            "D/W reopens an active operation; terminal records allow a new request.",
+        ));
+        lines.push(Line::from(""));
+    }
+    lines
 }
 
 fn draw_deposit(f: &mut Frame<'_>, area: Rect, app: &App) {
