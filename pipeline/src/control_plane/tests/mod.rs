@@ -1,17 +1,17 @@
 use std::fs;
 use std::os::unix::net as std_uds;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use super::*;
 use super::daemon::acquire_db_lock;
-use super::protocol::{MAX_COMMAND_LEN, RECONCILE_PREFIX};
+use super::protocol::{ClientRequestError, MAX_COMMAND_LEN, RECONCILE_PREFIX};
 
 fn sock_path(tmp: &TempDir) -> std::path::PathBuf {
     tmp.path().join("ctl.sock")
@@ -68,7 +68,28 @@ impl crate::operator::OperatorConsole for EchoConsole {
     }
 }
 
+struct RecordingConsole;
+
+#[async_trait::async_trait]
+impl OperatorConsole for RecordingConsole {
+    async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String> {
+        Ok(format!("row {}: ready\n", request.liq_id))
+    }
+}
+
+async fn socket_reply(request: &[u8], paused: Arc<AtomicBool>, operator: Option<Arc<dyn OperatorConsole>>) -> String {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(handle_client(server, paused, None, operator));
+    client.write_all(request).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    task.await.unwrap().unwrap();
+    reply
+}
+
 mod client;
 mod daemon;
+mod protocol;
 mod server;
 mod socket;

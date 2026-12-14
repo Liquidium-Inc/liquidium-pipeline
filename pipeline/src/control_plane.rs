@@ -11,10 +11,8 @@
 //!   `/run` or `/tmp`.
 //!
 //! Protocol:
-//! - Client sends exactly one line: `pause\n`, `resume\n` or
-//!   `reconcile <json ReconcileRequest>\n`.
-//! - Server replies with `ok\n` or `err:<reason>\n`. A reconcile reply puts
-//!   its report lines before that final line.
+//! - Client sends one line: `pause`, `resume`, or `reconcile <json>`.
+//! - Pause/resume/reconcile return text ending in `ok\n` or `err:<reason>\n`.
 //! - Connection is closed after the reply.
 
 use std::io::ErrorKind;
@@ -24,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::sleep;
 
@@ -41,7 +39,7 @@ mod socket;
 
 pub use client::{send_control_command, send_reconcile};
 pub use daemon::{DaemonInstanceLock, acquire_daemon_instance};
-use protocol::{MAX_COMMAND_LEN, RECONCILE_PREFIX};
+use protocol::{ClientRequest, parse_client_request, read_command_line};
 pub use socket::{bind_control_listener, default_sock_path};
 
 /// Backoff between `accept` retries after a transient failure.
@@ -162,61 +160,55 @@ async fn reconcile_reply(operator: Option<&dyn OperatorConsole>, request: &str) 
     }
 }
 
+/// Updates pause state and calls the hook only when the state changes.
+fn apply_control_command(command: ControlCommand, paused: &AtomicBool, on_transition: Option<&TransitionHook>) {
+    let should_pause = matches!(command, ControlCommand::Pause);
+    if paused.swap(should_pause, Ordering::SeqCst) == should_pause {
+        return;
+    }
+    match command {
+        ControlCommand::Pause => tracing::info!("daemon paused: liquidation initiation suspended"),
+        ControlCommand::Resume => tracing::info!("daemon resumed: liquidation initiation enabled"),
+    }
+    if let Some(hook) = on_transition {
+        hook(should_pause);
+    }
+}
+
+/// Routes a validated request to its handler and encodes that command's reply.
+async fn dispatch_client_request(
+    request: ClientRequest<'_>,
+    paused: &AtomicBool,
+    on_transition: Option<&TransitionHook>,
+    operator: Option<&dyn OperatorConsole>,
+) -> anyhow::Result<String> {
+    match request {
+        ClientRequest::Control(command) => {
+            apply_control_command(command, paused, on_transition);
+            Ok("ok\n".to_string())
+        }
+        ClientRequest::Reconcile(payload) => Ok(reconcile_reply(operator, payload).await),
+
+    }
+}
+
 async fn handle_client(
     stream: UnixStream,
     paused: Arc<AtomicBool>,
     on_transition: Option<TransitionHook>,
     operator: Option<Arc<dyn OperatorConsole>>,
 ) -> anyhow::Result<()> {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut line = String::new();
-    let reader = BufReader::new(read_half);
-    let mut limited = reader.take((MAX_COMMAND_LEN + 1) as u64);
-    let bytes = limited.read_line(&mut line).await.context("read control command")?;
-
-    let response = if bytes == 0 {
-        "err:empty\n".to_string()
-    } else if bytes > MAX_COMMAND_LEN || !line.ends_with('\n') {
-        "err:invalid command\n".to_string()
-    } else if let Some(request) = line.trim().strip_prefix(RECONCILE_PREFIX) {
-        // Receipts are case sensitive, so the request is not lowercased.
-        reconcile_reply(operator.as_deref(), request).await
-    } else {
-        let normalized = line.trim().to_ascii_lowercase();
-        if normalized.is_empty() {
-            "err:empty\n".to_string()
-        } else {
-            match normalized.as_str() {
-                "pause" => {
-                    let was_paused = paused.swap(true, Ordering::SeqCst);
-                    if !was_paused {
-                        tracing::info!("daemon paused: liquidation initiation suspended");
-                        if let Some(cb) = &on_transition {
-                            cb(true);
-                        }
-                    }
-                    "ok\n".to_string()
-                }
-                "resume" => {
-                    let was_paused = paused.swap(false, Ordering::SeqCst);
-                    if was_paused {
-                        tracing::info!("daemon resumed: liquidation initiation enabled");
-                        if let Some(cb) = &on_transition {
-                            cb(false);
-                        }
-                    }
-                    "ok\n".to_string()
-                }
-                _ => "err:invalid command\n".to_string(),
-            }
-        }
+    let (reader, mut writer) = stream.into_split();
+    let line = read_command_line(reader).await?;
+    let response = match parse_client_request(&line) {
+        Ok(request) => dispatch_client_request(request, &paused, on_transition.as_ref(), operator.as_deref()).await?,
+        Err(error) => error.reply().to_string(),
     };
-
-    write_half
+    writer
         .write_all(response.as_bytes())
         .await
         .context("write control response")?;
-    write_half.shutdown().await.context("shutdown control stream")?;
+    writer.shutdown().await.context("shutdown control stream")?;
     Ok(())
 }
 
