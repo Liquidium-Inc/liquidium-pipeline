@@ -3,10 +3,25 @@ use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use crate::liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation};
 use crate::operator::ReconcileRequest;
 
 use super::ControlCommand;
-use super::protocol::{MAX_COMMAND_LEN, RECONCILE_PREFIX};
+use super::protocol::{MAX_COMMAND_LEN, RECONCILE_PREFIX, SUPPLY_PREFIX};
+
+/// Sends a supply request without interpreting a lost reply as a refused operation.
+pub async fn send_supply(
+    sock_path: &Path,
+    command: &SupplyCommand,
+) -> Result<SupplyOperation, SupplyError> {
+    let body = serde_json::to_string(command).map_err(|e| SupplyError::Invalid(e.to_string()))?;
+    let line = format!("{SUPPLY_PREFIX}{body}\n");
+    if line.len() > MAX_COMMAND_LEN {
+        return Err(SupplyError::Invalid("supply request is too long".into()));
+    }
+    let reply = exchange(sock_path, &line).await.map_err(SupplyError::Unavailable)?;
+    serde_json::from_str(&reply).map_err(|e| SupplyError::Unavailable(format!("unreadable supply reply: {e}")))?
+}
 
 /// Sends one reconcile request to the daemon and returns its report.
 pub async fn send_reconcile(sock_path: &Path, request: &ReconcileRequest) -> Result<String, String> {
