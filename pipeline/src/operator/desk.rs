@@ -9,6 +9,7 @@ use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 use tracing::info;
 
 use crate::finalizers::multi_venue::{MultiVenueFinalizer, derive_outcome, set_meta_v2};
+use crate::liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation, SupplyOperations};
 use crate::{
     finalizers::multi_venue::MultiVenueAdapter,
     liquidation::collateral_payout_utils::CollateralPayoutError,
@@ -26,20 +27,35 @@ pub struct OperatorDesk {
     wal: Arc<dyn WalStore>,
     finalizer: Arc<MultiVenueFinalizer>,
     lock: tokio::sync::Mutex<()>,
+    supply: Option<Arc<SupplyOperations>>,
 }
 
 impl OperatorDesk {
+    pub fn with_supply(mut self, operations: Arc<SupplyOperations>) -> Self {
+        self.supply = Some(operations);
+        self
+    }
     pub fn new(wal: Arc<dyn WalStore>, finalizer: Arc<MultiVenueFinalizer>) -> Self {
         Self {
             wal,
             finalizer,
             lock: tokio::sync::Mutex::new(()),
+            supply: None,
         }
     }
 }
 
 #[async_trait]
 impl OperatorConsole for OperatorDesk {
+    async fn supply(&self, command: SupplyCommand) -> Result<SupplyOperation, SupplyError> {
+        match &self.supply {
+            Some(operations) => operations.command(command).await,
+            None => Err(SupplyError::Unavailable(
+                "supply operations are not configured".into(),
+            )),
+        }
+    }
+
     async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String> {
         // One action at a time, so two operators cannot release one leg twice.
         let _guard = self.lock.lock().await;

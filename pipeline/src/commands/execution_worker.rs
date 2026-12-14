@@ -17,7 +17,7 @@ use crate::{
         liquidation_outcome::LiquidationOutcome, multi_venue::MultiVenueFinalizer,
         profit_calculator::SimpleProfitCalculator,
     },
-    liquidation::intent_recovery::IntentRecovery,
+    liquidation::{intent_recovery::IntentRecovery, supply_service::SupplyOperations},
     persistance::sqlite::SqliteWalStore,
     stage::PipelineStage,
     stages::{
@@ -34,6 +34,7 @@ const EXECUTION_WORKER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const EXECUTION_WORKER_PANIC_DELAY: Duration = Duration::from_secs(1);
 const SETTLEMENT_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const SHARE_WITHDRAW_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
+const SUPPLY_OPERATIONS_TIMEOUT: Duration = Duration::from_secs(90);
 const INTENT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pause between two tries to recover interrupted liquidation calls. The first try runs at start.
 const INTENT_RECOVERY_INTERVAL: Duration = Duration::from_secs(3_600);
@@ -57,6 +58,7 @@ pub(crate) fn spawn_execution_worker(
     wal: Arc<SqliteWalStore>,
     settlement: Arc<RuntimeSettlementWatcher>,
     share_withdrawals: Arc<RuntimeShareWithdrawWatcher>,
+    supply_operations: Arc<SupplyOperations>,
     intent_recovery: Arc<RuntimeIntentRecovery>,
     exporter: Arc<ExportStage>,
     enabled_venues: Vec<String>,
@@ -72,6 +74,7 @@ pub(crate) fn spawn_execution_worker(
             wal,
             settlement,
             share_withdrawals,
+            supply_operations,
             intent_recovery,
             exporter,
             enabled_venues,
@@ -104,6 +107,7 @@ async fn run_execution_worker(
     wal: Arc<SqliteWalStore>,
     settlement: Arc<RuntimeSettlementWatcher>,
     share_withdrawals: Arc<RuntimeShareWithdrawWatcher>,
+    supply_operations: Arc<SupplyOperations>,
     intent_recovery: Arc<RuntimeIntentRecovery>,
     exporter: Arc<ExportStage>,
     enabled_venues: Vec<String>,
@@ -139,6 +143,7 @@ async fn run_execution_worker(
             finalizer.as_ref(),
             settlement.as_ref(),
             share_withdrawals.as_ref(),
+            supply_operations.as_ref(),
             exporter.as_ref(),
             slack_watchdog.as_ref(),
             ui_enabled,
@@ -173,6 +178,7 @@ async fn run_execution_cycle(
     finalizer: &RuntimeFinalizer,
     settlement: &RuntimeSettlementWatcher,
     share_withdrawals: &RuntimeShareWithdrawWatcher,
+    supply_operations: &SupplyOperations,
     exporter: &ExportStage,
     slack_watchdog: Option<&Arc<dyn Watchdog>>,
     ui_enabled: bool,
@@ -184,6 +190,12 @@ async fn run_execution_cycle(
             timeout_ms = SETTLEMENT_STAGE_TIMEOUT.as_millis() as u64,
             "Execution worker settlement sweep timed out"
         ),
+    }
+
+    match timeout(SUPPLY_OPERATIONS_TIMEOUT, supply_operations.tick()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!("Execution worker manual supply step failed: {error}"),
+        Err(_) => error!("Execution worker manual supply step timed out; saved operations remain pending"),
     }
 
     // This step runs before the finalizer. Thus a row whose tokens arrived can swap in the same cycle.
