@@ -9,14 +9,14 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap}
 use super::super::app::{App, BalancesPanel, WithdrawDestination, WithdrawField, WithdrawSource};
 use super::super::withdraw::mexc_deposit_lookup_for_asset;
 use super::super::supply_ui::{SupplyField, SupplyForm};
-use crate::liquidation::supply_service::SupplyAction;
+use crate::liquidation::supply_service::{SupplyAction, SupplyError, SupplyPhase};
 
 pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     if let Some(b) = &app.balances {
         lines.push(Line::from(format!("Updated @ {}", b.at.format("%H:%M:%S"))));
         lines.push(Line::from(
-            "Keys: ↑/↓ select · w withdraw · d deposit · b refresh · Esc close panel",
+            "Keys: ↑/↓ select · w wallet withdraw · d MEXC address · D pool deposit · W pool withdraw · b refresh",
         ));
     } else {
         lines.push(Line::from("No balances yet (press 'b' to refresh)"));
@@ -176,8 +176,9 @@ fn draw_supply_form(f: &mut Frame<'_>, area: Rect, app: &App, form: &SupplyForm)
             "Withdrawal proceeds go to Main after payout fees."
         }),
         Line::from(""),
-        Line::from("↑/↓ select · ←/→ change · Enter edit/save/submit · Esc close/cancel"),
+        Line::from("↑/↓ select · ←/→ change · Enter edit/save/submit · PgUp/PgDn scroll · Esc close/cancel"),
     ]);
+    lines.extend(supply_status_lines(form));
     if form.editing() {
         lines.push(Line::from(
             "Editing amount: Enter saves; Esc restores the previous value.",
@@ -185,6 +186,7 @@ fn draw_supply_form(f: &mut Frame<'_>, area: Rect, app: &App, form: &SupplyForm)
     }
     f.render_widget(
         Paragraph::new(lines)
+            .scroll((form.scroll, 0))
             .block(Block::default().borders(Borders::ALL).title(if deposit {
                 "Pool Deposit"
             } else {
@@ -193,6 +195,41 @@ fn draw_supply_form(f: &mut Frame<'_>, area: Rect, app: &App, form: &SupplyForm)
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+/// Shows the request identity and distinguishes unconfirmed replies from daemon refusals.
+fn supply_status_lines(form: &SupplyForm) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some(id) = form.request_id() {
+        lines.push(Line::from(format!("Operation: {id}")));
+        lines.push(Line::from(
+            "Request fields locked; r refreshes status; Submit retries the same request.",
+        ));
+    }
+    if let Some(reply) = &form.reply {
+        match reply {
+            Ok(operation) => {
+                lines.push(Line::from(format!("Status: {}", operation.status())));
+                match &operation.phase {
+                    SupplyPhase::Completed { receipt } | SupplyPhase::Refunded { receipt } => {
+                        lines.push(Line::from(format!("Receipt: {receipt}")));
+                    }
+                    SupplyPhase::Rejected { reason } | SupplyPhase::NeedsReview { reason, .. } => {
+                        lines.push(Line::from(reason.clone()));
+                    }
+                    _ => {}
+                }
+                if let Some(note) = &operation.note {
+                    lines.push(Line::from(note.clone()));
+                }
+            }
+            Err(error @ (SupplyError::Unavailable(_) | SupplyError::Storage(_))) => {
+                lines.push(Line::from(format!("Reply unconfirmed: {error}")));
+            }
+            Err(error) => lines.push(Line::from(format!("Daemon reply: {error}"))),
+        }
+    }
+    lines
 }
 
 fn supplied_cell(app: &App, asset: &AssetId) -> String {
@@ -233,6 +270,8 @@ fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from("Actions"),
         Line::from("  w  withdraw selected"),
         Line::from("  d  MEXC deposit address"),
+        Line::from("  D  deposit into selected pool"),
+        Line::from("  W  withdraw supplied tokens to Main"),
         Line::from("  Esc  close panel"),
         Line::from(""),
         Line::from("Bridge accounts:"),
