@@ -36,6 +36,10 @@ fn frame_validation_preserves_the_byte_limit_and_requires_a_newline() {
 #[test]
 fn structured_payloads_keep_case_sensitive_ids() {
     assert_eq!(
+        parse_client_request("  supply {\"id\":\"Row-AbC\"} \r\n"),
+        Ok(ClientRequest::Supply("{\"id\":\"Row-AbC\"}"))
+    );
+    assert_eq!(
         parse_client_request("reconcile {\"id\":\"Tx-AbC\"}\n"),
         Ok(ClientRequest::Reconcile("{\"id\":\"Tx-AbC\"}"))
     );
@@ -56,7 +60,39 @@ fn pause_hooks_run_only_for_actual_transitions() {
     assert_eq!(*transitions.lock().unwrap(), vec![true, false]);
 }
 
+#[tokio::test]
+async fn rejected_frames_do_not_change_state_or_reach_the_operator() {
+    let paused = Arc::new(AtomicBool::new(false));
+    let console = Arc::new(RecordingConsole::default());
+    let oversized = format!("supply {}\n", "x".repeat(MAX_COMMAND_LEN));
+    for request in ["pause", oversized.as_str()] {
+        assert_eq!(
+            socket_reply(request.as_bytes(), paused.clone(), Some(console.clone())).await,
+            "err:invalid command\n"
+        );
+    }
+    assert!(!paused.load(Ordering::SeqCst));
+    assert!(console.supply_ids.lock().unwrap().is_empty());
+}
 
+#[tokio::test]
+async fn supply_replies_remain_typed_json_and_preserve_ids() {
+    let console = Arc::new(RecordingConsole::default());
+    let command = SupplyCommand::Status {
+        id: "Case-Sensitive-ID".into(),
+    };
+    let request = format!("{SUPPLY_PREFIX}{}\n", serde_json::to_string(&command).unwrap());
+    let reply = socket_reply(
+        request.as_bytes(),
+        Arc::new(AtomicBool::new(false)),
+        Some(console.clone()),
+    )
+    .await;
+    let decoded: Result<SupplyOperation, SupplyError> = serde_json::from_str(&reply).unwrap();
+    assert!(matches!(decoded, Err(SupplyError::NotFound)));
+    assert_eq!(reply.matches('\n').count(), 1);
+    assert_eq!(*console.supply_ids.lock().unwrap(), vec!["Case-Sensitive-ID"]);
+}
 
 #[tokio::test]
 async fn reconcile_replies_keep_the_report_and_final_text_status() {
@@ -69,9 +105,21 @@ async fn reconcile_replies_keep_the_report_and_final_text_status() {
     let reply = socket_reply(
         line.as_bytes(),
         Arc::new(AtomicBool::new(false)),
-        Some(Arc::new(RecordingConsole)),
+        Some(Arc::new(RecordingConsole::default())),
     )
     .await;
     assert_eq!(reply, "row Row-AbC: ready\nok\n");
 }
 
+#[tokio::test]
+async fn supply_json_is_validated_before_the_operator_is_required() {
+    assert!(matches!(
+        run_supply_request(None, "invalid JSON").await,
+        Err(SupplyError::Invalid(_))
+    ));
+    let payload = serde_json::to_string(&SupplyCommand::Status { id: "id".into() }).unwrap();
+    assert!(matches!(
+        run_supply_request(None, &payload).await,
+        Err(SupplyError::Unavailable(_))
+    ));
+}
