@@ -627,6 +627,7 @@ pub(super) async fn handle_key(
             }
         }
         (KeyCode::Char('b'), KeyModifiers::NONE) => {
+            super::snapshots::refresh_supplies(app, ctx.clone(), ui_tx);
             let ui_tx = ui_tx.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {

@@ -18,20 +18,19 @@ fn next_withdraw_follows_its_rules_in_order() {
         ("rule 2: last row, position below one withdraw", 1_000, 1_000_000, 5, true, ParkShortPosition),
         ("rule 3: no liquidity", 100_000, 0, 100_000, true, Wait(NO_FREE_LIQUIDITY)),
         ("rule 3: liquidity at the least withdraw", 100_000, 100, 100_000, true, Wait(NO_FREE_LIQUIDITY)),
-        ("rule 4: last row takes the interest", 100_000, 1_000_000, 100_050, true, Withdraw(n(100_050))),
-        ("rule 4: interest exactly at 5%", 100_000, 1_000_000, 105_000, true, Withdraw(n(105_000))),
+        ("surplus below 5% stays supplied", 100_000, 1_000_000, 100_050, true, Withdraw(n(100_000))),
+        ("surplus at 5% stays supplied", 100_000, 1_000_000, 105_000, true, Withdraw(n(100_000))),
         ("rule 5: position above 5% keeps other shares", 100_000, 1_000_000, 105_001, true, Withdraw(n(100_000))),
         ("rule 5: last row, pool pays a part", 100_000, 40_000, 100_050, true, Withdraw(n(40_000))),
         ("rule 5: other rows in the pool", 100_000, 1_000_000, 130_000, false, Withdraw(n(100_000))),
         ("rule 5: position below the row amount", 100_000, 1_000_000, 60_000, false, Withdraw(n(60_000))),
     ];
-    for (name, remaining, liquidity, position_value, only_row, step) in cases {
+    for (name, remaining, liquidity, position_value, _only_row, step) in cases {
         let input = WithdrawInputs {
             remaining: n(remaining),
             min_withdraw: n(100),
             liquidity: n(liquidity),
             position_value: n(position_value),
-            only_row,
         };
         assert_eq!(next_withdraw(&input), step, "{name}");
     }

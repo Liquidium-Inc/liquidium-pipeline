@@ -1,3 +1,5 @@
+use candid::Nat;
+use liquidium_pipeline_core::tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -20,6 +22,22 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     if let Some(err) = &app.balances_error {
         lines.push(Line::from(Span::styled(
             format!("Balances error: {}", err),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    if app.supplies_loading {
+        lines.push(Line::from("Supplies: refreshing…"));
+    }
+    if let Some(snapshot) = &app.supplies {
+        lines.push(Line::from(format!(
+            "Supplies updated @ {}",
+            snapshot.at.format("%H:%M:%S")
+        )));
+    }
+    if let Some(error) = &app.supplies_error {
+        lines.push(Line::from(Span::styled(
+            format!("Supplies error: {error}"),
             Style::default().fg(Color::Red),
         )));
     }
@@ -49,6 +67,7 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         Cell::new("Trader"),
         Cell::new("Recovery"),
         Cell::new("Bridge"),
+        Cell::new("Supplied"),
     ])
     .style(Style::default().add_modifier(Modifier::BOLD));
 
@@ -60,6 +79,7 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
             Cell::new(r.trader.clone()),
             Cell::new(r.recovery.clone()),
             Cell::new(r.bridge.clone()),
+            Cell::new(supplied_cell(app, &r.asset)),
         ]);
         if idx == app.balances_selected {
             row = row.style(Style::default().bg(Color::DarkGray));
@@ -71,10 +91,11 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         rows,
         [
             Constraint::Length(16),
-            Constraint::Percentage(21),
-            Constraint::Percentage(21),
-            Constraint::Percentage(21),
-            Constraint::Percentage(21),
+            Constraint::Percentage(17),
+            Constraint::Percentage(17),
+            Constraint::Percentage(17),
+            Constraint::Percentage(17),
+            Constraint::Percentage(17),
         ],
     )
     .header(header)
@@ -93,6 +114,39 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     {
         draw_withdraw_destination_popup(f, area, app);
     }
+}
+
+fn supplied_cell(app: &App, asset: &AssetId) -> String {
+    if !asset.chain.eq_ignore_ascii_case("icp") {
+        return "-".to_string();
+    }
+    let Some(snapshot) = &app.supplies else {
+        return if app.supplies_loading {
+            "loading…"
+        } else if app.supplies_error.is_some() {
+            "error"
+        } else {
+            "-"
+        }
+        .to_string();
+    };
+    let mut total = None;
+    for entry in snapshot.positions.iter().filter(|entry| entry.asset == *asset) {
+        let Ok(amount) = &entry.supplied else {
+            return "error".to_string();
+        };
+        let sum = total.get_or_insert_with(|| {
+            ChainTokenAmount::from_raw(
+                amount.token.clone(),
+                Nat::from(0u8),
+            )
+        });
+        sum.value += amount.value.clone();
+    }
+    total
+        .as_ref()
+        .map(super::super::format::format_chain_balance)
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -117,6 +171,27 @@ fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
             "Selected: {}:{}",
             selected.asset.chain, selected.asset.symbol
         )));
+        if let Some(snapshot) = &app.supplies {
+            let entries = snapshot.positions.iter().filter(|entry| entry.asset == selected.asset);
+            for entry in entries {
+                lines.push(Line::from(format!(
+                    "Pool: {}{}",
+                    entry.pool.principal,
+                    if entry.pool.frozen { " (frozen)" } else { "" }
+                )));
+                lines.push(Line::from(format!(
+                    "Profile: {}",
+                    snapshot
+                        .profile
+                        .map(|p| p.to_text())
+                        .unwrap_or_else(|| "not registered".to_string())
+                )));
+                let amount = entry.supplied.as_ref()
+                    .map(ChainTokenAmount::formatted)
+                    .unwrap_or_else(|error| format!("error: {error}"));
+                lines.push(Line::from(format!("Supplied: {amount}")));
+            }
+        }
         lines.push(Line::from("Liquidator deposit address:"));
         if selected.asset.chain.eq_ignore_ascii_case("icp") {
             lines.push(Line::from(format!("  ICP: {}", app.config.liquidator_principal)));
@@ -466,3 +541,7 @@ fn truncate_middle(s: &str, max: usize) -> String {
         .collect();
     format!("{head}…{tail}")
 }
+
+#[cfg(test)]
+#[path = "../tests/supply_snapshots.rs"]
+mod supply_tests;
