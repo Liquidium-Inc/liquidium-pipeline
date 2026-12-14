@@ -550,3 +550,45 @@ async fn a_row_that_waits_leaves_the_pool_to_the_next_row() {
         Some(OpenWithdraw::Accepted { .. })
     ));
 }
+
+#[tokio::test]
+async fn manual_withdrawals_refuse_reserved_shares_but_deposits_can_add_supply() {
+    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
+    assert!(fixture.wal.liquidation_supply_busy(pool(), false).unwrap());
+    assert!(!fixture.wal.liquidation_supply_busy(pool(), true).unwrap());
+    with_accepted_withdraw(&fixture, 10).await;
+    assert!(fixture.wal.liquidation_supply_busy(pool(), true).unwrap());
+}
+
+#[tokio::test]
+async fn parked_liquidation_shares_remain_reserved_for_manual_withdrawals() {
+    let mut row = held_record("7", SEIZED, 100, true);
+    row.status = ResultStatus::OperatorRequired;
+    let fixture = Fixture::with_rows(vec![row]).await;
+    assert!(fixture.wal.liquidation_supply_busy(pool(), false).unwrap());
+}
+
+#[tokio::test]
+async fn a_manual_supply_operation_keeps_the_automatic_withdrawal_waiting() {
+    use crate::liquidation::supply_service::{SupplyAction, SupplyRequest, SupplyWallet};
+    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
+    fixture
+        .wal
+        .insert_supply_operation(
+            SupplyRequest {
+                id: uuid::Uuid::new_v4().to_string(),
+                pool: pool(),
+                action: SupplyAction::Deposit {
+                    source: SupplyWallet::Main,
+                },
+                amount: "1".into(),
+            },
+            liquidator(),
+            Principal::anonymous(),
+            "http://localhost:8000".into(),
+        )
+        .unwrap();
+    fixture.tick(MockSharePositions::new()).await;
+    assert!(fixture.holding("7").await.open.is_none());
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
+}
