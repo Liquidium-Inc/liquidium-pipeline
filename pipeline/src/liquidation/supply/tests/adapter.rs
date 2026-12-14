@@ -1,0 +1,45 @@
+use super::*;
+use candid::{Decode, Encode};
+use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
+use liquidium_pipeline_core::types::protocol_types::{LendingPoolError, LendingSupplyPool};
+
+#[tokio::test]
+async fn deposit_credit_checks_decode_the_pool_error_and_never_send_a_transfer() {
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_update::<Result<(), LendingPoolError>>()
+        .times(1)
+        .returning(|_, method, arg| {
+            assert_eq!(method, "check_subaccount");
+            assert_eq!(Decode!(&arg, Vec<u8>).unwrap(), vec![3; 32]);
+            Ok(Err(LendingPoolError::AmountBelowLedgerFee {
+                ledger_fee: Nat::from(10u8),
+            }))
+        });
+    assert!(
+        crate::liquidation::supply_adapter::check_deposit(&agent, pool(), vec![3; 32])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn registered_pools_are_discovered_without_registering_a_profile() {
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_query::<Vec<LendingSupplyPool>>()
+        .times(1)
+        .returning(|_, method, args| {
+            assert_eq!(method, "list_pools");
+            assert_eq!(args, Encode!().unwrap());
+            Ok(vec![LendingSupplyPool {
+                principal: pool(),
+                asset_type: AssetType::CkAsset(Principal::from_slice(&[7])),
+                frozen: false,
+            }])
+        });
+    let pools = crate::liquidation::supply_adapter::list_supply_pools(&agent, pool())
+        .await
+        .unwrap();
+    assert_eq!(pools[0].principal, pool());
+}
