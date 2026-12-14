@@ -178,6 +178,10 @@ impl SqliteWalStore {
 
 #[async_trait]
 impl WalStore for SqliteWalStore {
+    async fn manual_supply_busy(&self, pool: candid::Principal) -> anyhow::Result<bool> {
+        self.supply_pool_busy(pool)
+    }
+
     async fn get_pending(&self, limit: usize) -> Result<Vec<LiqResultRecord>> {
         self.ensure_writable()?;
         let mut conn = self.get_conn()?;
@@ -504,6 +508,13 @@ pub fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
             PRIMARY KEY (liq_id)
         );
         CREATE INDEX IF NOT EXISTS idx_liq_status ON liquidation_results(status);
+        CREATE TABLE IF NOT EXISTS supply_operations (
+            operation_id TEXT PRIMARY KEY NOT NULL,
+            pool TEXT NOT NULL,
+            active INTEGER NOT NULL,
+            state_json TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_active_pool ON supply_operations(pool) WHERE active = 1;
 
     "#,
     )?;
