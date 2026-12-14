@@ -11,9 +11,10 @@
 //!   `/run` or `/tmp`.
 //!
 //! Protocol:
-//! - Client sends one newline-terminated request (`pause\n`, `resume\n`, or `reconcile <json>\n`).
-//! - Successful replies end with `ok\n`. Reconcile sends its report lines before `ok\n`.
-//! - Failed requests return `err:<reason>\n`.
+//! - Client sends one newline-terminated request: `pause`, `resume`, `reconcile <json>`, or `supply <json>`.
+//! - Pause, resume, and reconcile replies end in `ok\n` or `err:<reason>\n`.
+//!   Reconcile sends its report lines before `ok\n`.
+//! - Supply returns a JSON result followed by a newline.
 //! - Connection is closed after the reply.
 
 use std::io::ErrorKind;
@@ -27,6 +28,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::sleep;
 
+use crate::liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation};
 use crate::operator::{OperatorConsole, ReconcileRequest};
 
 #[path = "control_plane/client.rs"]
@@ -38,7 +40,7 @@ mod protocol;
 #[path = "control_plane/socket.rs"]
 mod socket;
 
-pub use client::{send_control_command, send_reconcile};
+pub use client::{send_control_command, send_reconcile, send_supply};
 pub use daemon::{DaemonInstanceLock, acquire_daemon_instance};
 use protocol::{ClientRequest, parse_client_request, read_command_line};
 pub use socket::{bind_control_listener, default_sock_path};
@@ -176,6 +178,17 @@ fn apply_control_command(command: ControlCommand, paused: &AtomicBool, on_transi
     }
 }
 
+/// Decodes and forwards one supply request, preserving typed errors in its reply.
+async fn run_supply_request(
+    operator: Option<&dyn OperatorConsole>,
+    payload: &str,
+) -> Result<SupplyOperation, SupplyError> {
+    let command =
+        serde_json::from_str::<SupplyCommand>(payload).map_err(|error| SupplyError::Invalid(error.to_string()))?;
+    let operator = operator.ok_or_else(|| SupplyError::Unavailable("daemon has no supply service".into()))?;
+    operator.supply(command).await
+}
+
 /// Routes a validated request to its handler and encodes that command's reply.
 async fn dispatch_client_request(
     request: ClientRequest<'_>,
@@ -189,7 +202,10 @@ async fn dispatch_client_request(
             Ok("ok\n".to_string())
         }
         ClientRequest::Reconcile(payload) => Ok(reconcile_reply(operator, payload).await),
-
+        ClientRequest::Supply(payload) => {
+            let result = run_supply_request(operator, payload).await;
+            Ok(format!("{}\n", serde_json::to_string(&result)?))
+        }
     }
 }
 
