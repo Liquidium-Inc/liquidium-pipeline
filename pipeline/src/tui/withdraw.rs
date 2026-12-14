@@ -57,13 +57,8 @@ fn request_mexc_deposit_address(
     asset: AssetId,
     mexc_asset: String,
     network: String,
-    force: bool,
-    log: bool,
 ) {
     let same_asset = app.deposit.asset.as_ref() == Some(&asset) && app.deposit.network.as_deref() == Some(&network);
-    if !force && same_asset && app.deposit.last.is_some() {
-        return;
-    }
     if app.deposit.in_flight && same_asset {
         return;
     }
@@ -80,15 +75,13 @@ fn request_mexc_deposit_address(
     app.deposit.asset = Some(asset.clone());
     app.deposit.network = Some(network.clone());
 
-    if log {
-        if asset.symbol.eq_ignore_ascii_case(&mexc_asset) {
-            app.push_log(format!("deposit: fetching {} on {}", asset.symbol, network));
-        } else {
-            app.push_log(format!(
-                "deposit: fetching {} via {} on {}",
-                asset.symbol, mexc_asset, network
-            ));
-        }
+    if asset.symbol.eq_ignore_ascii_case(&mexc_asset) {
+        app.push_log(format!("deposit: fetching {} on {}", asset.symbol, network));
+    } else {
+        app.push_log(format!(
+            "deposit: fetching {} via {} on {}",
+            asset.symbol, mexc_asset, network
+        ));
     }
 
     let ui_tx = ui_tx.clone();
@@ -124,24 +117,17 @@ pub(super) fn apply_deposit_reply(app: &mut App, request: u64, result: Result<De
     app.deposit.last = Some(result);
 }
 
-pub(super) fn ensure_withdraw_deposit_address(app: &mut App, ui_tx: &mpsc::UnboundedSender<UiEvent>) {
-    let Some(asset) = app.withdraw_assets.get(app.withdraw.asset_idx).cloned() else {
-        return;
-    };
-    let (mexc_asset, network) = mexc_deposit_lookup_for_asset(&asset);
-    request_mexc_deposit_address(app, ui_tx, asset, mexc_asset, network, false, false);
-}
-
 pub(super) fn refresh_withdraw_deposit_address(app: &mut App, ui_tx: &mpsc::UnboundedSender<UiEvent>) {
     let Some(asset) = app.withdraw_assets.get(app.withdraw.asset_idx).cloned() else {
         app.push_log("deposit: no withdraw asset selected");
         return;
     };
     let (mexc_asset, network) = mexc_deposit_lookup_for_asset(&asset);
-    request_mexc_deposit_address(app, ui_tx, asset, mexc_asset, network, true, true);
+    request_mexc_deposit_address(app, ui_tx, asset, mexc_asset, network);
 }
 
-pub(super) fn open_withdraw_panel(app: &mut App, ui_tx: &mpsc::UnboundedSender<UiEvent>) {
+/// Opens the transfer form without requesting an exchange deposit address.
+pub(super) fn open_withdraw_panel(app: &mut App) {
     if let Some(balances) = &app.balances
         && let Some(selected) = balances.rows.get(app.balances_selected)
         && let Some(idx) = app.withdraw_assets.iter().position(|a| a == &selected.asset)
@@ -158,7 +144,6 @@ pub(super) fn open_withdraw_panel(app: &mut App, ui_tx: &mpsc::UnboundedSender<U
 
     app.balances_panel = BalancesPanel::Withdraw;
     app.push_log("withdraw: opened");
-    ensure_withdraw_deposit_address(app, ui_tx);
 }
 
 pub(super) fn open_deposit_panel(app: &mut App, ui_tx: &mpsc::UnboundedSender<UiEvent>) {
@@ -175,7 +160,7 @@ pub(super) fn open_deposit_panel(app: &mut App, ui_tx: &mpsc::UnboundedSender<Ui
     let (mexc_asset, network) = mexc_deposit_lookup_for_asset(&asset);
 
     app.balances_panel = BalancesPanel::Deposit;
-    request_mexc_deposit_address(app, ui_tx, asset, mexc_asset, network, true, true);
+    request_mexc_deposit_address(app, ui_tx, asset, mexc_asset, network);
 }
 
 /// Maps supplied-pool transfers onto the existing form and refuses pool-to-wallet routes other than Main.

@@ -3,7 +3,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
+use ratatui::widgets::{Clear, Paragraph, Tabs};
 
 use crate::commands::liquidation_loop::LoopControl;
 
@@ -38,11 +38,12 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
 
     let line = Line::from(vec![
-        Span::styled("Liquidium TUI", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled("Liquidium TUI", super::table_header_style()),
         Span::raw("  |  engine="),
         status,
-        Span::raw(
-            "  |  keys: r pause/resume · c config · b balances · p profits · e executions · w withdraw · d deposit/refresh · tab switch · q quit",
+        Span::styled(
+            "  |  Tab views · r pause/resume · q quit",
+            Style::default().fg(Color::DarkGray),
         ),
     ]);
 
@@ -55,8 +56,10 @@ fn draw_tabs(f: &mut Frame<'_>, area: Rect, app: &App) {
     let idx = Tab::all().iter().position(|t| *t == app.tab).unwrap_or(0);
     let tabs = Tabs::new(titles)
         .select(idx)
-        .block(Block::default().borders(Borders::ALL).title("Views"))
-        .highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+        .block(super::panel_block("Views"))
+        .style(Style::default().fg(Color::Gray))
+        .divider(Span::styled(" │ ", Style::default().fg(Color::DarkGray)))
+        .highlight_style(super::selection_style().fg(Color::Cyan));
 
     f.render_widget(tabs, area);
 }

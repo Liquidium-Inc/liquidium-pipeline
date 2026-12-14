@@ -1,90 +1,158 @@
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::super::app::{App, ConfigSummary, ShareProfileStatus};
 
 pub(super) fn draw_configuration(f: &mut Frame<'_>, area: Rect, app: &App) {
-    let buy_bad_debt = if app.config.buy_bad_debt {
-        Span::styled("true", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
-    } else {
-        Span::styled("false", Style::default().fg(Color::Green))
-    };
-
-    let mut lines = vec![
-        Line::from(format!("Control socket: {}", app.config.control_socket)),
-        Line::from(app.config.log_source.clone()),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("Venues: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(app.config.enabled_swap_venues.clone()),
-            Span::raw(" · "),
-            Span::styled("DEX/CEX: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!(
-                "{}/{} bps",
-                app.config.max_dex_slippage_bps, app.config.max_cex_slippage_bps
-            )),
-            Span::raw(" · "),
-            Span::styled("Bad Debt: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!("{} bps", app.config.bad_debt_collateral_slippage_bps)),
-        ]),
-        Line::from(vec![
-            Span::styled("BUY_BAD_DEBT: ", Style::default().add_modifier(Modifier::BOLD)),
-            buy_bad_debt,
-        ]),
-        share_payout_line(&app.config, None),
-        Line::from(vec![
-            Span::styled("LOW_BALANCE_THRESHOLDS: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(if app.config.low_balance_thresholds.trim().is_empty() {
-                "unset (token defaults)".to_string()
+    let config = &app.config;
+    let mut monitoring = vec![
+        configuration_field(
+            "Low balances",
+            if config.low_balance_thresholds.trim().is_empty() {
+                "Token defaults".to_string()
             } else {
-                app.config.low_balance_thresholds.clone()
-            }),
-        ]),
-        Line::from("  Token units; omitted symbols use defaults. Requires SLACK_WEBHOOK_URL."),
-        Line::from("  Example: ckETH=0.01,ETH=0.02"),
+                config.low_balance_thresholds.clone()
+            },
+        ),
+        Line::from(Span::styled(
+            "Token units · omitted symbols use defaults",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::styled(
+            "Alerts require SLACK_WEBHOOK_URL",
+            Style::default().fg(Color::DarkGray),
+        )),
         Line::from(""),
-        Line::from(format!("Network: {}", app.config.ic_url)),
-        Line::from(format!("LENDING_CANISTER: {}", app.config.lending_canister)),
-        Line::from(format!("ICPSWAP_FACTORY_CANISTER: {}", app.config.icpswap_factory)),
-        Line::from(format!("Liquidator principal: {}", app.config.liquidator_principal)),
-        Line::from(format!("Trader principal: {}", app.config.trader_principal)),
-        Line::from(format!("Liquidator EVM: {}", app.config.evm_address)),
-        Line::from(format!("Liquidator SOL: {}", app.config.solana_address)),
-        Line::from(format!("Bridge EVM: {}", app.config.bridge_evm_address)),
-        Line::from(format!("Bridge SOL: {}", app.config.bridge_solana_address)),
-        Line::from(format!("Bridge ICP owner: {}", app.config.bridge_ic_owner_principal)),
-        Line::from(format!("Bridge BTC: {}", app.config.bridge_btc_address)),
-        Line::from(format!(
-            "Execution WAL: {}",
-            truncate_start(&app.config.db_path, area.width.saturating_sub(6) as usize)
-        )),
-        Line::from(format!(
-            "Export: {}",
-            truncate_start(&app.config.export_path, area.width.saturating_sub(10) as usize)
-        )),
+        configuration_field(
+            "Opportunity filter",
+            if config.opportunity_filter.is_empty() {
+                "None"
+            } else {
+                "Configured"
+            },
+        ),
     ];
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Opportunity filter:",
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    if app.config.opportunity_filter.is_empty() {
-        lines.push(Line::from("  none"));
-    } else {
-        for principal in &app.config.opportunity_filter {
-            lines.push(Line::from(format!("  - {}", principal)));
+    monitoring.extend(config.opportunity_filter.iter().cloned().map(Line::from));
+    let sections = [
+        (" Trading ", trading_lines(config, None)),
+        (
+            " Network ",
+            vec![
+                configuration_field("IC endpoint", config.ic_url.clone()),
+                configuration_field("Lending canister", config.lending_canister.clone()),
+                configuration_field("ICPSwap factory", config.icpswap_factory.clone()),
+            ],
+        ),
+        (
+            " Wallet accounts ",
+            vec![
+                configuration_field("Liquidator ICP", config.liquidator_principal.clone()),
+                configuration_field("Trader ICP", config.trader_principal.clone()),
+                configuration_field("Liquidator EVM", config.evm_address.clone()),
+                configuration_field("Liquidator Solana", config.solana_address.clone()),
+            ],
+        ),
+        (
+            " Bridge accounts ",
+            vec![
+                configuration_field("EVM", config.bridge_evm_address.clone()),
+                configuration_field("Solana", config.bridge_solana_address.clone()),
+                configuration_field("ICP owner", config.bridge_ic_owner_principal.clone()),
+                configuration_field("Bitcoin", config.bridge_btc_address.clone()),
+            ],
+        ),
+        (
+            " Runtime & storage ",
+            vec![
+                configuration_field("Control socket", config.control_socket.clone()),
+                Line::from(config.log_source.clone()),
+                configuration_field("Execution WAL", config.db_path.clone()),
+                configuration_field("Export", config.export_path.clone()),
+            ],
+        ),
+        (" Monitoring & filters ", monitoring),
+    ];
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+    // Gives each row room for its wrapped values before sharing any remaining height.
+    let heights: Vec<u16> = sections
+        .chunks(2)
+        .map(|row| {
+            row.iter()
+                .zip(columns.iter())
+                .map(|((_, lines), column)| {
+                    let width = usize::from(column.width.saturating_sub(2)).max(1);
+                    lines
+                        .iter()
+                        .map(|line| line.width().max(1).div_ceil(width))
+                        .sum::<usize>() as u16
+                        + 2
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let total = heights.iter().map(|height| u32::from(*height)).sum::<u32>().max(1);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(
+            heights
+                .iter()
+                .map(|height| Constraint::Ratio(u32::from(*height), total))
+                .collect::<Vec<_>>(),
+        )
+        .split(area);
+    for (row, entries) in rows.iter().zip(sections.chunks(2)) {
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(*row);
+        for (column, (title, lines)) in columns.iter().zip(entries) {
+            f.render_widget(
+                Paragraph::new(lines.clone())
+                    .block(super::panel_block(*title))
+                    .wrap(Wrap { trim: false }),
+                *column,
+            );
         }
     }
+}
 
-    let w = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("Configuration"))
-        .wrap(Wrap { trim: false });
-    f.render_widget(w, area);
+/// Aligns a muted field label with its full value, including addresses and paths.
+pub(super) fn configuration_field(label: &str, value: impl Into<String>) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<18}"), Style::default().fg(Color::DarkGray)),
+        Span::raw(value.into()),
+    ])
+}
+
+/// Returns trading limits and colored settings for both configuration views.
+pub(super) fn trading_lines(config: &ConfigSummary, max_profile_width: Option<usize>) -> Vec<Line<'static>> {
+    vec![
+        configuration_field("Venues", config.enabled_swap_venues.clone()),
+        configuration_field("DEX slippage", format!("{} bps", config.max_dex_slippage_bps)),
+        configuration_field("CEX slippage", format!("{} bps", config.max_cex_slippage_bps)),
+        configuration_field(
+            "Bad debt slippage",
+            format!("{} bps", config.bad_debt_collateral_slippage_bps),
+        ),
+        Line::from(vec![
+            Span::styled(format!("{:<18}", "Buy bad debt"), Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                if config.buy_bad_debt { "enabled" } else { "disabled" },
+                Style::default()
+                    .fg(if config.buy_bad_debt { Color::Red } else { Color::Green })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        share_payout_line(config, max_profile_width),
+    ]
 }
 
 /// The least width that a shortened profile principal keeps, so a narrow panel still shows a part of it.
@@ -174,5 +242,21 @@ mod tests {
         let shown = profile_in_narrow_panel(ShareProfileStatus::Available(profile));
 
         assert_eq!(shown, format!("…{}", &text[text.len() - (MIN_PROFILE_WIDTH - 1)..]));
+    }
+
+    #[test]
+    fn grouped_configuration_keeps_runtime_paths_and_filters_visible() {
+        let mut app = test_app();
+        app.config.opportunity_filter = vec!["filter-canister".into()];
+        app.config.low_balance_thresholds = "ckETH=0.01,ETH=0.02".into();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 45)).unwrap();
+        terminal.draw(|frame| super::draw_configuration(frame, frame.size(), &app)).unwrap();
+        let text: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+        for title in ["Trading", "Network", "Wallet accounts", "Bridge accounts", "Runtime & storage", "Monitoring & filters"] {
+            assert!(text.contains(title), "missing section: {title}");
+        }
+        for value in [&app.config.db_path, &app.config.export_path, &app.config.control_socket, &app.config.low_balance_thresholds, &app.config.opportunity_filter[0]] {
+            assert!(text.contains(value), "missing configuration value: {value}");
+        }
     }
 }

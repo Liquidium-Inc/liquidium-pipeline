@@ -2,7 +2,7 @@
 use super::*;
 use crate::liquidation::supply_service::{SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet};
 use crate::tui::{
-    app::{SuppliesSnapshot, SupplyBalance, SupplyQueryError, Tab, test_app},
+    app::{SuppliesSnapshot, SupplyBalance, SupplyDepositAddress, SupplyQueryError, Tab, test_app},
     input,
 };
 use candid::{Nat, Principal};
@@ -38,6 +38,7 @@ fn app() -> App {
                 frozen: false,
             },
             supplied: Ok(ChainTokenAmount::from_raw(token, Nat::from(100_000_000u64))),
+            deposit_address: SupplyDepositAddress::ProfileMissing,
         }],
     });
     app
@@ -209,4 +210,14 @@ fn a_restart_reuses_the_matching_accounts_active_request() {
             .id,
         request.id
     );
+}
+
+#[test]
+fn opening_a_transfer_does_not_start_an_exchange_address_lookup() {
+    let mut app = app();
+    let request = app.deposit.request;
+    open_withdraw_panel(&mut app);
+    assert!(matches!(app.balances_panel, BalancesPanel::Withdraw));
+    assert!(!app.deposit.in_flight);
+    assert_eq!(app.deposit.request, request);
 }

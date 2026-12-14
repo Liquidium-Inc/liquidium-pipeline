@@ -1,7 +1,7 @@
 //! Checks independent supply refreshes and partial pool failures.
 use super::*;
 use crate::tui::app::{
-    BalanceRowData, BalancesSnapshot, SuppliesSnapshot, SupplyBalance, SupplyQueryError, SupplySnapshotError, Tab,
+    BalanceRowData, BalancesSnapshot, SuppliesSnapshot, SupplyBalance, SupplyDepositAddress, SupplyQueryError, SupplySnapshotError, Tab,
     test_app,
 };
 use candid::{Nat, Principal};
@@ -25,6 +25,7 @@ fn position(ledger: u8, symbol: &str) -> SupplyBalance {
             frozen: false,
         },
         supplied: Ok(ChainTokenAmount::from_raw(token, Nat::from(100_000_000u64))),
+        deposit_address: SupplyDepositAddress::ProfileMissing,
     }
 }
 
@@ -34,6 +35,28 @@ fn snapshot(positions: Vec<SupplyBalance>) -> SuppliesSnapshot {
         positions,
         at: chrono::Local::now(),
     }
+}
+
+fn address_app() -> App {
+    let mut app = test_app();
+    let mut entry = position(1, "ckBTC");
+    entry.deposit_address = SupplyDepositAddress::Available(icrc_ledger_types::icrc1::account::Account {
+        owner: entry.pool.principal,
+        subaccount: Some([9; 32]),
+    });
+    app.balances = Some(BalancesSnapshot {
+        at: chrono::Local::now(),
+        rows: vec![BalanceRowData {
+            asset: entry.asset.clone(),
+            main: "1.5".into(),
+            trader: "0".into(),
+            recovery: "0".into(),
+            bridge: "0".into(),
+        }],
+    });
+    app.withdraw_assets = vec![entry.asset.clone()];
+    app.apply_supplies(Ok(snapshot(vec![entry])));
+    app
 }
 
 #[test]
@@ -101,12 +124,20 @@ fn one_pool_error_does_not_hide_another_assets_supply_or_a_successful_position()
 #[test]
 fn pool_actions_render_in_the_existing_source_and_destination_form() {
     let mut app = test_app();
-    let position = position(1, "ckBTC");
+    let mut position = position(1, "ckBTC");
     let pool = position.pool.principal;
+    let account = icrc_ledger_types::icrc1::account::Account {
+        owner: pool,
+        subaccount: Some([9; 32]),
+    };
+    position.deposit_address = SupplyDepositAddress::Available(account);
     app.withdraw_assets = vec![position.asset.clone()];
     app.apply_supplies(Ok(snapshot(vec![position])));
     app.withdraw.source = WithdrawSource::Supplied(pool);
     app.withdraw.destination = WithdrawDestination::Main;
+    app.deposit.asset = app.withdraw_assets.first().cloned();
+    app.deposit.network = Some("ICP".into());
+    app.deposit.last = Some(Err("InvalidAccessKey".into()));
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     terminal.draw(|frame| draw_withdraw(frame, frame.size(), &app)).unwrap();
     let text: String = terminal
@@ -119,8 +150,131 @@ fn pool_actions_render_in_the_existing_source_and_destination_form() {
     assert!(text.contains("Source"));
     assert!(text.contains("Destination"));
     assert!(text.contains("supplied ("));
-    assert!(text.contains("Supplied → Main withdraws."));
+    assert!(!text.contains("Help"));
+    assert!(!text.contains("MEXC deposit address:"));
+    assert!(!text.contains("InvalidAccessKey"));
     assert!(!text.contains("D deposit"));
     assert!(!text.contains("W withdraw"));
     assert!(!text.contains("n new"));
+}
+
+#[test]
+fn a_failed_address_lookup_keeps_the_supplied_balance_visible() {
+    let mut app = test_app();
+    let mut entry = position(1, "ckBTC");
+    entry.deposit_address = SupplyDepositAddress::Failed(SupplyQueryError::Timeout);
+    let asset = entry.asset.clone();
+    let mut lines = Vec::new();
+    append_pool_deposit_address(&mut lines, &entry);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.to_string().contains("Address unavailable:"))
+    );
+    app.apply_supplies(Ok(snapshot(vec![entry])));
+    assert_eq!(supplied_cell(&app, &asset), "1.000000");
+}
+
+#[test]
+fn an_unregistered_profile_does_not_show_a_default_pool_account() {
+    let entry = position(1, "ckBTC");
+    let mut lines = Vec::new();
+    append_pool_deposit_address(&mut lines, &entry);
+    assert!(lines.iter().any(|line| line.to_string().contains("Register a profile")));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.to_string().contains(&entry.pool.principal.to_text()))
+    );
+}
+
+#[test]
+fn native_icp_also_shows_the_legacy_account_id_for_the_deposit_subaccount() {
+    let mut entry = position(1, "ICP");
+    entry.asset.address = crate::utils::ICP_LEDGER_PRINCIPAL.into();
+    let account = icrc_ledger_types::icrc1::account::Account {
+        owner: entry.pool.principal,
+        subaccount: Some([9; 32]),
+    };
+    entry.deposit_address = SupplyDepositAddress::Available(account);
+    let expected =
+        ic_ledger_types::AccountIdentifier::new(&account.owner, &ic_ledger_types::Subaccount([9; 32])).to_hex();
+    let mut lines = Vec::new();
+    append_pool_deposit_address(&mut lines, &entry);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.to_string() == format!("ICP account ID: {expected}"))
+    );
+}
+
+#[test]
+fn deposit_addresses_use_one_full_width_panel_and_keep_the_complete_address() {
+    let app = address_app();
+    let lines = balance_address_lines(&app);
+    let address = match &app.supplies.as_ref().unwrap().positions[0].deposit_address {
+        SupplyDepositAddress::Available(account) => account.to_string(),
+        _ => panic!("expected a deposit account"),
+    };
+    assert!(lines.iter().any(|line| line.to_string() == address));
+    for (width, height) in [(160, 45), (100, 35)] {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw_balances(frame, frame.size(), &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let address_row = rows.iter().position(|row| row.contains("Deposit addresses")).unwrap();
+        assert!(rows[address_row].starts_with('┌'));
+        assert!(rows[address_row].ends_with('┐'));
+        assert!(rows.iter().any(|row| row.contains("Wallet deposit")));
+        assert!(rows.iter().any(|row| row.contains("Bridge accounts")));
+        assert!(address_row > rows.iter().position(|row| row.contains("Assets")).unwrap());
+        let compact: String = rows
+            .iter()
+            .skip(address_row)
+            .map(|row| {
+                row.chars()
+                    .skip(1)
+                    .take(usize::from(width) - 2)
+                    .filter(|character| !character.is_whitespace())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            compact.contains(&address),
+            "complete deposit address at {width} columns"
+        );
+    }
+}
+
+#[test]
+fn opening_a_transfer_keeps_panel_dimensions_and_has_no_help_panel() {
+    for (width, height) in [(160, 45), (100, 35)] {
+        let mut app = address_app();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw_balances(frame, frame.size(), &app)).unwrap();
+        let before = terminal.backend().buffer().clone();
+        crate::tui::withdraw::open_withdraw_panel(&mut app);
+        terminal.draw(|frame| draw_balances(frame, frame.size(), &app)).unwrap();
+        let after = terminal.backend().buffer();
+        for (old, new) in before
+            .content
+            .chunks(usize::from(width))
+            .zip(after.content.chunks(usize::from(width)))
+        {
+            let old: String = old.iter().map(|cell| cell.symbol()).collect();
+            let new: String = new.iter().map(|cell| cell.symbol()).collect();
+            if old.contains("Assets") {
+                assert_eq!(old.find("┐┌"), new.find("┐┌"), "asset and form widths must stay fixed");
+                assert!(new.contains("Withdraw"));
+            }
+            if old.contains("Deposit addresses") {
+                assert_eq!(old, new, "address panel must stay at the same position");
+            }
+            assert!(!new.contains("Help"));
+        }
+    }
 }

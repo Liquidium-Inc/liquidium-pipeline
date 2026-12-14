@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use candid::Principal;
 use chrono::{DateTime, Local};
+use icrc_ledger_types::icrc1::account::Account;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
 use super::log_sanitize::sanitize_log_line;
@@ -174,10 +175,18 @@ pub(super) enum SupplyQueryError {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum SupplyDepositAddress {
+    Available(Account),
+    ProfileMissing,
+    Failed(SupplyQueryError),
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct SupplyBalance {
     pub(super) asset: AssetId,
     pub(super) pool: LendingSupplyPool,
     pub(super) supplied: Result<ChainTokenAmount, SupplyQueryError>,
+    pub(super) deposit_address: SupplyDepositAddress,
 }
 
 #[derive(Clone, Debug)]
