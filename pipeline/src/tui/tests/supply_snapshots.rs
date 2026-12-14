@@ -5,6 +5,7 @@ use crate::tui::app::{
     test_app,
 };
 use candid::{Nat, Principal};
+use crate::liquidation::supply_service::{SupplyOperation, SupplyRequest, SupplyWallet};
 use liquidium_pipeline_core::{
     tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
     types::protocol_types::{AssetType, LendingSupplyPool},
@@ -64,6 +65,26 @@ fn rendered_balances(app: &App) -> String {
         .iter()
         .map(|cell| cell.symbol())
         .collect()
+}
+
+fn saved_operation(app: &App, phase: SupplyPhase) -> SupplyOperation {
+    let position = &app.supplies.as_ref().unwrap().positions[0];
+    let mut operation = SupplyOperation::new(
+        SupplyRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            pool: position.pool.principal,
+            action: SupplyAction::Deposit {
+                source: SupplyWallet::Recovery,
+            },
+            amount: "1.25".into(),
+        },
+        Principal::from_text(&app.config.liquidator_principal).unwrap(),
+        Principal::from_text(&app.config.lending_canister).unwrap(),
+        app.config.ic_url.clone(),
+    );
+    operation.token = Some(position.supplied.as_ref().unwrap().token.clone());
+    operation.phase = phase;
+    operation
 }
 
 #[test]
@@ -185,4 +206,63 @@ fn opening_a_form_without_balances_supplies_or_an_active_pool_is_refused() {
     frozen.supplies.as_mut().unwrap().positions[0].pool.frozen = true;
     frozen.open_supply_form(SupplyAction::Withdraw);
     assert!(frozen.supply_form.is_none());
+}
+
+#[test]
+fn reopening_an_active_operation_preserves_its_original_request_and_source() {
+    let mut app = app_with_pool();
+    let saved = saved_operation(&app, SupplyPhase::Queued);
+    let request = saved.request.clone();
+    app.apply_supply_history(Ok(vec![saved]));
+    app.open_supply_form(SupplyAction::Withdraw);
+    let form = app.supply_form.as_mut().unwrap();
+    assert_eq!(form.request_id(), Some(request.id.as_str()));
+    assert_eq!(form.amount, request.amount);
+    assert_eq!(form.account(), SupplyWallet::Recovery);
+    assert_eq!(form.selected_pool(), Some(request.pool));
+    let input = form.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(matches!(input, crate::tui::supply_ui::SupplyInput::Submit(repeated) if repeated == request));
+}
+
+#[test]
+fn an_active_operation_can_be_reopened_when_pool_discovery_fails_or_the_pool_freezes() {
+    let mut app = app_with_pool();
+    let saved = saved_operation(&app, SupplyPhase::Queued);
+    let id = saved.request.id.clone();
+    app.apply_supply_history(Ok(vec![saved]));
+    app.supplies.as_mut().unwrap().positions[0].pool.frozen = true;
+    app.open_supply_form(SupplyAction::Withdraw);
+    assert_eq!(app.supply_form.as_ref().unwrap().request_id(), Some(id.as_str()));
+    app.supply_form = None;
+    app.supplies = None;
+    app.open_supply_form(SupplyAction::Withdraw);
+    assert_eq!(app.supply_form.as_ref().unwrap().request_id(), Some(id.as_str()));
+}
+
+#[test]
+fn terminal_and_other_configuration_history_does_not_replace_a_new_request() {
+    let mut app = app_with_pool();
+    let completed = saved_operation(
+        &app,
+        SupplyPhase::Completed {
+            receipt: "deposit-7".into(),
+        },
+    );
+    let mut other_owner = saved_operation(&app, SupplyPhase::Queued);
+    other_owner.owner = Principal::from_slice(&[50]);
+    app.apply_supply_history(Ok(vec![completed.clone(), other_owner]));
+    app.open_supply_form(SupplyAction::Withdraw);
+    assert!(app.supply_form.as_ref().unwrap().request_id().is_none());
+    app.supply_form = None;
+    let text = supply_history_lines(&app, &app.balances.as_ref().unwrap().rows[0].asset)
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains(&completed.request.id));
+    assert!(text.contains("completed"));
+    assert!(text.contains("other owner/network"));
 }

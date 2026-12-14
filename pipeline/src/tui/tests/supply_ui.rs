@@ -241,3 +241,18 @@ fn pasted_text_goes_only_to_the_open_supply_editor() {
     assert_eq!(app.supply_form.as_ref().unwrap().amount, "all1.25");
     assert_eq!(app.withdraw.amount, wallet_amount);
 }
+
+#[test]
+fn a_failed_history_refresh_keeps_the_last_known_operations_until_a_successful_refresh() {
+    let mut form = deposit();
+    let request = submit(&mut form);
+    let mut app = crate::tui::app::test_app();
+    app.apply_supply_history(Ok(vec![operation(request.clone())]));
+    app.apply_supply_history(Err("journal unavailable".into()));
+    assert_eq!(app.supply_history.len(), 1);
+    assert_eq!(app.supply_history[0].request, request);
+    assert!(app.supply_history_error.is_some());
+    app.apply_supply_history(Ok(Vec::new()));
+    assert!(app.supply_history.is_empty());
+    assert!(app.supply_history_error.is_none());
+}
