@@ -395,3 +395,25 @@ pub struct LendingSupplyPool {
 pub enum LendingInflowSubaccount {
     Deposit(Principal),
 }
+
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone)]
+pub enum LendingPoolError {
+    Internal(String),
+    InvalidAddress(String),
+    WithdrawFailed(String),
+    AlreadyProcessed,
+    InvalidSubaccount,
+    InsufficientBalance,
+    NotFound,
+    BroadcastFailure(String),
+    MalformedDepositTransaction(String),
+    Unauthorized,
+    RefundUnrecoverable(String),
+    InvalidArgument(String),
+    CouldNotDeserialize(String),
+    DestinationMismatch,
+    AmountBelowLedgerFee { ledger_fee: Nat },
+    TransactionAlreadyParsed,
+    AmountTooSmall,
+    SigningFailed(String),
+}
