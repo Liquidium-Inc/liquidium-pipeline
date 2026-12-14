@@ -32,6 +32,15 @@ struct CountRow {
 impl SqliteWalStore {
     /// Returns every active operation plus the most recent journal entries.
     pub fn recent_supply_operations(&self) -> Result<Vec<SupplyOperation>> {
+        // Allows older databases to be viewed before their first manual supply operation initializes the journal.
+        let table_count = diesel::sql_query(
+            "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'supply_operations'",
+        )
+        .get_result::<CountRow>(&mut self.get_conn()?)?
+        .count;
+        if table_count == 0 {
+            return Ok(Vec::new());
+        }
         // Keeps unresolved operations visible even after they leave the recent history window.
         diesel::sql_query(
             "SELECT state_json FROM supply_operations

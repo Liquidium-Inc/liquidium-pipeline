@@ -1,4 +1,5 @@
 use super::*;
+use diesel::{Connection, connection::SimpleConnection};
 
 #[test]
 fn a_duplicate_id_keeps_the_saved_transfer_and_a_different_request_is_refused() {
@@ -138,4 +139,23 @@ fn a_pool_accepts_a_second_request_only_after_the_first_operation_is_terminal() 
     let saved = save_new(&wal, second.clone());
     assert_eq!(saved.request, second);
     assert_eq!(wal.active_supply_operations().unwrap().len(), 1);
+}
+
+#[test]
+fn a_read_only_old_database_has_empty_supply_history_until_local_initialization() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    drop(wal);
+    let mut connection = diesel::SqliteConnection::establish(path).unwrap();
+    connection.batch_execute("DROP TABLE supply_operations").unwrap();
+    drop(connection);
+    let read_only = SqliteWalStore::new_read_only_with_busy_timeout(path, 1000).unwrap();
+    assert!(read_only.recent_supply_operations().unwrap().is_empty());
+    drop(read_only);
+    let writable = SqliteWalStore::new(path).unwrap();
+    let operation = save_new(&writable, request());
+    assert_eq!(
+        writable.recent_supply_operations().unwrap()[0].request.id,
+        operation.request.id
+    );
 }

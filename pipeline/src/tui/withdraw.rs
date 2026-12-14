@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
+
+use candid::Principal;
 
 use chrono::Local;
 use tokio::sync::mpsc;
 
 use crate::commands::withdrawal::{destination_account, parse_typed_destination, withdraw_amount};
+use crate::liquidation::supply_service::{SupplyAction, SupplyError};
 use crate::finalizers::bridge_planner::cex_network_from_destination_kind;
 use crate::finalizers::cex::profile::CexVenueProfile;
 use crate::swappers::mexc::mexc_adapter::MexcClient;
@@ -175,6 +178,29 @@ pub(super) fn open_deposit_panel(app: &mut App, ui_tx: &mpsc::UnboundedSender<Ui
     request_mexc_deposit_address(app, ui_tx, asset, mexc_asset, network, true, true);
 }
 
+/// Maps supplied-pool transfers onto the existing form and refuses pool-to-wallet routes other than Main.
+pub(super) fn supply_route(
+    source: WithdrawSource,
+    destination: WithdrawDestination,
+) -> Result<Option<(Principal, SupplyAction)>, SupplyError> {
+    match (source, destination) {
+        (WithdrawSource::Supplied(pool), WithdrawDestination::Main) => Ok(Some((pool, SupplyAction::Withdraw))),
+        // Rejects other destinations because pool payouts cannot select their wallet subaccounts.
+        (WithdrawSource::Supplied(_), _) => Err(SupplyError::Invalid(
+            "supplied tokens can only be withdrawn to Main; Trader, Recovery, and Bridge destinations are unsupported".into(),
+        )),
+        (source, WithdrawDestination::Supplied(pool)) => Ok(Some((
+            pool,
+            SupplyAction::Deposit {
+                source: source
+                    .supply_wallet()
+                    .ok_or_else(|| SupplyError::Invalid("select a wallet source for a deposit".into()))?,
+            },
+        ))),
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn submit_withdraw(
     app: &mut App,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
@@ -188,6 +214,34 @@ pub(super) fn submit_withdraw(
         app.push_log("withdraw: no asset selected");
         return;
     };
+
+    match supply_route(app.withdraw.source, app.withdraw.destination) {
+        Ok(Some((pool, action))) => {
+            let request = match app.supply_request(pool, action, app.withdraw.amount.clone()) {
+                Ok(request) => request,
+                Err(error) => {
+                    app.withdraw.supply_result = Some(Err(error));
+                    return;
+                }
+            };
+            app.withdraw.in_flight = true;
+            app.withdraw.supply_request = Some(request.clone());
+            let id = request.id.clone();
+            let socket = PathBuf::from(&app.config.control_socket);
+            let ctx = ctx.clone();
+            let ui_tx = ui_tx.clone();
+            tokio::spawn(async move {
+                let result = super::supply_runtime::submit(ctx, &socket, request).await;
+                let _ = ui_tx.send(UiEvent::SupplyReply { id, result });
+            });
+            return;
+        }
+        Err(error) => {
+            app.withdraw.supply_result = Some(Err(error));
+            return;
+        }
+        Ok(None) => {}
+    }
 
     if matches!(app.withdraw.destination, WithdrawDestination::Manual) {
         let manual_destination = app.withdraw.manual_destination.trim();
@@ -230,6 +284,12 @@ async fn execute_withdraw(
     asset: AssetId,
     amount: String,
 ) -> Result<String, String> {
+    let source = source
+        .wallet()
+        .ok_or("a supplied source must use the pool withdrawal path")?;
+    let destination = destination
+        .wallet()
+        .ok_or("a supplied destination must use the pool deposit path")?;
     let token = ctx
         .registry
         .get(&asset)
@@ -307,3 +367,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/supply_ui.rs"]
+mod supply_tests;

@@ -8,21 +8,18 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::commands::liquidation_loop::LoopControl;
-use crate::control_plane::{ControlCommand, send_control_command, send_supply};
-use crate::liquidation::supply_service::{SupplyAction, SupplyCommand, SupplyError, SupplyWallet};
+use crate::control_plane::{ControlCommand, send_control_command};
 
 use super::app::{App, BalancesPanel, Tab, UiFocus, WithdrawDestination, WithdrawField, WithdrawSource};
 use super::events::UiEvent;
 use super::log_source::LogControlHandle;
 use super::reconcile::{handle_reconcile_key, open_reconcile};
 use super::snapshots::{compute_profits_snapshot, fetch_balances_snapshot};
-use super::supply_ui::SupplyInput;
 use super::views::logs::{scroll_down_by_entries, scroll_up_by_entries};
 use super::withdraw::{open_deposit_panel, open_withdraw_panel, refresh_withdraw_deposit_address, submit_withdraw};
 
 const PAGE_SCROLL_ENTRIES: usize = 10;
 const CONTROL_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
-const SUPPLY_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum ControlSendError {
     Timeout,
@@ -123,29 +120,67 @@ fn cycle<T: Copy + PartialEq>(options: &[T], current: T, step: isize) -> T {
     options[(index as isize + step).rem_euclid(options.len() as isize) as usize]
 }
 
-fn destination_options(app: &App) -> &'static [WithdrawDestination] {
+fn pool_options(app: &App) -> Vec<candid::Principal> {
+    let Some(asset) = app.withdraw_assets.get(app.withdraw.asset_idx) else {
+        return Vec::new();
+    };
+    app.supplies
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .positions
+                .iter()
+                .filter(|position| position.asset == *asset && !position.pool.frozen)
+                .map(|position| position.pool.principal)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn source_options(app: &App) -> Vec<WithdrawSource> {
+    let mut options = WITHDRAW_SOURCES.to_vec();
+    options.extend(pool_options(app).into_iter().map(WithdrawSource::Supplied));
+    options
+}
+
+pub(super) fn destination_options(app: &App) -> Vec<WithdrawDestination> {
+    if matches!(app.withdraw.source, WithdrawSource::Supplied(_)) {
+        return vec![WithdrawDestination::Main];
+    }
     let icp = app
         .withdraw_assets
         .get(app.withdraw.asset_idx)
         .is_none_or(|asset| asset.chain.eq_ignore_ascii_case("icp"));
-    if icp { &ICP_DESTINATIONS } else { &OTHER_DESTINATIONS }
+    let mut options = if icp {
+        ICP_DESTINATIONS.to_vec()
+    } else {
+        OTHER_DESTINATIONS.to_vec()
+    };
+    options.extend(pool_options(app).into_iter().map(WithdrawDestination::Supplied));
+    options
 }
 
-/// Moves the value of the selected withdraw field one option left or right.
-fn step_withdraw_choice(app: &mut App, step: isize) {
+/// Cycles wallet and supplied-pool choices while keeping pool withdrawals fixed to Main.
+pub(super) fn step_withdraw_choice(app: &mut App, step: isize) {
+    if app.withdraw.in_flight {
+        return;
+    }
     match app.withdraw.field {
-        WithdrawField::Source => app.withdraw.source = cycle(&WITHDRAW_SOURCES, app.withdraw.source, step),
+        WithdrawField::Source => app.withdraw.source = cycle(&source_options(app), app.withdraw.source, step),
         WithdrawField::Destination => {
-            app.withdraw.destination = cycle(destination_options(app), app.withdraw.destination, step);
+            app.withdraw.destination = cycle(&destination_options(app), app.withdraw.destination, step)
         }
         WithdrawField::Asset if !app.withdraw_assets.is_empty() => {
             let count = app.withdraw_assets.len() as isize;
             app.withdraw.asset_idx = (app.withdraw.asset_idx as isize + step).rem_euclid(count) as usize;
-            if !destination_options(app).contains(&app.withdraw.destination) {
-                app.withdraw.destination = WithdrawDestination::Main;
-            }
         }
         _ => {}
+    }
+    if !source_options(app).contains(&app.withdraw.source) {
+        app.withdraw.source = WithdrawSource::Main;
+    }
+    if !destination_options(app).contains(&app.withdraw.destination) {
+        app.withdraw.destination = WithdrawDestination::Main;
     }
 }
 
@@ -216,10 +251,6 @@ pub(super) async fn handle_key(
 
     if app.reconcile.is_some() {
         handle_reconcile_key(app, key, sock_path).await;
-        return Ok(false);
-    }
-
-    if handle_supply_key(app, key, sock_path).await {
         return Ok(false);
     }
 
@@ -675,19 +706,6 @@ pub(super) async fn handle_key(
             reset_executions_focus(app);
             app.tab = Tab::Configuration;
         }
-        (KeyCode::Char('D' | 'W'), KeyModifiers::NONE | KeyModifiers::SHIFT)
-            if matches!(app.tab, Tab::Balances) && matches!(app.balances_panel, BalancesPanel::None) =>
-        {
-            reset_log_focus(app);
-            let action = if key.code == KeyCode::Char('D') {
-                SupplyAction::Deposit {
-                    source: SupplyWallet::Main,
-                }
-            } else {
-                SupplyAction::Withdraw
-            };
-            app.open_supply_form(action);
-        }
         (KeyCode::Char('w'), KeyModifiers::NONE) => {
             reset_log_focus(app);
             app.tab = Tab::Balances;
@@ -768,37 +786,6 @@ pub(super) async fn handle_key(
     Ok(false)
 }
 
-/// Handles one pool-form key and sends only the request emitted by that form.
-pub(super) async fn handle_supply_key(app: &mut App, key: KeyEvent, socket: &Path) -> bool {
-    if app.tab != Tab::Balances {
-        return false;
-    }
-    let Some(form) = app.supply_form.as_mut() else {
-        return false;
-    };
-    let (id, command) = match form.handle_key(key) {
-        SupplyInput::Handled => return true,
-        SupplyInput::Close => {
-            app.supply_form = None;
-            return true;
-        }
-        SupplyInput::Submit(request) => (request.id.clone(), SupplyCommand::Submit(request)),
-        SupplyInput::Status(request) => (request.id.clone(), SupplyCommand::Status { id: request.id }),
-    };
-    // Keeps timeout and storage failures unconfirmed so the form retains the original request id.
-    let reply = timeout(SUPPLY_COMMAND_TIMEOUT, send_supply(socket, &command))
-        .await
-        .unwrap_or_else(|_| {
-            Err(SupplyError::Unavailable(
-                "reply timed out; the operation may already be queued; retry uses the same operation id".into(),
-            ))
-        });
-    if let Some(form) = app.supply_form.as_mut() {
-        form.apply_reply(&id, reply);
-    }
-    true
-}
-
 /// Gives a key to the open withdraw text field, if there is one. The field
 /// takes every key, so typing an address cannot quit, pause or navigate.
 fn edit_withdraw_text(app: &mut App, key: KeyEvent) -> bool {
@@ -846,14 +833,6 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
             };
             input.push(c);
         }
-        return;
-    }
-
-    // Gives pasted text to the pool editor before any wallet form can receive it.
-    if matches!(app.tab, Tab::Balances)
-        && let Some(form) = app.supply_form.as_mut()
-    {
-        form.paste(&text);
         return;
     }
 

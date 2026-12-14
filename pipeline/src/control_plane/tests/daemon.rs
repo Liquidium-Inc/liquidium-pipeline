@@ -67,3 +67,16 @@ async fn same_database_is_rejected_even_with_a_different_socket() {
     );
 }
 
+#[test]
+fn a_standalone_supply_lease_and_a_daemon_cannot_own_the_database_together() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("wal.db");
+    let local = crate::control_plane::try_acquire_db_lock(&database).unwrap().unwrap();
+    assert!(crate::control_plane::try_acquire_db_lock(&database).unwrap().is_none());
+    assert!(acquire_db_lock(&database).is_err());
+    drop(local);
+    let daemon = acquire_db_lock(&database).unwrap();
+    assert!(crate::control_plane::try_acquire_db_lock(&database).unwrap().is_none());
+    drop(daemon);
+    assert!(crate::control_plane::try_acquire_db_lock(&database).unwrap().is_some());
+}

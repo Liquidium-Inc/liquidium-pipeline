@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use tokio::net::UnixListener;
 
 use super::socket::bind_control_listener;
@@ -42,6 +42,16 @@ pub fn acquire_daemon_instance(
 }
 
 pub(super) fn acquire_db_lock(db_path: &Path) -> anyhow::Result<DaemonInstanceLock> {
+    try_acquire_db_lock(db_path)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "another liquidation daemon is already using database {}",
+            db_path.display()
+        )
+    })
+}
+
+/// Returns the database lease, or None while a daemon or another standalone operation owns it.
+pub(crate) fn try_acquire_db_lock(db_path: &Path) -> anyhow::Result<Option<DaemonInstanceLock>> {
     let lock_path = daemon_lock_path(db_path)?;
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true);
@@ -55,15 +65,11 @@ pub(super) fn acquire_db_lock(db_path: &Path) -> anyhow::Result<DaemonInstanceLo
         .open(&lock_path)
         .with_context(|| format!("open daemon lock file {}", lock_path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(DaemonInstanceLock {
+        Ok(()) => Ok(Some(DaemonInstanceLock {
             _file: file,
             path: lock_path,
-        }),
-        Err(TryLockError::WouldBlock) => bail!(
-            "another liquidation daemon is already using database {} (lock: {})",
-            db_path.display(),
-            lock_path.display()
-        ),
+        })),
+        Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("lock daemon instance at {}", lock_path.display()))
         }
