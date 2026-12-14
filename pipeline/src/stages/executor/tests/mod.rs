@@ -95,8 +95,9 @@ fn lending_canister() -> Principal {
 
 fn test_executor<A: PipelineAgent>(
     agent: A,
-    intents: MockLiquidationIntentStore,
+    mut intents: MockLiquidationIntentStore,
 ) -> BasicExecutor<A, MockLiquidationIntentStore> {
+    intents.expect_manual_supply_busy().returning(|_| Ok(false));
     BasicExecutor::new(
         Arc::new(agent),
         Account {
