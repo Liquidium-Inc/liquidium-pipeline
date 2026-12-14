@@ -78,6 +78,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     let _ = ui_tx.send(UiEvent::Wal(Err(format!("db open failed: {e}"))));
+                    let _ = ui_tx.send(UiEvent::SupplyHistory(Err(format!("db open failed: {e}"))));
                     return;
                 }
             };
@@ -93,11 +94,14 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 let res = tokio::task::spawn_blocking(move || {
                     let counts = store.status_counts().map_err(|e| e.to_string())?;
                     let rows = store.list_recent(200).map_err(|e| e.to_string())?;
-                    Ok::<_, String>((counts, rows))
+                    // Reads supply history independently so its errors do not hide execution rows.
+                    let supply_history = store.recent_supply_operations().map_err(|error| error.to_string());
+                    Ok::<_, String>((counts, rows, supply_history))
                 })
                 .await;
                 match res {
-                    Ok(Ok((map, rows))) => {
+                    Ok(Ok((map, rows, supply_history))) => {
+                        let _ = ui_tx.send(UiEvent::SupplyHistory(supply_history));
                         let snapshot = WalSnapshot {
                             counts: WalCounts::from_map(&map),
                             at: Local::now(),
@@ -122,10 +126,12 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                     Ok(Err(e)) => {
                         let _ = ui_tx.send(UiEvent::Wal(Err(format!("db query failed: {e}"))));
                         let _ = ui_tx.send(UiEvent::Executions(Err(format!("db query failed: {e}"))));
+                        let _ = ui_tx.send(UiEvent::SupplyHistory(Err(format!("db query failed: {e}"))));
                     }
                     Err(e) => {
                         let _ = ui_tx.send(UiEvent::Wal(Err(format!("db task failed: {e}"))));
                         let _ = ui_tx.send(UiEvent::Executions(Err(format!("db task failed: {e}"))));
+                        let _ = ui_tx.send(UiEvent::SupplyHistory(Err(format!("db task failed: {e}"))));
                     }
                 }
             }
@@ -327,6 +333,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 }
             },
             UiEvent::Supplies(result) => app.apply_supplies(result),
+            UiEvent::SupplyHistory(result) => app.apply_supply_history(result),
             UiEvent::Balances(res) => match res {
                 Ok(snapshot) => {
                     app.balances = Some(snapshot);
