@@ -167,6 +167,10 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// A row without an open withdraw starts one only when no other row of its pool has one.
     async fn step(&self, entry: &mut HeldRow, pools: &mut PoolSlots) -> Result<(), String> {
         let pool = entry.holding.pool;
+        let _supply_guard = crate::liquidation::supply_lock::acquire(pool).await;
+        if self.wal.manual_supply_busy(pool).await.map_err(|e| e.to_string())? {
+            return Ok(());
+        }
         match entry.holding.open.clone() {
             Some(OpenWithdraw::Accepted {
                 outflow_id,
