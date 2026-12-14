@@ -334,3 +334,15 @@ async fn canister_rejection_marks_a_definite_failure_without_handoff() {
         .expect("definite rejection remains observable");
     assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
 }
+
+#[tokio::test]
+async fn a_manual_supply_operation_stops_a_new_share_payout_before_submission() {
+    let mut intents = MockLiquidationIntentStore::new();
+    intents.expect_manual_supply_busy().times(1).returning(|_| Ok(true));
+    let executor = test_executor(MockPipelineAgent::new(), intents);
+    let mut request = icp_request();
+    request.liquidation.collateral_share_receiver = Some(p("2vxsx-fae"));
+    let receipts = executor.process(&vec![request]).await.unwrap();
+    assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
+    assert!(receipts[0].liquidation_result.is_none());
+}
