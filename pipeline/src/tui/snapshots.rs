@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use candid::{Nat, Principal};
 use chrono::Local;
+use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use liquidium_pipeline_core::{
     tokens::{
@@ -19,7 +20,7 @@ use crate::liquidation::share_position_adapter::{LendingSharePositions, SharePos
 
 use super::app::{
     App, BalanceRowData, BalancesSnapshot, ProfitBySymbol, ProfitsSnapshot, SuppliesSnapshot,
-    SupplyBalance, SupplyQueryError, SupplySnapshotError,
+    SupplyBalance, SupplyDepositAddress, SupplyQueryError, SupplySnapshotError,
 };
 use super::events::UiEvent;
 use super::format;
@@ -121,23 +122,46 @@ pub(super) async fn fetch_supplies_snapshot(
     });
     let mut entries = futures::future::join_all(pool_tokens.map(|(pool, token)| {
         let positions = &positions;
+        let ctx = &ctx;
         async move {
-            let native = match profile {
-                Some(profile) => tokio::time::timeout(
+            let deposit_address = async {
+                let Some(profile) = profile else {
+                    return SupplyDepositAddress::ProfileMissing;
+                };
+                match tokio::time::timeout(
                     std::time::Duration::from_secs(10),
-                    positions.position(profile, pool.principal),
+                    crate::liquidation::supply_adapter::deposit_subaccount(ctx.agent.as_ref(), profile, pool.principal),
                 )
                 .await
-                .map_err(|_| SupplyQueryError::Timeout)
-                .and_then(|result| result.map_err(SupplyQueryError::Query))
-                .map(|position| position.native),
-                None => Ok(Nat::from(0u8)),
+                {
+                    Ok(Ok(subaccount)) => SupplyDepositAddress::Available(Account {
+                        owner: pool.principal,
+                        subaccount: Some(subaccount),
+                    }),
+                    Ok(Err(error)) => SupplyDepositAddress::Failed(SupplyQueryError::Query(error)),
+                    Err(_) => SupplyDepositAddress::Failed(SupplyQueryError::Timeout),
+                }
             };
+            let native = async {
+                match profile {
+                    Some(profile) => tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        positions.position(profile, pool.principal),
+                    )
+                    .await
+                    .map_err(|_| SupplyQueryError::Timeout)
+                    .and_then(|result| result.map_err(SupplyQueryError::Query))
+                    .map(|position| position.native),
+                    None => Ok(Nat::from(0u8)),
+                }
+            };
+            let (native, deposit_address) = tokio::join!(native, deposit_address);
             let supplied = native.map(|raw| ChainTokenAmount::from_raw(token.clone(), raw));
             SupplyBalance {
                 asset: token.asset_id(),
                 pool,
                 supplied,
+                deposit_address,
             }
         }
     }))

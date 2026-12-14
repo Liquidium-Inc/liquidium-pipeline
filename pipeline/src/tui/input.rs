@@ -709,7 +709,7 @@ pub(super) async fn handle_key(
         (KeyCode::Char('w'), KeyModifiers::NONE) => {
             reset_log_focus(app);
             app.tab = Tab::Balances;
-            open_withdraw_panel(app, ui_tx);
+            open_withdraw_panel(app);
         }
         (KeyCode::Char('d'), KeyModifiers::NONE)
             if matches!(app.tab, Tab::Balances) && matches!(app.balances_panel, BalancesPanel::Withdraw) =>

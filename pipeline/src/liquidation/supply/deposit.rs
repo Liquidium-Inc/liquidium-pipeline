@@ -6,19 +6,16 @@ use crate::{
     liquidation::{
         share_position_adapter::{SharePosition, SharePositions},
         share_profile_adapter::verify_share_profile,
-        supply_adapter::check_deposit,
+        supply_adapter::{check_deposit, deposit_subaccount},
     },
 };
-use candid::{Encode, Nat, Principal};
+use candid::{Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::{
-    backend::icp_backend::IcpBackendImpl, outbound::IcpSender, pipeline_agent::PipelineAgent,
-};
+use liquidium_pipeline_connectors::{backend::icp_backend::IcpBackendImpl, outbound::IcpSender};
 use liquidium_pipeline_core::{
     account::model::ChainAccount,
     outbound::{OutboundIntent, OutboundSender, PreparedSend, SendOutcome},
     tokens::chain_token::ChainToken,
-    types::protocol_types::LendingInflowSubaccount,
 };
 use std::sync::Arc;
 
@@ -196,18 +193,8 @@ impl SupplyOperations {
 
     /// Returns the pool's deposit address only when it has the required 32 bytes.
     pub(super) async fn deposit_subaccount(&self, profile: Principal, pool: Principal) -> Result<Vec<u8>, String> {
-        let subaccount: Vec<u8> = self
-            .ctx
-            .agent
-            .call_query(
-                &pool,
-                "get_inflow_subaccount",
-                Encode!(&LendingInflowSubaccount::Deposit(profile)).map_err(|e| e.to_string())?,
-            )
-            .await?;
-        if subaccount.len() != 32 {
-            return Err("pool returned an invalid deposit subaccount".into());
-        }
-        Ok(subaccount)
+        deposit_subaccount(self.ctx.agent.as_ref(), profile, pool)
+            .await
+            .map(|subaccount| subaccount.to_vec())
     }
 }

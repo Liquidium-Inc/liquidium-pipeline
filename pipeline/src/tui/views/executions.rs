@@ -51,9 +51,10 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         lines.push(Line::from("No executions yet (loading WAL)."));
     }
-    lines.push(Line::from(
+    lines.push(Line::from(Span::styled(
         "Focus: Down -> table, Enter/Right -> details, Left/Esc -> table, Esc -> tabs, o -> reconcile row",
-    ));
+        Style::default().fg(Color::DarkGray),
+    )));
 
     if let Some(wal) = &app.wal {
         lines.push(Line::from(format!(
@@ -85,7 +86,7 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
         .split(area);
 
     let header = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("Executions"))
+        .block(super::panel_block("Executions"))
         .wrap(Wrap { trim: false });
     f.render_widget(header, layout[0]);
 
@@ -104,7 +105,7 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
         Cell::new("Profit"),
         Cell::new("Last error"),
     ])
-    .style(Style::default().add_modifier(Modifier::BOLD));
+    .style(super::table_header_style());
 
     let body_area = layout[1];
     let body_layout = Layout::default()
@@ -120,7 +121,7 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             "Execution Details"
         };
-        let mut block = Block::default().borders(Borders::ALL).title(title);
+        let mut block = super::panel_block(title);
         if matches!(app.ui_focus, UiFocus::ExecutionsDetails) {
             block = block.border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
         }
@@ -148,7 +149,7 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
         f.render_widget(details_widget, body_layout[1]);
     }
 
-    let mut table_block = Block::default().borders(Borders::ALL).title("WAL");
+    let mut table_block = super::panel_block("WAL");
     if matches!(app.ui_focus, UiFocus::ExecutionsTable) {
         table_block = table_block.border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
     }
@@ -185,16 +186,20 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
 
             let mut row = Row::new(vec![
                 status_cell,
-                Cell::new(truncate(&r.liq_id, 14)),
+                Cell::new(truncate(&r.liq_id, 14)).style(Style::default().fg(Color::Cyan)),
                 Cell::new(r.attempt.to_string()),
-                Cell::new(r.error_count.to_string()),
-                Cell::new(updated),
+                Cell::new(r.error_count.to_string()).style(Style::default().fg(if r.error_count > 0 {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                })),
+                Cell::new(updated).style(Style::default().fg(Color::Gray)),
                 profit_cell,
                 Cell::new(last_error),
             ]);
 
             if idx == app.executions_selected {
-                row = row.style(Style::default().bg(Color::DarkGray));
+                row = row.style(super::selection_style());
             }
             row
         });
