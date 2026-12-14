@@ -9,9 +9,11 @@ use super::log_sanitize::sanitize_log_line;
 use super::log_source::LOG_BUFFER_MAX;
 use crate::commands::liquidation_loop::LoopControl;
 pub(super) use crate::commands::withdrawal::{WithdrawDestination, WithdrawSource};
+use super::supply_ui::SupplyForm;
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::persistance::ResultStatus;
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
+use crate::liquidation::supply_service::SupplyAction;
 use liquidium_pipeline_core::{
     tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount},
     types::protocol_types::LendingSupplyPool,
@@ -341,12 +343,43 @@ pub(super) struct App {
 
     pub(super) balances_panel: BalancesPanel,
     pub(super) deposit: DepositState,
+    pub(super) supply_form: Option<SupplyForm>,
 
     pub(super) withdraw_assets: Vec<AssetId>,
     pub(super) withdraw: WithdrawState,
 }
 
 impl App {
+    /// Opens a form using the selected asset's registered pools without changing the lending position.
+    pub(super) fn open_supply_form(&mut self, action: SupplyAction) {
+        let Some(row) = self
+            .balances
+            .as_ref()
+            .and_then(|balances| balances.rows.get(self.balances_selected))
+        else {
+            self.push_log("pool: refresh balances and select an asset first");
+            return;
+        };
+        let asset = row.asset.clone();
+        let Some(supplies) = &self.supplies else {
+            self.push_log("pool: wait for registered pools to load");
+            return;
+        };
+        let pools = supplies
+            .positions
+            .iter()
+            .filter(|position| position.asset == asset && !position.pool.frozen)
+            .map(|position| position.pool.principal)
+            .collect::<Vec<_>>();
+        if pools.is_empty() {
+            self.push_log("pool: no active registered pool for the selected asset");
+            return;
+        }
+        // Captures only this asset's pools so later refreshes cannot change the form's destination.
+        self.supply_form = Some(SupplyForm::new(asset, pools, action));
+        self.balances_panel = BalancesPanel::None;
+    }
+
     /// Keeps the last successful supply snapshot when a refresh fails.
     pub(super) fn apply_supplies(&mut self, result: Result<SuppliesSnapshot, SupplySnapshotError>) {
         self.supplies_loading = false;
@@ -409,6 +442,7 @@ impl App {
 
             balances_panel: BalancesPanel::None,
             deposit: DepositState::default(),
+            supply_form: None,
 
             withdraw_assets,
             withdraw: WithdrawState::new(),
