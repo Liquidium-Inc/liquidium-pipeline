@@ -2,6 +2,7 @@ use candid::Principal;
 use crossterm::event::KeyEvent;
 
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
+use crate::liquidation::supply_service::SupplyOperation;
 
 use super::app::{
     BalancesSnapshot, ExecutionsSnapshot, ProfitsSnapshot, SuppliesSnapshot, SupplySnapshotError, WalSnapshot,
@@ -20,6 +21,7 @@ pub(super) enum UiEvent {
     Wal(Result<WalSnapshot, String>),
     Balances(Result<BalancesSnapshot, String>),
     Supplies(Result<SuppliesSnapshot, SupplySnapshotError>),
+    SupplyHistory(Result<Vec<SupplyOperation>, String>),
     Profits(Result<ProfitsSnapshot, String>),
     Executions(Result<ExecutionsSnapshot, String>),
     Withdraw(Result<String, String>),

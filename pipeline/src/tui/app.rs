@@ -13,7 +13,7 @@ use super::supply_ui::SupplyForm;
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::persistance::ResultStatus;
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
-use crate::liquidation::supply_service::SupplyAction;
+use crate::liquidation::supply_service::{SupplyAction, SupplyOperation};
 use liquidium_pipeline_core::{
     tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount},
     types::protocol_types::LendingSupplyPool,
@@ -344,6 +344,8 @@ pub(super) struct App {
     pub(super) balances_panel: BalancesPanel,
     pub(super) deposit: DepositState,
     pub(super) supply_form: Option<SupplyForm>,
+    pub(super) supply_history: Vec<SupplyOperation>,
+    pub(super) supply_history_error: Option<String>,
 
     pub(super) withdraw_assets: Vec<AssetId>,
     pub(super) withdraw: WithdrawState,
@@ -378,6 +380,17 @@ impl App {
         // Captures only this asset's pools so later refreshes cannot change the form's destination.
         self.supply_form = Some(SupplyForm::new(asset, pools, action));
         self.balances_panel = BalancesPanel::None;
+    }
+
+    /// Keeps the last successful journal history when a read-only refresh fails.
+    pub(super) fn apply_supply_history(&mut self, result: Result<Vec<SupplyOperation>, String>) {
+        match result {
+            Ok(operations) => {
+                self.supply_history = operations;
+                self.supply_history_error = None;
+            }
+            Err(error) => self.supply_history_error = Some(error),
+        }
     }
 
     /// Keeps the last successful supply snapshot when a refresh fails.
@@ -443,6 +456,8 @@ impl App {
             balances_panel: BalancesPanel::None,
             deposit: DepositState::default(),
             supply_form: None,
+            supply_history: Vec::new(),
+            supply_history_error: None,
 
             withdraw_assets,
             withdraw: WithdrawState::new(),
