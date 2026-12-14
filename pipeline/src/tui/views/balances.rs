@@ -8,15 +8,14 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap}
 
 use super::super::app::{App, BalancesPanel, WithdrawDestination, WithdrawField, WithdrawSource};
 use super::super::withdraw::mexc_deposit_lookup_for_asset;
-use super::super::supply_ui::{SupplyField, SupplyForm};
-use crate::liquidation::supply_service::{SupplyAction, SupplyError, SupplyPhase};
+use crate::liquidation::supply_service::SupplyPhase;
 
 pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     if let Some(b) = &app.balances {
         lines.push(Line::from(format!("Updated @ {}", b.at.format("%H:%M:%S"))));
         lines.push(Line::from(
-            "Keys: ↑/↓ select · w wallet withdraw · d MEXC address · D pool deposit · W pool withdraw · b refresh",
+            "Keys: ↑/↓ select · w wallet withdraw · d MEXC address · b refresh",
         ));
     } else {
         lines.push(Line::from("No balances yet (press 'b' to refresh)"));
@@ -112,14 +111,10 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     f.render_widget(table, body[0]);
 
-    if let Some(form) = &app.supply_form {
-        draw_supply_form(f, body[1], app, form);
-    } else {
-        match app.balances_panel {
-            BalancesPanel::None => draw_balances_actions(f, body[1], app),
-            BalancesPanel::Withdraw => draw_withdraw(f, body[1], app),
-            BalancesPanel::Deposit => draw_deposit(f, body[1], app),
-        }
+    match app.balances_panel {
+        BalancesPanel::None => draw_balances_actions(f, body[1], app),
+        BalancesPanel::Withdraw => draw_withdraw(f, body[1], app),
+        BalancesPanel::Deposit => draw_deposit(f, body[1], app),
     }
 
     if matches!(app.balances_panel, BalancesPanel::Withdraw)
@@ -127,116 +122,6 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     {
         draw_withdraw_destination_popup(f, area, app);
     }
-}
-
-/// Shows the fixed request fields and the latest known supply value for its selected pool.
-fn draw_supply_form(f: &mut Frame<'_>, area: Rect, app: &App, form: &SupplyForm) {
-    let deposit = matches!(form.action, SupplyAction::Deposit { .. });
-    let marker = |field| if form.field == field { ">" } else { " " };
-    let pool = form.selected_pool();
-    let mut lines = vec![
-        Line::from(format!("{}:{}", form.asset.chain, form.asset.symbol)),
-        Line::from(format!(
-            "{} Pool: {}",
-            marker(SupplyField::Pool),
-            pool.map(|pool| pool.to_text()).unwrap_or_else(|| "unavailable".into())
-        )),
-        Line::from(format!(
-            "{} {}: {:?}",
-            marker(SupplyField::Account),
-            if deposit { "From" } else { "To" },
-            form.account()
-        )),
-        Line::from(format!("{} Amount: {}", marker(SupplyField::Amount), form.amount)),
-        Line::from(format!("{} Submit: Enter", marker(SupplyField::Submit))),
-        Line::from(""),
-    ];
-    let position = app.supplies.as_ref().and_then(|snapshot| {
-        snapshot
-            .positions
-            .iter()
-            .find(|position| position.asset == form.asset && Some(position.pool.principal) == pool)
-    });
-    if let Some(position) = position {
-        let supplied = position
-            .supplied
-            .as_ref()
-            .map(ChainTokenAmount::formatted)
-            .unwrap_or_else(|error| format!("lookup failed: {error}"));
-        lines.push(Line::from(format!("Supplied: {supplied}")));
-        if let Ok(amount) = &position.supplied {
-            let fee = ChainTokenAmount::from_raw(amount.token.clone(), amount.token.fee());
-            lines.push(Line::from(format!("Ledger fee: {}", fee.formatted())));
-        }
-        if position.pool.frozen {
-            lines.push(Line::from("Pool is frozen; requests will be refused."));
-        }
-    } else {
-        lines.push(Line::from("Supply lookup unavailable; refresh balances."));
-    }
-    lines.extend([
-        Line::from(""),
-        Line::from("Amount: exact decimal or all."),
-        Line::from(if deposit {
-            "Deposit amount is sent before pool sweep fees."
-        } else {
-            "Withdrawal proceeds go to Main after payout fees."
-        }),
-        Line::from(""),
-        Line::from("↑/↓ select · ←/→ change · Enter edit/save/submit · PgUp/PgDn scroll · Esc close/cancel"),
-    ]);
-    lines.extend(supply_status_lines(form));
-    if form.editing() {
-        lines.push(Line::from(
-            "Editing amount: Enter saves; Esc restores the previous value.",
-        ));
-    }
-    f.render_widget(
-        Paragraph::new(lines)
-            .scroll((form.scroll, 0))
-            .block(Block::default().borders(Borders::ALL).title(if deposit {
-                "Pool Deposit"
-            } else {
-                "Pool Withdraw → Main"
-            }))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
-}
-
-/// Shows the request identity and distinguishes unconfirmed replies from daemon refusals.
-fn supply_status_lines(form: &SupplyForm) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if let Some(id) = form.request_id() {
-        lines.push(Line::from(format!("Operation: {id}")));
-        lines.push(Line::from(
-            "Request fields locked; r refreshes status; Submit retries the same request.",
-        ));
-    }
-    if let Some(reply) = &form.reply {
-        match reply {
-            Ok(operation) => {
-                lines.push(Line::from(format!("Status: {}", operation.status())));
-                match &operation.phase {
-                    SupplyPhase::Completed { receipt } | SupplyPhase::Refunded { receipt } => {
-                        lines.push(Line::from(format!("Receipt: {receipt}")));
-                    }
-                    SupplyPhase::Rejected { reason } | SupplyPhase::NeedsReview { reason, .. } => {
-                        lines.push(Line::from(reason.clone()));
-                    }
-                    _ => {}
-                }
-                if let Some(note) = &operation.note {
-                    lines.push(Line::from(note.clone()));
-                }
-            }
-            Err(error @ (SupplyError::Unavailable(_) | SupplyError::Storage(_))) => {
-                lines.push(Line::from(format!("Reply unconfirmed: {error}")));
-            }
-            Err(error) => lines.push(Line::from(format!("Daemon reply: {error}"))),
-        }
-    }
-    lines
 }
 
 fn supplied_cell(app: &App, asset: &AssetId) -> String {
@@ -277,8 +162,6 @@ fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
         Line::from("Actions"),
         Line::from("  w  withdraw selected"),
         Line::from("  d  MEXC deposit address"),
-        Line::from("  D  deposit into selected pool"),
-        Line::from("  W  withdraw supplied tokens to Main"),
         Line::from("  Esc  close panel"),
         Line::from(""),
         Line::from("Bridge accounts:"),
@@ -317,7 +200,6 @@ fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
                 lines.push(Line::from(format!("Supplied: {amount}")));
             }
         }
-        lines.extend(supply_history_lines(app, &selected.asset));
         lines.push(Line::from("Liquidator deposit address:"));
         if selected.asset.chain.eq_ignore_ascii_case("icp") {
             lines.push(Line::from(format!("  ICP: {}", app.config.liquidator_principal)));
@@ -364,43 +246,6 @@ fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Panel"))
         .wrap(Wrap { trim: false });
     f.render_widget(w, area);
-}
-
-/// Shows saved requests for the selected token without letting another configuration appear resumable.
-fn supply_history_lines(app: &App, asset: &AssetId) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let mut history: Vec<_> = app.supply_history_for_asset(asset).collect();
-    // Shows unresolved operations first so recent completed requests cannot hide them.
-    history.sort_by_key(|operation| !operation.active());
-    for operation in history {
-        if lines.is_empty() {
-            lines.push(Line::from("Pool operation history:"));
-        }
-        let action = match operation.request.action {
-            SupplyAction::Deposit { .. } => "deposit",
-            SupplyAction::Withdraw => "withdraw to Main",
-        };
-        let context = if app.supply_context_matches(operation) {
-            ""
-        } else {
-            " (other owner/network)"
-        };
-        lines.push(Line::from(format!(
-            "{}: {} {} — {}{}",
-            operation.request.id,
-            action,
-            operation.request.amount,
-            operation.status(),
-            context
-        )));
-    }
-    if !lines.is_empty() {
-        lines.push(Line::from(
-            "D/W reopens an active operation; terminal records allow a new request.",
-        ));
-        lines.push(Line::from(""));
-    }
-    lines
 }
 
 fn draw_deposit(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -470,29 +315,24 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
         .unwrap_or(true);
 
     let source = match app.withdraw.source {
-        WithdrawSource::Main => "main",
-        WithdrawSource::Trader => "trader",
-        WithdrawSource::Recovery => "recovery",
-        WithdrawSource::Bridge => "bridge",
+        WithdrawSource::Main => "main".to_string(),
+        WithdrawSource::Trader => "trader".to_string(),
+        WithdrawSource::Recovery => "recovery".to_string(),
+        WithdrawSource::Bridge => "bridge".to_string(),
+        WithdrawSource::Supplied(pool) => format!("supplied ({})", truncate_middle(&pool.to_text(), 14)),
     };
     let destination = match app.withdraw.destination {
-        WithdrawDestination::Main => "main",
-        WithdrawDestination::Trader => {
-            if is_icp_asset {
-                "trader"
-            } else {
-                "trader (ICP-only)"
-            }
+        WithdrawDestination::Main => "main".to_string(),
+        WithdrawDestination::Trader => if is_icp_asset { "trader" } else { "trader (ICP-only)" }.to_string(),
+        WithdrawDestination::Recovery => if is_icp_asset {
+            "recovery"
+        } else {
+            "recovery (ICP-only)"
         }
-        WithdrawDestination::Recovery => {
-            if is_icp_asset {
-                "recovery"
-            } else {
-                "recovery (ICP-only)"
-            }
-        }
-        WithdrawDestination::Bridge => "bridge",
-        WithdrawDestination::Manual => "manual",
+        .to_string(),
+        WithdrawDestination::Bridge => "bridge".to_string(),
+        WithdrawDestination::Manual => "manual".to_string(),
+        WithdrawDestination::Supplied(pool) => format!("supplied ({})", truncate_middle(&pool.to_text(), 14)),
     };
 
     let asset_label = selected_asset
@@ -550,6 +390,41 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
         ));
     }
 
+    let pool = match (app.withdraw.source, app.withdraw.destination) {
+        (WithdrawSource::Supplied(pool), _) | (_, WithdrawDestination::Supplied(pool)) => Some(pool),
+        _ => None,
+    };
+    if let Some(pool) = pool {
+        footer_lines.push(Line::from(format!("Pool: {pool}")));
+        footer_lines.push(Line::from("Wallet → Supplied deposits; Supplied → Main withdraws."));
+    }
+    let saved = pool.and_then(|pool| app.active_supply_operation(pool));
+    let reply = app.withdraw.supply_result.as_ref().filter(|_| {
+        pool.is_some()
+            && app
+                .withdraw
+                .supply_request
+                .as_ref()
+                .is_none_or(|request| Some(request.pool) == pool)
+    });
+    let operation = reply.and_then(|reply| reply.as_ref().ok()).or(saved);
+    if let Some(operation) = operation {
+        footer_lines.push(Line::from(format!("Pool operation: {}", operation.request.id)));
+        footer_lines.push(Line::from(format!("Requested amount: {}", operation.request.amount)));
+        footer_lines.push(Line::from(format!("Status: {}", operation.status())));
+        match &operation.phase {
+            SupplyPhase::Rejected { reason } | SupplyPhase::NeedsReview { reason, .. } => {
+                footer_lines.push(Line::from(reason.clone()));
+            }
+            SupplyPhase::Completed { receipt } | SupplyPhase::Refunded { receipt } => {
+                footer_lines.push(Line::from(format!("Receipt: {receipt}")));
+            }
+            _ => {}
+        }
+    }
+    if let Some(Err(error)) = reply {
+        footer_lines.push(Line::from(format!("Pool operation: {error}")));
+    }
     footer_lines.push(Line::from(""));
     footer_lines.push(Line::from("Last withdraw result:"));
     if let Some(res) = &app.withdraw.last_result {
@@ -614,7 +489,13 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(Color::Yellow),
         )));
     }
-    let help_height = if app.withdraw.last_result.is_some() { 13 } else { 11 };
+    let help_height = if pool.is_some() {
+        18
+    } else if app.withdraw.last_result.is_some() {
+        13
+    } else {
+        11
+    };
 
     let layout = Layout::default()
         .direction(Direction::Vertical)

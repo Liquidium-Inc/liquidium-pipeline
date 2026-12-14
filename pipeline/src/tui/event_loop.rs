@@ -16,6 +16,7 @@ use crate::commands::liquidation_loop::LoopControl;
 use crate::commands::tui::TuiOptions;
 use crate::context::init_context_best_effort;
 use crate::persistance::sqlite::SqliteWalStore;
+use crate::liquidation::supply_service::SupplyPhase;
 
 use super::app::{
     App, ConfigSummary, ExecutionRowData, ExecutionsSnapshot, ShareProfileStatus, WalCounts, WalSnapshot,
@@ -40,6 +41,10 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("init context failed: {e}"))?;
     let ctx = Arc::new(ctx);
+
+    if let Err(error) = super::supply_runtime::initialize(&ctx) {
+        tracing::warn!("manual supply journal initialization failed: {error}");
+    }
 
     let _terminal_guard = TerminalGuard::enter()?;
     // Opened before the keyboard thread starts, so a hangup right after startup is still seen on the same terminal.
@@ -73,17 +78,22 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         let ui_tx = ui_tx.clone();
         let stop = stop.clone();
         let db_path = ctx.config.db_path.clone();
+        let ctx = ctx.clone();
         tokio::spawn(async move {
             let store = match SqliteWalStore::new_read_only_with_busy_timeout(&db_path, 30_000) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     let _ = ui_tx.send(UiEvent::Wal(Err(format!("db open failed: {e}"))));
-                    let _ = ui_tx.send(UiEvent::SupplyHistory(Err(format!("db open failed: {e}"))));
+                    let _ = ui_tx.send(UiEvent::SupplyHistory {
+                        started_at: Instant::now(),
+                        result: Err(format!("db open failed: {e}")),
+                    });
                     return;
                 }
             };
 
             let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 if stop.load(Ordering::Relaxed) {
@@ -91,6 +101,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 }
 
                 let store = store.clone();
+                let history_started_at = Instant::now();
                 let res = tokio::task::spawn_blocking(move || {
                     let counts = store.status_counts().map_err(|e| e.to_string())?;
                     let rows = store.list_recent(200).map_err(|e| e.to_string())?;
@@ -99,9 +110,18 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                     Ok::<_, String>((counts, rows, supply_history))
                 })
                 .await;
+                let advance_supply = match &res {
+                    Ok(Ok((_, _, Ok(operations)))) => operations
+                        .iter()
+                        .any(|op| op.active() && !matches!(op.phase, SupplyPhase::NeedsReview { .. })),
+                    _ => false,
+                };
                 match res {
                     Ok(Ok((map, rows, supply_history))) => {
-                        let _ = ui_tx.send(UiEvent::SupplyHistory(supply_history));
+                        let _ = ui_tx.send(UiEvent::SupplyHistory {
+                            started_at: history_started_at,
+                            result: supply_history,
+                        });
                         let snapshot = WalSnapshot {
                             counts: WalCounts::from_map(&map),
                             at: Local::now(),
@@ -126,12 +146,24 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                     Ok(Err(e)) => {
                         let _ = ui_tx.send(UiEvent::Wal(Err(format!("db query failed: {e}"))));
                         let _ = ui_tx.send(UiEvent::Executions(Err(format!("db query failed: {e}"))));
-                        let _ = ui_tx.send(UiEvent::SupplyHistory(Err(format!("db query failed: {e}"))));
+                        let _ = ui_tx.send(UiEvent::SupplyHistory {
+                            started_at: history_started_at,
+                            result: Err(format!("db query failed: {e}")),
+                        });
                     }
                     Err(e) => {
                         let _ = ui_tx.send(UiEvent::Wal(Err(format!("db task failed: {e}"))));
                         let _ = ui_tx.send(UiEvent::Executions(Err(format!("db task failed: {e}"))));
-                        let _ = ui_tx.send(UiEvent::SupplyHistory(Err(format!("db task failed: {e}"))));
+                        let _ = ui_tx.send(UiEvent::SupplyHistory {
+                            started_at: history_started_at,
+                            result: Err(format!("db task failed: {e}")),
+                        });
+                    }
+                }
+                // Reuses this poller's cycle to advance local requests without starting a liquidation daemon.
+                if advance_supply {
+                    if let Err(error) = super::supply_runtime::advance(ctx.clone()).await {
+                        tracing::warn!("manual supply step failed: {error}");
                     }
                 }
             }
@@ -333,7 +365,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 }
             },
             UiEvent::Supplies(result) => app.apply_supplies(result),
-            UiEvent::SupplyHistory(result) => app.apply_supply_history(result),
+            UiEvent::SupplyHistory { started_at, result } => app.apply_supply_history(started_at, result),
             UiEvent::Balances(res) => match res {
                 Ok(snapshot) => {
                     app.balances = Some(snapshot);
@@ -363,6 +395,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                     app.executions_error = Some(err);
                 }
             },
+            UiEvent::SupplyReply { id, result } => app.apply_supply_reply(&id, result),
             UiEvent::Withdraw(res) => {
                 app.withdraw.in_flight = false;
                 match &res {

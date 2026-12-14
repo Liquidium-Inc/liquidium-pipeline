@@ -41,7 +41,8 @@ mod protocol;
 mod socket;
 
 pub use client::{send_control_command, send_reconcile, send_supply};
-pub use daemon::{DaemonInstanceLock, acquire_daemon_instance};
+pub use daemon::acquire_daemon_instance;
+pub(crate) use daemon::try_acquire_db_lock;
 use protocol::{ClientRequest, parse_client_request, read_command_line};
 pub use socket::{bind_control_listener, default_sock_path};
 

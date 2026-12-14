@@ -8,16 +8,70 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use super::log_sanitize::sanitize_log_line;
 use super::log_source::LOG_BUFFER_MAX;
 use crate::commands::liquidation_loop::LoopControl;
-pub(super) use crate::commands::withdrawal::{WithdrawDestination, WithdrawSource};
-use super::supply_ui::SupplyForm;
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::persistance::ResultStatus;
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
-use crate::liquidation::supply_service::{SupplyAction, SupplyOperation};
+use crate::liquidation::supply_service::{SupplyAction, SupplyError, SupplyOperation, SupplyRequest, SupplyWallet};
 use liquidium_pipeline_core::{
     tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount},
     types::protocol_types::LendingSupplyPool,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WithdrawSource {
+    Main,
+    Trader,
+    Recovery,
+    Bridge,
+    Supplied(Principal),
+}
+
+impl WithdrawSource {
+    pub(super) fn wallet(self) -> Option<crate::commands::withdrawal::WithdrawSource> {
+        use crate::commands::withdrawal::WithdrawSource as Wallet;
+        match self {
+            Self::Main => Some(Wallet::Main),
+            Self::Trader => Some(Wallet::Trader),
+            Self::Recovery => Some(Wallet::Recovery),
+            Self::Bridge => Some(Wallet::Bridge),
+            Self::Supplied(_) => None,
+        }
+    }
+
+    pub(super) fn supply_wallet(self) -> Option<SupplyWallet> {
+        match self {
+            Self::Main => Some(SupplyWallet::Main),
+            Self::Trader => Some(SupplyWallet::Trader),
+            Self::Recovery => Some(SupplyWallet::Recovery),
+            Self::Bridge => Some(SupplyWallet::Bridge),
+            Self::Supplied(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WithdrawDestination {
+    Main,
+    Trader,
+    Recovery,
+    Bridge,
+    Manual,
+    Supplied(Principal),
+}
+
+impl WithdrawDestination {
+    pub(super) fn wallet(self) -> Option<crate::commands::withdrawal::WithdrawDestination> {
+        use crate::commands::withdrawal::WithdrawDestination as Wallet;
+        match self {
+            Self::Main => Some(Wallet::Main),
+            Self::Trader => Some(Wallet::Trader),
+            Self::Recovery => Some(Wallet::Recovery),
+            Self::Bridge => Some(Wallet::Bridge),
+            Self::Manual => Some(Wallet::Manual),
+            Self::Supplied(_) => None,
+        }
+    }
+}
 
 const LOG_MAX_ENTRIES: usize = LOG_BUFFER_MAX;
 const MAX_LOG_LINE_CHARS: usize = 4096;
@@ -248,6 +302,8 @@ pub(super) struct WithdrawState {
     pub(super) edit_backup: Option<String>,
     pub(super) in_flight: bool,
     pub(super) last_result: Option<Result<String, String>>,
+    pub(super) supply_result: Option<Result<SupplyOperation, SupplyError>>,
+    pub(super) supply_request: Option<SupplyRequest>,
 }
 
 impl WithdrawState {
@@ -263,6 +319,8 @@ impl WithdrawState {
             edit_backup: None,
             in_flight: false,
             last_result: None,
+            supply_result: None,
+            supply_request: None,
         }
     }
 }
@@ -343,87 +401,108 @@ pub(super) struct App {
 
     pub(super) balances_panel: BalancesPanel,
     pub(super) deposit: DepositState,
-    pub(super) supply_form: Option<SupplyForm>,
     pub(super) supply_history: Vec<SupplyOperation>,
     pub(super) supply_history_error: Option<String>,
+    supply_requests: Vec<SupplyRequest>,
+    last_supply_reply: Option<Instant>,
 
     pub(super) withdraw_assets: Vec<AssetId>,
     pub(super) withdraw: WithdrawState,
 }
 
 impl App {
-    /// Opens a form using the selected asset's registered pools without changing the lending position.
-    pub(super) fn open_supply_form(&mut self, action: SupplyAction) {
-        let Some(row) = self
-            .balances
-            .as_ref()
-            .and_then(|balances| balances.rows.get(self.balances_selected))
-        else {
-            self.push_log("pool: refresh balances and select an asset first");
-            return;
-        };
-        let asset = row.asset.clone();
-        let saved = self
-            .supply_history_for_asset(&asset)
-            .find(|operation| operation.active() && self.supply_context_matches(operation))
-            .cloned();
-        if let Some(operation) = saved {
-            // Restores an active journal entry before creating a request with a fresh id.
-            self.supply_form = Some(SupplyForm::resume(asset, operation));
-            self.balances_panel = BalancesPanel::None;
-            return;
-        }
-        let Some(supplies) = &self.supplies else {
-            self.push_log("pool: wait for registered pools to load");
-            return;
-        };
-        let pools = supplies
-            .positions
-            .iter()
-            .filter(|position| position.asset == asset && !position.pool.frozen)
-            .map(|position| position.pool.principal)
-            .collect::<Vec<_>>();
-        if pools.is_empty() {
-            self.push_log("pool: no active registered pool for the selected asset");
-            return;
-        }
-        // Captures only this asset's pools so later refreshes cannot change the form's destination.
-        self.supply_form = Some(SupplyForm::new(asset, pools, action));
-        self.balances_panel = BalancesPanel::None;
-    }
-
-    /// Returns history for the selected token, including saved operations whose pool is no longer discoverable.
-    pub(super) fn supply_history_for_asset<'a>(
-        &'a self,
-        asset: &'a AssetId,
-    ) -> impl Iterator<Item = &'a SupplyOperation> {
-        self.supply_history.iter().filter(move |operation| {
-            operation.token.as_ref().is_some_and(|token| token.asset_id() == *asset)
-                || self.supplies.as_ref().is_some_and(|snapshot| {
-                    snapshot
-                        .positions
-                        .iter()
-                        .any(|position| position.asset == *asset && position.pool.principal == operation.request.pool)
-                })
+    /// Returns this account's pending operation for the selected pool and network.
+    pub(super) fn active_supply_operation(&self, pool: Principal) -> Option<&SupplyOperation> {
+        self.supply_history.iter().find(|operation| {
+            operation.active()
+                && operation.request.pool == pool
+                && operation.owner.to_text() == self.config.liquidator_principal
+                && operation.lending_canister.to_text() == self.config.lending_canister
+                && operation.ic_url == self.config.ic_url
         })
     }
 
-    /// Returns true only for this Main account, lending canister, and IC endpoint.
-    pub(super) fn supply_context_matches(&self, operation: &SupplyOperation) -> bool {
-        operation.owner.to_text() == self.config.liquidator_principal
-            && operation.lending_canister.to_text() == self.config.lending_canister
-            && operation.ic_url == self.config.ic_url
+    /// Reuses a pending request for the same pool and refuses a different intent until it is resolved.
+    pub(super) fn supply_request(
+        &mut self,
+        pool: Principal,
+        action: SupplyAction,
+        amount: String,
+    ) -> Result<SupplyRequest, SupplyError> {
+        let saved = self
+            .supply_requests
+            .iter()
+            .find(|request| request.pool == pool)
+            .or_else(|| self.active_supply_operation(pool).map(|operation| &operation.request));
+        if let Some(saved) = saved {
+            return if saved.action == action && saved.amount == amount {
+                Ok(saved.clone())
+            } else {
+                Err(SupplyError::Busy)
+            };
+        }
+        let request = SupplyRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            pool,
+            action,
+            amount,
+        };
+        self.supply_requests.push(request.clone());
+        Ok(request)
     }
 
-    /// Keeps the last successful journal history when a read-only refresh fails.
-    pub(super) fn apply_supply_history(&mut self, result: Result<Vec<SupplyOperation>, String>) {
-        match result {
-            Ok(operations) => {
-                self.supply_history = operations;
-                self.supply_history_error = None;
+    /// Applies a matching reply without replacing the original request after an unconfirmed send.
+    pub(super) fn apply_supply_reply(&mut self, id: &str, reply: Result<SupplyOperation, SupplyError>) {
+        let expected = self
+            .supply_requests
+            .iter()
+            .find(|request| request.id == id)
+            .or_else(|| {
+                self.supply_history
+                    .iter()
+                    .find(|operation| operation.request.id == id)
+                    .map(|op| &op.request)
+            });
+        let Some(expected) = expected else { return };
+        let reply = match reply {
+            Ok(operation) if operation.request != *expected => Err(SupplyError::Unavailable(
+                "reply does not match the submitted request".into(),
+            )),
+            reply => reply,
+        };
+        self.last_supply_reply = Some(Instant::now());
+        if let Ok(operation) = &reply {
+            self.supply_history.retain(|saved| saved.request.id != id);
+            self.supply_history.insert(0, operation.clone());
+            if !operation.active() {
+                self.supply_requests.retain(|request| request.id != id);
             }
-            Err(error) => self.supply_history_error = Some(error),
         }
+        self.withdraw.in_flight = false;
+        self.withdraw.supply_result = Some(reply);
+    }
+
+    /// Keeps cached status on failure and ignores history reads started before a newer command reply.
+    pub(super) fn apply_supply_history(&mut self, started_at: Instant, result: Result<Vec<SupplyOperation>, String>) {
+        let operations = match result {
+            Ok(operations) => operations,
+            Err(error) => {
+                self.supply_history_error = Some(error);
+                return;
+            }
+        };
+        if self.last_supply_reply.is_some_and(|reply| started_at <= reply) {
+            return;
+        }
+        if let Some(request) = &self.withdraw.supply_request {
+            if let Some(saved) = operations.iter().find(|op| op.request == *request) {
+                self.withdraw.supply_result = Some(Ok(saved.clone()));
+            }
+        }
+        self.supply_requests
+            .retain(|request| !operations.iter().any(|op| op.request.id == request.id && !op.active()));
+        self.supply_history = operations;
+        self.supply_history_error = None;
     }
 
     /// Keeps the last successful supply snapshot when a refresh fails.
@@ -488,9 +567,10 @@ impl App {
 
             balances_panel: BalancesPanel::None,
             deposit: DepositState::default(),
-            supply_form: None,
             supply_history: Vec::new(),
             supply_history_error: None,
+            supply_requests: Vec::new(),
+            last_supply_reply: None,
 
             withdraw_assets,
             withdraw: WithdrawState::new(),

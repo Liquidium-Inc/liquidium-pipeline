@@ -8,7 +8,7 @@ mod log_source;
 mod logging;
 mod reconcile;
 mod snapshots;
-mod supply_ui;
+mod supply_runtime;
 mod views;
 mod withdraw;
 
