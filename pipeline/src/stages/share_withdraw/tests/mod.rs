@@ -9,7 +9,7 @@ use liquidium_pipeline_core::types::protocol_types::{
 };
 
 use crate::executors::executor::ExecutorRequest;
-use crate::liquidation::share_position_adapter::{MockSharePositions, SharePosition, WithdrawAccepted};
+use crate::liquidation::share_position_adapter::{MockSharePositions, SharePosition, WithdrawAccepted, ledger_of};
 use crate::persistance::sqlite::SqliteWalStore;
 use crate::stages::executor::{ExecutionReceipt, ExecutionStatus};
 use crate::swappers::model::SwapRequest;
@@ -180,6 +180,8 @@ const SHARES: u64 = 777;
 
 fn position(native: u64, shares: u64) -> SharePosition {
     SharePosition {
+        ledger: ledger_of(&token("ckBTC", 10)).unwrap(),
+        lending_index: None,
         native: Nat::from(native),
         shares: Nat::from(shares),
     }
@@ -193,7 +195,11 @@ fn liquid_pool(liquidity: u64, deposited: u64) -> MockSharePositions {
         .returning(move |_| Ok(Nat::from(liquidity)));
     positions
         .expect_position()
-        .returning(move |_, _| Ok(position(deposited, SHARES)));
+        .returning(move |_, _, ledger| {
+            let position = position(deposited, SHARES);
+            assert_eq!(ledger, position.ledger);
+            Ok(position)
+        });
     positions.expect_newest_index().returning(|_, _| Ok(500));
     positions
 }

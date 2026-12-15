@@ -90,7 +90,7 @@ async fn a_pool_without_liquidity_sends_no_withdraw() {
     positions.expect_available_liquidity().returning(|_| Ok(Nat::from(0u8)));
     positions
         .expect_position()
-        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+        .returning(|_, _, _| Ok(position(SEIZED, SHARES)));
     positions.expect_withdraw().times(0);
     fixture.tick(positions).await;
 
@@ -230,7 +230,7 @@ async fn an_unknown_outcome_is_retried_only_with_proof_that_the_call_did_not_run
         let mut positions = MockSharePositions::new();
         positions
             .expect_position()
-            .returning(|_, _| Ok(position(SEIZED + 1, SHARES)));
+            .returning(|_, _, _| Ok(position(SEIZED + 1, SHARES)));
         positions.expect_withdraw().times(0);
         positions
     };
@@ -295,7 +295,7 @@ async fn an_old_start_does_not_expire_a_newer_signed_request() {
     positions
         .expect_position()
         .times(1)
-        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+        .returning(|_, _, _| Ok(position(SEIZED, SHARES)));
     positions.expect_withdraw().times(0);
 
     fixture.tick(positions).await;
@@ -314,7 +314,7 @@ async fn an_unchanged_reply_after_the_deadline_does_not_make_an_early_read_safe(
     let deadline = now_ts() + 2;
     with_submitting_withdraw(&fixture, Some((deadline - CLOCK_MARGIN_SECS) as u64), now_ts() - 181).await;
     let mut early = MockSharePositions::new();
-    early.expect_position().times(1).returning(move |_, _| {
+    early.expect_position().times(1).returning(move |_, _, _| {
         assert!(now_ts() <= deadline, "the position read must start before the deadline");
         std::thread::sleep(Duration::from_secs(3));
         assert!(now_ts() > deadline, "the reply must arrive after the deadline");
@@ -332,7 +332,7 @@ async fn an_unchanged_reply_after_the_deadline_does_not_make_an_early_read_safe(
     fresh
         .expect_position()
         .times(1)
-        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+        .returning(|_, _, _| Ok(position(SEIZED, SHARES)));
     fresh.expect_withdraw().times(0);
     fixture.tick(fresh).await;
     assert!(fixture.holding("7").await.open.is_none());
@@ -346,7 +346,7 @@ async fn an_unknown_withdraw_without_a_saved_expiry_needs_an_operator() {
     let mut positions = MockSharePositions::new();
     positions
         .expect_position()
-        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+        .returning(|_, _, _| Ok(position(SEIZED, SHARES)));
     positions.expect_withdraw().times(0);
 
     fixture.tick(positions).await;
@@ -369,7 +369,7 @@ async fn an_unknown_outcome_with_a_smaller_position_goes_to_an_operator() {
     fixture.tick(positions).await;
 
     let mut emptied = MockSharePositions::new();
-    emptied.expect_position().returning(|_, _| Ok(position(0, 0)));
+    emptied.expect_position().returning(|_, _, _| Ok(position(0, 0)));
     emptied.expect_withdraw().times(0);
     fixture.tick(emptied).await;
     let (row, _) = fixture.row("7").await;
@@ -391,7 +391,7 @@ async fn interest_does_not_hide_a_withdraw_that_ran() {
     let mut grown = MockSharePositions::new();
     grown
         .expect_position()
-        .returning(|_, _| Ok(position(SEIZED + 5, SHARES - 1)));
+        .returning(|_, _, _| Ok(position(SEIZED + 5, SHARES - 1)));
     grown.expect_withdraw().times(0);
     fixture.tick(grown).await;
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::OperatorRequired);

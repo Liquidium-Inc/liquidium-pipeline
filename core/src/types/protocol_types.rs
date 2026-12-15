@@ -220,6 +220,9 @@ pub struct LendingPositionView {
     pub deposited_native_now: Nat,
     /// The supply shares. Interest does not change this number.
     pub deposit_scaled: Nat,
+    /// Returns the current lending index when present in the canister response.
+    #[serde(default)]
+    pub lending_index_now: Option<Nat>,
 }
 
 #[derive(Debug, CandidType, Serialize, Deserialize, Clone, PartialEq, Eq)]

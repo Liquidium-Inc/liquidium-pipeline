@@ -6,7 +6,7 @@ use std::{
 use crate::config::ConfigTrait;
 use crate::constants::repay_buffer_native_units;
 use crate::executors::executor::ExecutorRequest;
-use crate::liquidation::share_payout_policy::{LiquidityBudget, LiquidityPayoutPolicy};
+use crate::liquidation::payout_policy::{CollateralBudget, LiquidityPayoutPolicy, PayoutSelectionError};
 
 use crate::approval_state::ApprovalState;
 use crate::liquidation::collateral_service::CollateralServiceTrait;
@@ -168,23 +168,36 @@ where
         self
     }
 
-    /// Returns the configured profile when the collateral pool cannot pay `seized` as tokens.
-    async fn collateral_share_receiver(
+    /// Selects collateral payout and reserves token liquidity for the accepted candidate.
+    async fn plan_collateral_payout(
         &self,
-        liquidity: Option<&mut LiquidityBudget<'_>>,
+        budget: &mut CollateralBudget,
         pool: Principal,
         token: &ChainToken,
         seized: &Nat,
-    ) -> Option<Principal> {
-        let (Some(payout), Some(liquidity)) = (&self.share_payout, liquidity) else {
-            return None;
+    ) -> Result<Option<Principal>, PayoutSelectionError> {
+        let Some(payout) = &self.share_payout else {
+            return Ok(None);
         };
-        if *seized == 0u8 || !liquidity.wants_shares(pool, seized).await {
-            return None;
+        if *seized == 0u8 {
+            return Ok(None);
         }
-        let amount = ChainTokenAmount::from_raw(token.clone(), seized.clone());
-        info!("🧾 Share payout: pool {pool} cannot pay {} now", amount.formatted());
-        Some(payout.profile)
+        let selection = match payout.policy.select(budget, pool, seized, payout.profile).await {
+            Ok(selection) => selection,
+            Err(PayoutSelectionError::Unavailable { reason, .. }) => {
+                // Keeps the existing wallet token payout when liquidity cannot be read.
+                warn!("share payout check skipped for pool {pool}: {reason}");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        budget.reserve(pool, seized, selection)?;
+        let receiver = selection.share_receiver();
+        if receiver.is_some() {
+            let amount = ChainTokenAmount::from_raw(token.clone(), seized.clone());
+            info!("🧾 Share payout: pool {pool} cannot pay {} now", amount.formatted());
+        }
+        Ok(receiver)
     }
 
     fn debt_approval_needed(&self, token: &ChainToken) -> bool {
@@ -565,7 +578,7 @@ where
     async fn process(&self, users: &'a Vec<LiquidatebleUser>) -> Result<Vec<ExecutorRequest>, String> {
         let mut result: Vec<ExecutorRequest> = Vec::new();
         // The liquidations of the last pass ran before this one, so this budget starts from the chain.
-        let mut pool_liquidity = self.share_payout.as_ref().map(|payout| payout.policy.start_pass());
+        let mut pool_liquidity = CollateralBudget::default();
 
         // Prefetch balances for all debt assets we might need
         let mut balances = self.prefetch_balances_for_users(users).await?;
@@ -922,13 +935,14 @@ where
             }
 
             let collateral_share_receiver = self
-                .collateral_share_receiver(
-                    pool_liquidity.as_mut(),
+                .plan_collateral_payout(
+                    &mut pool_liquidity,
                     collateral_position.pool_id,
                     &collateral_token,
                     &gross_estimated_collateral,
                 )
-                .await;
+                .await
+                .map_err(|error| format!("collateral payout planning failed: {error}"))?;
 
             // The trader account receives collateral for a swap (audit L03).
             // A share payout credits the resolved lending profile; change still goes to the main account.
@@ -1544,19 +1558,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pool_that_can_pay_keeps_the_token_payout_to_the_trader() {
-        let (strategy, user) = swap_case();
-        // The pool can pay exactly the seized amount before the ledger fee.
-        let policy = policy_with_liquidity(200_000_000);
+    async fn wallet_token_payout_reaches_the_trader_with_known_or_unknown_liquidity() {
+        for liquidity in [Ok(Nat::from(200_000_000u64)), Err("query failed".to_string())] {
+            let (strategy, user) = swap_case();
+            let mut positions = MockSharePositions::new();
+            positions.expect_available_liquidity().times(1).returning(move |_| liquidity.clone());
+            let policy = LiquidityPayoutPolicy::new(Arc::new(positions), 0);
 
-        let res = strategy
-            .with_share_payout(Principal::management_canister(), policy)
-            .process(&vec![user])
-            .await
-            .unwrap();
+            let res = strategy
+                .with_share_payout(Principal::management_canister(), policy)
+                .process(&vec![user])
+                .await
+                .unwrap();
 
-        assert_eq!(res[0].liquidation.collateral_share_receiver, None);
-        assert_eq!(res[0].liquidation.receiver_address, p("aaaaa-aa"));
+            assert_eq!(res.len(), 1);
+            assert_eq!(res[0].liquidation.collateral_share_receiver, None);
+            assert_eq!(res[0].liquidation.receiver_address, p("aaaaa-aa"));
+        }
     }
 
     #[tokio::test]

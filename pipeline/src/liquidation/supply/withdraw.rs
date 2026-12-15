@@ -2,7 +2,7 @@
 use super::prepare::{PreparationError, requested_amount};
 use super::{SupplyError, SupplyOperation, SupplyOperations, SupplyPhase, state::WithdrawalPayout};
 use crate::liquidation::share_position_adapter::{
-    PayoutQuery, SharePosition, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure,
+    PayoutQuery, SharePosition, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure, ledger_of,
 };
 use crate::utils::now_ts;
 use candid::{Nat, Principal};

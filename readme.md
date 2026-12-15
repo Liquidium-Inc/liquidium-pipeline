@@ -58,14 +58,14 @@ flowchart TD
     G -->|Wallet| H[Existing authorization and funding flow]
     G -->|Supply| I[Check linked profile, no debt and supplied balance]
     I --> J[Authorize supply request with caller and expiry]
-    H --> K{Configured collateral payout policy}
+    H --> K{SHARE_PAYOUT_ENABLED}
     J --> K
-    K -->|Tokens| L[Require collateral liquidity]
-    K -->|Supply shares| M[Credit authorized profile]
-    K -->|Auto| N[Select tokens or shares from liquidity]
+    K -->|False| L[Require collateral liquidity]
+    K -->|True| N[Select tokens or shares from liquidity and margin]
+    N -->|Tokens| L
+    N -->|Shares| M[Credit authorized profile]
     L --> O[Persist exact submission intent, then submit]
     M --> O
-    N --> O
     O --> P{Submission outcome}
     P -->|Accepted| Q[Persist liquidation ID and funding metadata]
     P -->|Ambiguous| R[Reconcile original submission and canister records]
@@ -124,6 +124,8 @@ See [`config.env`](config.env) for the complete, annotated list of configuration
 - **Bad debt:** `BUY_BAD_DEBT=true` also repays unprofitable and zero-collateral debt (a zero-collateral repayment can lose the full repaid amount); `MULTI_VENUE_BAD_DEBT_MIN_NET_EDGE_BPS` (default `-500`) only governs swap planning afterwards. Normal settlement uses `MULTI_VENUE_SETTLEMENT_MIN_NET_EDGE_BPS` (default `-150`).
 - **Share payout:** `SHARE_PAYOUT_ENABLED` (default `true`) takes collateral as pool supply shares when free liquidity is below seized collateral plus `SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS` (default `500`), then withdraws when liquidity returns.
   - **No cap & price risk:** nothing caps total held shares; watch `share_holding_total`, `share_holding_total_usd`, and low-balance alerts. Turning `SHARE_PAYOUT_ENABLED=false` stops new share liquidations while still withdrawing existing held rows.
+
+The supply-funded planner validates `LIQUIDATION_PREFERENCE` (default `wallet,supply`), optional `LIQUIDATION_FUNDING_PROFILE`, and `SUPPLY_COLLATERAL_SLIPPAGE_BPS` (default `500`). It tries each source for the full target before attempting partial sizing in preference order, with no combined wallet/supply offer. `SHARE_PAYOUT_ENABLED` remains the only payout switch. The planner is implemented independently; connecting it to live submission is the next implementation phase, so the daemon still uses its existing wallet-funded strategy.
 
 ### Parked Rows & Operator Reconciliation
 
