@@ -47,6 +47,7 @@ pub(super) fn make_execution_receipt(liq_id: u128) -> ExecutionReceipt {
     };
 
     let liq_result = LiquidationResult {
+        supply_funding: None,
         id: liq_id,
         timestamp: 0,
         amounts: LiquidationAmounts {
@@ -105,6 +106,7 @@ pub(super) fn make_execution_receipt_with_assets(
     };
 
     let liq_result = LiquidationResult {
+        supply_funding: None,
         id: liq_id,
         timestamp: 0,
         amounts: LiquidationAmounts {

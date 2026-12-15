@@ -7,6 +7,7 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 
 - [Features](#features)
 - [At a Glance](#at-a-glance)
+- [Supply-Funded Liquidation Implementation](#supply-funded-liquidation-implementation)
 - [Quick Install](#quick-install)
 - [Configuration](#configuration)
 - [Identity Management](#identity-management)
@@ -38,6 +39,48 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 - **Required env vars (minimum):** `MNEMONIC_FILE`, `IC_URL`, `EVM_RPC_URL`, `LENDING_CANISTER`, `DEBT_ASSETS`, `COLLATERAL_ASSETS`.
 - **Primary operations:** `liquidator run`, `liquidator tui`, `liquidator balance`, `liquidator withdraw`, `liquidator reconcile`, `liquidator account show`.
 - **Persistence:** Single SQLite WAL (`DB_PATH`) shared by discovery, execution, and TUI. The older two-database layout (`LIQUIDATIONS_DB_PATH` / `intake_import_state`) is rejected at startup rather than auto-migrated; reconcile those files before upgrading.
+
+---
+
+## Supply-Funded Liquidation Implementation
+
+The diagram shows the agreed target behavior. The API bindings are in place; funding selection, supply submission, recovery, and automatic resupply are being implemented in phases.
+
+```mermaid
+flowchart TD
+    A[Discover liquidation candidate] --> B[Build native-unit quote]
+    B --> C[Try configured funding order]
+    C --> D{Full target covered?}
+    D -->|Yes| E[Select first eligible source]
+    D -->|Neither source| F[Try partial sizing in preference order]
+    F --> E
+    E --> G{Funding source}
+    G -->|Wallet| H[Existing authorization and funding flow]
+    G -->|Supply| I[Check linked profile, no debt and supplied balance]
+    I --> J[Authorize supply request with caller and expiry]
+    H --> K{Configured collateral payout policy}
+    J --> K
+    K -->|Tokens| L[Require collateral liquidity]
+    K -->|Supply shares| M[Credit authorized profile]
+    K -->|Auto| N[Select tokens or shares from liquidity]
+    L --> O[Persist exact submission intent, then submit]
+    M --> O
+    N --> O
+    O --> P{Submission outcome}
+    P -->|Accepted| Q[Persist liquidation ID and funding metadata]
+    P -->|Ambiguous| R[Reconcile original submission and canister records]
+    R -->|Acceptance established| Q
+    R -->|Unresolved| S[Keep reservation and block replacement]
+    Q --> T[Track repayment and collateral delivery separately]
+    T --> U{Collateral received}
+    U -->|Tokens| V[Existing token settlement]
+    U -->|Shares| W[Record holding and withdraw when liquidity returns]
+    W --> V
+    V --> X{Original funding source}
+    X -->|Wallet| Y[Keep existing proceeds destination]
+    X -->|Supply| Z[Journal resupply of recovered debt tokens and profit]
+    Z --> AA[Confirm deposit credit without duplicate transfers]
+```
 
 ---
 

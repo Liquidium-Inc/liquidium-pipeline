@@ -554,6 +554,7 @@ fn receipt_of(origin: RowOrigin) -> ExecutionReceipt {
             min_collateral_amount: Nat::from(0u8),
         },
         liquidation_result: Some(LiquidationResult {
+            supply_funding: None,
             id: 1,
             timestamp: 0,
             amounts: LiquidationAmounts {
@@ -3233,6 +3234,7 @@ async fn legacy_receipt_without_debt_oracle_price_skips_only_the_oracle_guard() 
             min_collateral_amount: Nat::from(0u8),
         },
         liquidation_result: Some(LiquidationResult {
+            supply_funding: None,
             id: 1,
             timestamp: 0,
             amounts: LiquidationAmounts {

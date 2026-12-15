@@ -711,6 +711,7 @@ fn receipt_with_id(liquidation_id: u128) -> ExecutionReceipt {
             min_collateral_amount: Nat::from(0u8),
         },
         liquidation_result: Some(LiquidationResult {
+            supply_funding: None,
             id: liquidation_id,
             timestamp: 0,
             amounts: LiquidationAmounts {
