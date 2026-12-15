@@ -1,5 +1,6 @@
 //! Looks for the payout of an accepted withdraw, and clears a withdraw with an unknown outcome.
 use super::*;
+use crate::liquidation::share_position_adapter::ledger_of;
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub(super) async fn check_payout(
@@ -78,9 +79,10 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         expiry_timestamp: Option<u64>,
     ) -> Result<(), String> {
         let read_started_at = now_ts().max(0) as u64;
+        let ledger = ledger_of(&entry.wrapper.receipt.request.collateral_asset)?;
         let position = self
             .positions
-            .position(entry.holding.profile, entry.holding.pool)
+            .position(entry.holding.profile, entry.holding.pool, ledger)
             .await?;
         if position.shares != shares_before {
             let note = format!(

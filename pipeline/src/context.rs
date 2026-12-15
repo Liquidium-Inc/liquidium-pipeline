@@ -501,12 +501,14 @@ mod tests {
     use candid::Principal;
     use ic_agent::identity::AnonymousIdentity;
 
+    use crate::liquidation::funding_policy::FundingConfig;
     use super::*;
 
     fn test_config() -> Arc<Config> {
         let evm_test_private_key = std::env::var("EVM_TEST_PRIVATE_KEY").unwrap_or_default();
 
         Arc::new(Config {
+            liquidation_funding: FundingConfig::parse(None, None, None).unwrap(),
             icpswap_mnemonic: Arc::from(
                 "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             ),

@@ -1,7 +1,7 @@
 //! Starts a withdraw: reads the pool and the position, decides the amount, and calls the canister.
 use super::withdraw_rules::{AfterFailure, WithdrawInputs, WithdrawStep, after_failure, next_withdraw};
 use super::*;
-use crate::liquidation::share_position_adapter::SharePosition;
+use crate::liquidation::share_position_adapter::{SharePosition, ledger_of};
 
 /// A withdraw whose intent is saved, ready for the call.
 struct SavedIntent {
@@ -36,8 +36,9 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// Returns the next step of the row by the withdraw rules, and the position that the rules used.
     async fn next_step(&self, entry: &HeldRow) -> Result<(WithdrawStep, SharePosition), String> {
         let pool = entry.holding.pool;
+        let ledger = ledger_of(&entry.wrapper.receipt.request.collateral_asset)?;
         let liquidity = self.positions.available_liquidity(pool).await?;
-        let position = self.positions.position(entry.holding.profile, pool).await?;
+        let position = self.positions.position(entry.holding.profile, pool, ledger).await?;
         let step = next_withdraw(&WithdrawInputs {
             remaining: entry.holding.remaining(),
             min_withdraw: Self::min_withdraw(entry),
