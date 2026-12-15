@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use candid::{Nat, Principal};
+use candid::Principal;
 use chrono::Local;
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use liquidium_pipeline_core::{
     tokens::{
         asset_id::AssetId,
-        chain_token::ChainToken,
         chain_token_amount::ChainTokenAmount,
         token_registry::{TokenRegistry, TokenRegistryTrait},
     },
@@ -16,7 +15,10 @@ use liquidium_pipeline_core::{
 };
 
 use crate::context::PipelineContext;
-use crate::liquidation::share_position_adapter::{LendingSharePositions, SharePositions};
+use crate::liquidation::{
+    share_position_adapter::LendingSharePositions,
+    supply_adapter::{read_supply_account, read_supply_profile, token_for_ledger},
+};
 
 use super::app::{
     App, BalanceRowData, BalancesSnapshot, ProfitBySymbol, ProfitsSnapshot, SuppliesSnapshot,
@@ -28,17 +30,9 @@ use super::format;
 /// Returns the liquidator's linked share profile without registering one.
 pub(super) async fn fetch_share_profile(ctx: &PipelineContext) -> Result<Option<Principal>, String> {
     let caller = ctx.agent.get_principal().map_err(|error| error.to_string())?;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        crate::liquidation::share_profile_adapter::get_share_profile(
-            ctx.agent.as_ref(),
-            &ctx.config.lending_canister,
-            caller,
-        ),
-    )
-    .await
-    .map_err(|_| "profile lookup timed out".to_string())?
-    .map_err(|error| error.to_string())
+    read_supply_profile(ctx.agent.as_ref(), ctx.config.lending_canister, caller)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub(super) async fn fetch_balances_snapshot(
@@ -98,30 +92,26 @@ pub(super) fn refresh_supplies(
 pub(super) async fn fetch_supplies_snapshot(
     ctx: Arc<PipelineContext>,
 ) -> Result<SuppliesSnapshot, SupplySnapshotError> {
-    let (pools, profile) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let pools =
-            crate::liquidation::supply_adapter::list_supply_pools(ctx.agent.as_ref(), ctx.config.lending_canister)
-                .await
-                .map_err(SupplySnapshotError::Pools)?;
-        let profile = fetch_share_profile(&ctx).await.map_err(SupplySnapshotError::Profile)?;
-        Ok::<_, SupplySnapshotError>((pools, profile))
-    })
-    .await
-    .map_err(|_| SupplySnapshotError::Timeout)??;
+    let caller = ctx
+        .agent
+        .get_principal()
+        .map_err(|error| SupplySnapshotError::Profile(error.to_string()))?;
+    let account = read_supply_account(ctx.agent.as_ref(), ctx.config.lending_canister, caller).await?;
+    let profile = account.profile;
     let positions = LendingSharePositions::new(
         ctx.agent.clone(),
         Arc::new(IndexLedgerHistory::new(ctx.agent.clone())),
         ctx.config.lending_canister,
         ctx.config.liquidator_principal,
     );
-    let pool_tokens = pools.into_iter().filter_map(|pool| {
+    let pool_tokens = account.pools.iter().filter_map(|pool| {
         let AssetType::CkAsset(ledger) = &pool.asset_type else { return None; };
-        let token = ctx.registry.tokens.values().find(|token| matches!(token,
-            ChainToken::Icp { ledger: token_ledger, .. } if token_ledger == ledger))?.clone();
-        Some((pool, token))
+        let token = token_for_ledger(&ctx.registry, *ledger)?;
+        Some((pool.clone(), *ledger, token))
     });
-    let mut entries = futures::future::join_all(pool_tokens.map(|(pool, token)| {
+    let mut entries = futures::future::join_all(pool_tokens.map(|(pool, ledger, token)| {
         let positions = &positions;
+        let account = &account;
         let ctx = &ctx;
         async move {
             let deposit_address = async {
@@ -143,17 +133,7 @@ pub(super) async fn fetch_supplies_snapshot(
                 }
             };
             let native = async {
-                match profile {
-                    Some(profile) => tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        positions.position(profile, pool.principal),
-                    )
-                    .await
-                    .map_err(|_| SupplyQueryError::Timeout)
-                    .and_then(|result| result.map_err(SupplyQueryError::Query))
-                    .map(|position| position.native),
-                    None => Ok(Nat::from(0u8)),
-                }
+                account.position(positions, pool.principal, ledger).await.map(|position| position.native)
             };
             let (native, deposit_address) = tokio::join!(native, deposit_address);
             let supplied = native.map(|raw| ChainTokenAmount::from_raw(token.clone(), raw));

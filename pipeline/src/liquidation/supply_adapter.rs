@@ -1,7 +1,22 @@
 //! Reads the pools available for supply management.
 use candid::{Encode, Principal};
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
+use liquidium_pipeline_core::tokens::{chain_token::ChainToken, token_registry::TokenRegistry};
 use liquidium_pipeline_core::types::protocol_types::{LendingInflowSubaccount, LendingSupplyPool};
+
+#[path = "supply/read.rs"]
+mod read;
+
+pub use read::{SupplyAccount, SupplyAccountError, SupplyQueryError, read_supply_account, read_supply_profile};
+
+/// Returns the registered ICP token for a known pool ledger.
+pub fn token_for_ledger(registry: &TokenRegistry, ledger: Principal) -> Option<ChainToken> {
+    registry
+        .tokens
+        .values()
+        .find(|token| matches!(token, ChainToken::Icp { ledger: token_ledger, .. } if *token_ledger == ledger))
+        .cloned()
+}
 
 pub async fn list_supply_pools<A: PipelineAgent>(
     agent: &A,

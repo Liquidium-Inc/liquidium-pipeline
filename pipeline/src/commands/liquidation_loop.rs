@@ -40,7 +40,7 @@ use crate::{
     operator::OperatorDesk,
     liquidation::collateral_service::CollateralService,
     liquidation::intent_recovery::IntentRecovery,
-    liquidation::share_payout_policy::LiquidityPayoutPolicy,
+    liquidation::payout_policy::LiquidityPayoutPolicy,
     liquidation::share_position_adapter::{LendingSharePositions, SharePositions},
     stages::share_withdraw_watcher::ShareWithdrawWatcher,
     persistance::{
@@ -222,6 +222,7 @@ async fn init(
     String,
 > {
     let config = ctx.config.clone();
+    tracing::debug!(funding_policy = ?config.get_liquidation_funding(), "Loaded liquidation funding planning settings");
     let agent = ctx.agent.clone();
     let registry = ctx.registry.clone();
     let db = Arc::new(SqliteWalStore::new(&config.db_path).map_err(|e| format!("could not connect to db: {e:#}"))?);

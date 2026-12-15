@@ -1,9 +1,9 @@
 //! Checks a queued request before preparing its funding or withdrawal.
 use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase};
 use crate::liquidation::{
-    share_position_adapter::SharePositions,
+    share_position_adapter::{SharePositions, ledger_of},
     share_profile_adapter::{get_share_profile, resolve_share_profile},
-    supply_adapter::list_supply_pools,
+    supply_adapter::{list_supply_pools, token_for_ledger},
 };
 use candid::{Nat, Principal};
 use liquidium_pipeline_core::{
@@ -57,7 +57,8 @@ impl SupplyOperations {
         let token = self.checked_pool_token(pool, deposit).await?;
         operation.token = Some(token.clone());
         let profile = self.supply_profile(operation.owner, deposit).await?;
-        let position = self.positions.position(profile, pool).await?;
+        let ledger = ledger_of(&token)?;
+        let position = self.positions.position(profile, pool, ledger).await?;
         match operation.request.action {
             SupplyAction::Deposit { source } => self.prepare_deposit(operation, source, token, profile, position).await,
             SupplyAction::Withdraw => self.prepare_withdrawal(operation, token, profile, position).await,
@@ -87,12 +88,7 @@ impl SupplyOperations {
         let AssetType::CkAsset(ledger) = pool_info.asset_type else {
             return Err(PreparationError::Rejected("pool ledger is unknown".into()));
         };
-        self.ctx
-            .registry
-            .tokens
-            .values()
-            .find(|t| matches!(t, ChainToken::Icp { ledger: l, .. } if *l == ledger))
-            .cloned()
+        token_for_ledger(&self.ctx.registry, ledger)
             .ok_or_else(|| PreparationError::Rejected("pool ledger is not in the token registry".into()))
     }
 

@@ -4,7 +4,7 @@ use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase, Supply
 use crate::{
     context::build_ic_agent,
     liquidation::{
-        share_position_adapter::{SharePosition, SharePositions},
+        share_position_adapter::{SharePosition, SharePositions, ledger_of},
         share_profile_adapter::verify_share_profile,
         supply_adapter::{check_deposit, deposit_subaccount},
     },
@@ -161,6 +161,8 @@ impl SupplyOperations {
         subaccount: Vec<u8>,
     ) -> Result<(), String> {
         let pool = operation.request.pool;
+        let token = operation.token.as_ref().ok_or("missing operation token")?;
+        let ledger = ledger_of(token)?;
         // Retries only the pool sweep after the funding transfer has a confirmed receipt.
         let reply = check_deposit(self.ctx.agent.as_ref(), pool, subaccount).await;
         operation.note = Some(match reply {
@@ -168,7 +170,7 @@ impl SupplyOperations {
             Err(e) => format!("deposit sent; credit check pending: {e}"),
         });
         // Checks minted shares so interest growth alone cannot confirm the deposit.
-        if self.positions.position(profile, pool).await?.shares > shares_before {
+        if self.positions.position(profile, pool, ledger).await?.shares > shares_before {
             operation.phase = SupplyPhase::Completed { receipt: transfer };
         } else if operation.review_due() {
             operation

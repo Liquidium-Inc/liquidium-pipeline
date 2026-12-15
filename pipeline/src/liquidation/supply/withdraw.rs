@@ -2,7 +2,7 @@
 use super::prepare::{PreparationError, requested_amount};
 use super::{CLOCK_MARGIN_SECS, MAX_PAYOUT_FEES, SupplyOperation, SupplyOperations, SupplyPhase};
 use crate::liquidation::share_position_adapter::{
-    PayoutQuery, SharePosition, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure,
+    PayoutQuery, SharePosition, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure, ledger_of,
 };
 use crate::utils::now_ts;
 use candid::{Nat, Principal};
@@ -91,7 +91,10 @@ impl SupplyOperations {
         let pool = operation.request.pool;
         let read_started = now_ts();
         if read_started > expiry as i64 + CLOCK_MARGIN_SECS {
-            operation.observe_withdrawal(self.positions.position(profile, pool).await?.shares, read_started);
+            let token = operation.token.as_ref().ok_or("missing operation token")?;
+            let ledger = ledger_of(token)?;
+            let position = self.positions.position(profile, pool, ledger).await?;
+            operation.observe_withdrawal(position.shares, read_started);
         }
         Ok(())
     }
