@@ -73,6 +73,7 @@ fn held_record(id: &str, seized: u64, created_at: i64, with_swap: bool) -> LiqRe
             min_collateral_amount: Nat::from(0u8),
         },
         liquidation_result: Some(LiquidationResult {
+            supply_funding: None,
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(seized),
                 debt_repaid: Nat::from(50_000_000u64),

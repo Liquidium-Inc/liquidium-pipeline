@@ -222,6 +222,7 @@ mod tests {
 
     fn make_liq_result(liq_id: u128, collateral_status: TransferStatus) -> LiquidationResult {
         LiquidationResult {
+            supply_funding: None,
             id: liq_id,
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(0u32),

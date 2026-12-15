@@ -238,6 +238,7 @@ mod tests {
         ExecutionReceipt {
             request,
             liquidation_result: Some(LiquidationResult {
+                supply_funding: None,
                 id: 42,
                 timestamp: 0,
                 amounts: LiquidationAmounts {
