@@ -392,6 +392,7 @@ mod tests {
         ExecutionReceipt {
             request: request(),
             liquidation_result: Some(LiquidationResult {
+                supply_funding: None,
                 amounts: LiquidationAmounts {
                     collateral_received: Nat::from(100_000u64),
                     debt_repaid: Nat::from(90_000u64),

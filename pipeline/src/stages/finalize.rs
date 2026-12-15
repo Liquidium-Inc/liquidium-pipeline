@@ -930,6 +930,7 @@ mod tests {
 
     fn make_liq_result(liq_id: u128, collateral_status: TransferStatus, ts: u64) -> LiquidationResult {
         LiquidationResult {
+            supply_funding: None,
             id: liq_id,
             amounts: LiquidationAmounts {
                 // 1 ckUSDT, the amount of `make_swap_request`. A row that seized nothing never swaps.

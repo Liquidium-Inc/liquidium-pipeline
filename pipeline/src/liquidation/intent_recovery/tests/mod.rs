@@ -89,6 +89,7 @@ pub(super) fn result(id: u128, share_receiver: Option<Principal>) -> Liquidation
         status: TransferStatus::Success,
     };
     LiquidationResult {
+        supply_funding: None,
         amounts: LiquidationAmounts {
             collateral_received: Nat::from(6_554_695_335_714_284u64),
             debt_repaid: Nat::from(6_570_340u64),

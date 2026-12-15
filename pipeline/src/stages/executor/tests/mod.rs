@@ -57,6 +57,7 @@ fn make_request(borrower: Principal, debt_asset: ChainToken) -> ExecutorRequest 
 
 fn make_liquidation_result(id: u128) -> LiquidationResult {
     LiquidationResult {
+        supply_funding: None,
         amounts: LiquidationAmounts {
             collateral_received: Nat::from(0u8),
             debt_repaid: Nat::from(0u8),

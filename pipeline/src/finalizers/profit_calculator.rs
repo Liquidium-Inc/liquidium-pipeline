@@ -119,6 +119,7 @@ mod tests {
 
     fn liquidation(collateral_received: u64, debt_repaid: u64) -> LiquidationResult {
         LiquidationResult {
+            supply_funding: None,
             id: 1,
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(collateral_received),

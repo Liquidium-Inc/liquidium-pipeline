@@ -1,0 +1,668 @@
+type AccountType = variant {
+  Icrc : IcrcAccount;
+  Native : principal;
+  AccountIdentifier : text;
+  External : text;
+};
+type AddAccountRequest = record {
+  target_principal : principal;
+  chain : WalletType;
+  wallet_signature : SignatureScheme;
+  expiry_timestamp : nat64;
+};
+//
+// * To keep liquidations efficient, the pools may wrap
+// * the deposited assets into another asset type.
+// *
+// * This asset type is abstracted from the borrower/lenders but will be
+// * used by liquidators to streamline their execution process
+//
+type AssetType = variant { CkAsset : principal; Unknown };
+type Assets = variant { BTC; ETH; ICP; SOL; USDC; USDT; XAUT };
+type BorrowAssetRequest = record {
+  expiry_timestamp : nat64;
+  account : AccountType;
+  pool_id : principal;
+  amount : nat;
+};
+type BorrowingPower = record {
+  max_borrowable_usd : nat;
+  weighted_max_ltv : nat;
+};
+type Chains = variant { BTC; ETH; ICP; SOL };
+type ClaimFeeRequest = record {
+  // Pool from which the user is claiming protocol fees
+  pool_id : principal;
+};
+type ConsentInfo = record {
+  metadata : ConsentMessageMetadata;
+  consent_message : ConsentMessage;
+};
+type ConsentMessage = variant {
+  FieldsDisplayMessage : FieldsDisplay;
+  GenericDisplayMessage : text;
+};
+type ConsentMessageMetadata = record {
+  utc_offset_minutes : opt int16;
+  language : text;
+};
+type DepositRecoveryError = variant {
+  CallFailed : text;
+  PoolMismatch;
+  RelayedWalletSignatureRequired;
+  InvalidSignedTransaction : text;
+  InvalidDestination;
+  Busy;
+  InvalidChainId;
+  PoolNotFound;
+  InvalidRequestId;
+  InvalidGasLimit;
+  InvalidFee;
+  BindingMismatch;
+  Unauthorized;
+  FeeOutOfRange;
+  ResponseDecodeFailed : text;
+  BindingNotFound;
+  InvalidDepositAccountsCanister;
+  InvalidSourceAddress;
+  ValueOutOfRange;
+  CalldataTooLarge : record { max_bytes : nat32 };
+  BoundAssetOnDepositChain;
+  RequestIdConflict;
+  SigningFailed : text;
+};
+// Exact recovery intent approved by both the profile owner and Liquidium.
+type DepositRecoveryRequest = record {
+  request_id : text;
+  transaction : RecoveryEip1559Transaction;
+  expiry_timestamp : nat64;
+  source_address : text;
+  pool_id : principal;
+  profile : principal;
+};
+type DepositRecoverySignedEvent = record {
+  request_id : text;
+  transaction_hash : text;
+  admin : principal;
+  source_address : text;
+  pool_id : principal;
+  request_digest : text;
+  profile : principal;
+};
+type ErrorInfo = record { description : text };
+type FieldsDisplay = record {
+  fields : vec record { text; Value };
+  intent : text;
+};
+type IcpCallerAuth = record { "principal" : principal; subaccount : opt blob };
+type Icrc21Error = variant {
+  GenericError : record { description : text; error_code : nat };
+  InsufficientPayment : ErrorInfo;
+  UnsupportedCanisterCall : ErrorInfo;
+  ConsentMessageUnavailable : ErrorInfo;
+};
+type IcrcAccount = record { owner : principal; subaccount : opt blob };
+type InflowDetails = record {
+  id : text;
+  inflow_type : InflowType;
+  txid : text;
+  timestamp : nat64;
+  amount : nat;
+  receiver : principal;
+};
+type InflowType = variant { Repayment; Deposit };
+type InitializeAccountRequest = record { expiry_timestamp : nat64 };
+type LiqTxTarget = variant { Collateral; Change };
+type LiquidatablePosition = record {
+  collateral_amount : nat;
+  asset_type : AssetType;
+  debt_amount : nat;
+  asset : Assets;
+  account : principal;
+  pool_id : principal;
+  protocol_fee : nat64;
+  liquidation_bonus : nat64;
+  liquidation_threshold : nat64;
+};
+type LiquidatableUser = record {
+  health_factor : nat;
+  total_debt : nat;
+  account : principal;
+  positions : vec LiquidatablePosition;
+  weighted_liquidation_threshold : nat;
+};
+// Authorizes spending the specified funding profile's supply for these exact liquidation terms until expiry.
+type LiquidateFromSupplyRequest = record {
+  min_collateral_amount : nat;
+  expiry_timestamp : nat64;
+  funding_profile : principal;
+  liquidation : LiquidationRequest;
+};
+type LiquidationAmounts = record {
+  debt_repaid : nat;
+  // Collateral tokens for `receiver_address`, net of the ledger fee; `collateral_tx` tracks the transfer. Zero for a share payout.
+  collateral_received : nat;
+  // Native value of the supply shares credited to `collateral_share_receiver`. `None` when no shares were credited.
+  collateral_received_as_shares_native : opt nat;
+};
+type LiquidationInflowRecord = record {
+  debt_amount : nat;
+  collateral_pool_id : principal;
+  timestamp : nat64;
+  liquidator : principal;
+  debt_pool_id : principal;
+};
+// Liquidation terms and the destination for either underlying tokens or collateral supply shares.
+type LiquidationRequest = record {
+  debt_amount : nat;
+  receiver_address : principal;
+  collateral_pool_id : principal;
+  borrower : principal;
+  // An existing profile that receives collateral supply shares. Supply funding requires the authorized funding profile;
+  // wallet funding requires the caller's default ICP profile.
+  // `None` pays underlying tokens to `receiver_address`; share payouts need no pool liquidity.
+  collateral_share_receiver : opt principal;
+  debt_pool_id : principal;
+  buy_bad_debt : bool;
+};
+type LiquidationResult = record {
+  id : nat;
+  status : LiquidationStatus;
+  change_tx : TxStatus;
+  debt_asset : AssetType;
+  // Supplied position charged for repayment; absent for wallet-funded liquidations and legacy records.
+  supply_funding : opt LiquidationSupplyFunding;
+  collateral_share_receiver : opt principal;
+  amounts : LiquidationAmounts;
+  collateral_asset : AssetType;
+  timestamp : nat64;
+  collateral_tx : TxStatus;
+};
+type LiquidationStatus = variant {
+  CollateralTransferFailed : text;
+  FailedLiquidation : text;
+  InflowProcessed;
+  Success;
+  CoreExecuted;
+  ChangeTransferFailed : text;
+  Pending;
+};
+// Supply position used instead of a wallet transfer to fund a liquidation.
+type LiquidationSupplyFunding = record {
+  burned_supply_shares : nat;
+  funding_profile : principal;
+};
+type ListPositionsResponse = record {
+  total : nat64;
+  next_cursor : opt record { principal; principal };
+  positions : vec PositionView;
+};
+type ListProfilesResponse = record {
+  total : nat64;
+  next_cursor : opt principal;
+  profiles : vec record { principal; record { nat; UserStats } };
+};
+type OutflowDetails = record {
+  //
+  // * The outflow internal id
+  //
+  id : text;
+  //
+  // * Reference to the on chain txid
+  //
+  txid : opt text;
+  //
+  // * The type of outflow
+  //
+  outflow_type : OutflowType;
+  //
+  // * Reference to the internal system tx
+  //
+  outflow_ref : opt text;
+  //
+  // * Amount
+  //
+  amount : nat;
+  //
+  // * The receiver
+  //
+  receiver : AccountType;
+};
+type OutflowType = variant { Withdraw; FeeClaim; Borrow };
+//
+// * Each pool is it's has own canister that acts as a decentralized wallet
+// * for storing deposited funds
+//
+type Pool = record {
+  optimal_utilization_rate : nat;
+  "principal" : principal;
+  total_generated_interest_snapshot : nat;
+  asset_type : AssetType;
+  supply_cap : opt nat;
+  same_asset_borrowing : opt bool;
+  asset : Assets;
+  rate_slope_before : nat;
+  borrow_cap : opt nat;
+  overpay_refund_min : nat;
+  total_debt_at_last_sync : nat;
+  supply_at_last_sync : nat;
+  chain : Chains;
+  rate_slope_after : nat;
+  reserve_factor : nat64;
+  last_updated : opt nat64;
+  lending_index : nat;
+  protocol_liquidation_fee : nat64;
+  // Treasury’s aToken-equivalent in **scaled** shares (minted from reserve factor accruals)
+  treasury_supply_scaled : nat;
+  same_asset_borrowing_dust_threshold : nat;
+  borrow_index : nat;
+  base_rate : nat;
+  frozen : bool;
+  liquidation_bonus : nat64;
+  liquidation_threshold : nat64;
+  max_ltv : nat64;
+  repay_grace_period : opt nat64;
+  activation_fee : nat64;
+  pending_service_fees : nat;
+  total_supply_at_last_sync : nat;
+};
+type PoolEvents = variant {
+  DepositConfirmed : InflowDetails;
+  RepaymentConfirmed : RepaymentDetails;
+};
+type Position = record {
+  asset : Assets;
+  total_debt_interest : nat;
+  borrow_index_snapshot : nat;
+  lending_index_snapshot : nat;
+  debt_scaled : nat;
+  total_earned_interest : nat;
+  deposit_scaled : nat;
+  pool_id : principal;
+  unpaid_debt_interest : nat;
+  last_update : nat64;
+  user_profile : principal;
+};
+type PositionView = record {
+  lending_index_now : nat;
+  interest_since_snapshot : nat;
+  asset : Assets;
+  total_debt_interest : nat;
+  borrow_index_snapshot : nat;
+  debt_native_now : nat;
+  borrow_index_now : nat;
+  lending_index_snapshot : nat;
+  debt_scaled : nat;
+  total_earned_interest : nat;
+  deposit_scaled : nat;
+  earned_since_snapshot : nat;
+  deposited_native_now : nat;
+  pool_id : principal;
+  last_update : nat64;
+  user_profile : principal;
+};
+type ProfileCreatedEvent = record { wallet : Wallet; profile : principal };
+type ProtocolError = variant {
+  PositionNotFound;
+  Internal : text;
+  InvalidAddress : text;
+  InvalidTargetPrincipal;
+  SignatureError : SignatureVerificationError;
+  SupplyCapExceeded;
+  AccountNotFound;
+  NotAllowed : text;
+  PoolNotFound : text;
+  FeeClaimReceiverNotConfigured;
+  InsufficientCollateral;
+  ProfileNotFound;
+  SignatureExpiryTooFarInFuture;
+  MaxLtvExceeded;
+  ProfileAlreadyExists;
+  LiquidationNotFound : text;
+  HealthFactorTooLow;
+  NoLiquidity;
+  SignatureExpired;
+  BorrowingDisabled;
+  SameAssetBorrowingDisabled;
+  BorrowCapExceeded;
+  PoolFrozen;
+  TransferFailed : text;
+  AccountAlreadyLinked;
+  CannotRemoveSoleAccount;
+  InsufficientFunds;
+};
+type ProtocolEvent = record {
+  id : nat;
+  user : principal;
+  timestamp : nat64;
+  event_type : ProtocolEventType;
+};
+type ProtocolEventType = variant {
+  RepaymentRejected : record {
+    pool : principal;
+    error : ProtocolError;
+    details : RepaymentDetails;
+  };
+  AccountCreated : ProfileCreatedEvent;
+  DepositConfirmed : record { pool : principal; details : InflowDetails };
+  DepositRejected : record {
+    pool : principal;
+    error : ProtocolError;
+    details : InflowDetails;
+  };
+  AccountAdded : Wallet;
+  RefundScheduled : record {
+    pool : principal;
+    recipient : principal;
+    event_id : text;
+    amount : nat;
+    reason : RefundReason;
+  };
+  BorrowStateUpdated : bool;
+  LiquidationUnderlyingWithdrawal : record {
+    txid : text;
+    target : LiqTxTarget;
+    liquidation_id : nat;
+    account : text;
+    pool_id : text;
+    amount : nat;
+  };
+  PoolUpdated : Pool;
+  EmergencyPauseUpdated : bool;
+  RepaymentConfirmed : record { pool : principal; details : RepaymentDetails };
+  LiquidationExecuted : record {
+    result : LiquidationResult;
+    request : LiquidationRequest;
+  };
+  WithdrawalConfirmed : record { pool : principal; details : OutflowDetails };
+  BorrowConfirmed : record {
+    pool : principal;
+    details : OutflowDetails;
+    activation_fee : nat;
+  };
+  PoolRegistered : Pool;
+  DepositRecoverySigned : DepositRecoverySignedEvent;
+  AccountRemoved : Wallet;
+  LiquidationSharesCredited : record {
+    pool : principal;
+    supply_shares : nat;
+    liquidation_id : nat;
+    value_native : nat;
+  };
+  PoolRemoved : principal;
+};
+type RecoveryEip1559Transaction = record {
+  to : text;
+  value : nat;
+  max_priority_fee_per_gas : nat;
+  data : blob;
+  max_fee_per_gas : nat;
+  chain_id : nat64;
+  nonce : nat64;
+  gas_limit : nat64;
+};
+type RefundReason = variant { SupplyCap; Overpay; SameAssetBorrowing };
+type RemoveAccountRequest = record {
+  wallet_address : text;
+  expiry_timestamp : nat64;
+};
+type RepaymentDetails = record {
+  id : text;
+  txid : text;
+  account : principal;
+  timestamp : nat64;
+  amount : nat;
+};
+type Result = variant { Ok; Err : ProtocolError };
+type Result_1 = variant { Ok : OutflowDetails; Err : ProtocolError };
+type Result_10 = variant {
+  Ok : SignedRecoveryTransaction;
+  Err : DepositRecoveryError;
+};
+type Result_11 = variant { Ok : nat; Err : ProtocolError };
+type Result_2 = variant { Ok : LiquidationResult; Err : ProtocolError };
+type Result_3 = variant { Ok : record { nat; nat32 }; Err : text };
+type Result_4 = variant {
+  Ok : SupplyFundedLiquidationResult;
+  Err : ProtocolError;
+};
+type Result_5 = variant { Ok : ConsentInfo; Err : Icrc21Error };
+type Result_6 = variant { Ok : opt nat; Err : ProtocolError };
+type Result_7 = variant { Ok : principal; Err : ProtocolError };
+type Result_8 = variant { Ok; Err : text };
+type Result_9 = variant { Ok; Err : text };
+type ScanResult = record {
+  scanned : nat64;
+  users : vec LiquidatableUser;
+  next_cursor : opt principal;
+};
+type SignatureInfo = record {
+  signature : text;
+  chain : Chains;
+  account : text;
+};
+type SignatureScheme = variant {
+  IcpCaller : IcpCallerAuth;
+  Wallet : SignatureInfo;
+};
+type SignatureVerificationError = variant {
+  InvalidEthSignature;
+  IcpCallerMismatch;
+  UnsupportedChain;
+  InvalidSolSignature;
+  InvalidEthAddress;
+  AnonymousIcpCaller;
+  CouldNotDecode : text;
+  ProfileNotFound;
+  InvalidBtcSignature;
+  InvalidIcpSubaccount;
+};
+type SignedRecoveryTransaction = record {
+  request_id : text;
+  transaction_hash : text;
+  raw_transaction : text;
+  from_address : text;
+};
+type SignedRequest = record {
+  data : AddAccountRequest;
+  signature_info : SignatureScheme;
+};
+type SignedRequest_1 = record {
+  data : BorrowAssetRequest;
+  signature_info : SignatureScheme;
+};
+type SignedRequest_2 = record {
+  data : LiquidateFromSupplyRequest;
+  signature_info : SignatureScheme;
+};
+type SignedRequest_3 = record {
+  data : InitializeAccountRequest;
+  signature_info : SignatureScheme;
+};
+type SignedRequest_4 = record {
+  data : RemoveAccountRequest;
+  signature_info : SignatureScheme;
+};
+type SignedRequest_5 = record {
+  data : DepositRecoveryRequest;
+  signature_info : SignatureScheme;
+};
+type SignedRequest_6 = record {
+  data : WithdrawRequest;
+  signature_info : SignatureScheme;
+};
+// Result of a supply-funded liquidation, including the exact supply shares spent.
+type SupplyFundedLiquidationResult = record {
+  liquidation : LiquidationResult;
+  funding : LiquidationSupplyFunding;
+};
+type SupportedStandard = record { url : text; name : text };
+type TransferStatus = variant { Failed : text; Success; Pending };
+type TxStatus = record { status : TransferStatus; tx_id : opt text };
+type UserStats = record {
+  debt : nat;
+  collateral : nat;
+  acumulated_interest : nat;
+  borrowing_power : BorrowingPower;
+  positions : vec Position;
+  weighted_liquidation_threshold : nat;
+};
+type Value = variant {
+  Text : record { content : text };
+  TokenAmount : record { decimals : nat8; amount : nat64; symbol : text };
+  TimestampSeconds : record { amount : nat64 };
+  DurationSeconds : record { amount : nat64 };
+};
+type Wallet = record { chain : WalletType; address : text };
+type WalletType = variant { Wallet : Chains };
+type WithdrawRequest = record {
+  expiry_timestamp : nat64;
+  account : AccountType;
+  pool_id : principal;
+  amount : nat;
+};
+service : (opt text) -> {
+  add_admin : (principal) -> ();
+  add_liquidator : (principal) -> ();
+  // Add a wallet to an existing profile
+  add_wallet : (principal, SignedRequest) -> (Result);
+  // Get the current available liquidity for a pool.
+  available_liquidity : (principal) -> (opt nat) query;
+  // Borrow assets from a pool against collateral
+  borrow_assets : (principal, SignedRequest_1) -> (Result_1);
+  claim_fee : (ClaimFeeRequest) -> (Result_1);
+  // Claim all pending service fees for one pool while leaving treasury shares invested.
+  claim_service_fees : (ClaimFeeRequest) -> (Result_1);
+  disable_borrowing : () -> ();
+  disable_same_asset_borrowing : (principal) -> ();
+  enable_borrowing : () -> ();
+  enable_same_asset_borrowing : (principal) -> ();
+  freeze_pool : (principal) -> ();
+  get_admins : () -> (vec principal) query;
+  // Legacy offset-based liquidation scan. New callers should use `scan_at_risk_positions`.
+  get_at_risk_positions : (nat64, nat64) -> (vec LiquidatableUser) query;
+  // Check if borrowing is globally disabled
+  get_borrowing_disabled : () -> (bool) query;
+  get_emergency_pause : () -> (bool) query;
+  // Fetch a specific canister event by ID
+  get_event : (nat) -> (opt ProtocolEvent) query;
+  // Get the health factor and stats for a profile
+  get_health_factor : (principal) -> (nat, UserStats) query;
+  // Get details of a completed liquidation by ID
+  get_liquidation : (nat) -> (Result_2) query;
+  // Get the inflow checkpoint of a liquidation, if it is still owed anything.
+  //
+  // The checkpoint records who funded the liquidation and for how much. It is written before the
+  // liquidator's debt transfer awaits, so it outlives a trap that rolls back the liquidation row,
+  // and it is dropped only once every leg has landed — making its presence the answer to "does this
+  // liquidation still owe someone?". `refund_stuck_liquidation` consumes it for pre-core failures;
+  // terminal post-core failures retain it for an operator recovery endpoint planned in a future PR.
+  get_liquidation_inflow : (nat) -> (opt LiquidationInflowRecord) query;
+  get_liquidators : () -> (vec principal) query;
+  // Get the current signature nonce for a wallet address
+  get_nonce : (text) -> (nat) query;
+  // Get a specific pool by its principal with current rates
+  get_pool : (principal) -> (opt Pool) query;
+  // Get current rates for a pool (borrow, lending, utilization)
+  get_pool_rate : (principal) -> (opt record { nat; nat; nat }) query;
+  // Get a profile's position in a specific pool
+  get_position : (principal, principal) -> (opt PositionView) query;
+  // Price functionality
+  get_price : (text, text) -> (Result_3) query;
+  get_prices : () -> (vec record { text; nat; nat32 }) query;
+  // Get aggregate stats for a profile across all positions
+  get_profile_stats : (principal) -> (UserStats) query;
+  // Get all wallets linked to a profile
+  get_profile_wallets : (principal) -> (vec Wallet) query;
+  get_protocol_fee_claim_receiver : () -> (opt principal) query;
+  // Returns the latest liquidation status together with its supply-funding details.
+  // Wallet-funded liquidations have no supply-funding record and return an error.
+  get_supply_funded_liquidation : (nat) -> (Result_4) query;
+  // Get the profile principal that owns a wallet address
+  get_wallet_profile : (text) -> (opt principal) query;
+  icrc10_supported_standards : () -> (vec SupportedStandard) query;
+  // Returns a description of a lending call without requiring authentication.
+  //
+  // Pool registration is consulted only for configured asset denominations. The pool principal
+  // remains authoritative in the message, and unknown pools fall back to raw native amounts
+  // so anonymous and cold signers can still obtain consent for calls that execution will reject.
+  icrc21_canister_call_consent_message : (blob) -> (Result_5);
+  // Execute a liquidation of an undercollateralized position
+  liquidate : (LiquidationRequest) -> (Result_2);
+  // Repays debt using the authorized profile's supplied debt asset; no ledger approval or inflow is needed.
+  // Requires a signed request for a registered, debt-free profile with supply covering the requested repayment.
+  // The signed funding profile must match both `profile` and the signer's current linked profile.
+  // ICP accounts use authenticated caller authorization without an additional wallet signature.
+  // Only actual repayment is charged, with supply shares rounded up. Frozen pools are allowed.
+  // Minimum collateral is gross native collateral after share rounding; zero disables protection.
+  // Failures after core entry trap to roll back the synchronous accounting before payout awaits.
+  liquidate_from_supply : (principal, SignedRequest_2) -> (Result_4);
+  // Execute a liquidation with minimum gross collateral slippage protection
+  liquidate_with_slippage : (LiquidationRequest, nat) -> (Result_2);
+  // Fetch all canister events with offset-based pagination
+  list_events : (nat, nat64) -> (vec record { nat; ProtocolEvent }) query;
+  // Pool related functionality
+  // Get all registered pools
+  list_pools : () -> (vec Pool) query;
+  // List all positions across all profiles with cursor-based pagination
+  list_positions : (opt record { principal; principal }, nat64) -> (
+      ListPositionsResponse,
+    ) query;
+  // List all profiles with cursor-based pagination
+  list_profiles : (opt principal, nat64) -> (ListProfilesResponse) query;
+  //
+  // * Called by pool contracts to notify that a fee claim failed
+  //
+  notify_fee_claim_rollback : (nat) -> ();
+  //
+  // * Called by pool contracts to notify events
+  //
+  notify_pool_events : (vec PoolEvents) -> (vec Result);
+  refresh_pool_transfer_fee : (principal) -> (Result_6);
+  refund_stuck_liquidation : (nat) -> (Result_2);
+  register_pool : (Pool) -> ();
+  // Create a new profile from a signed wallet address
+  register_profile : (SignedRequest_3) -> (Result_7);
+  remove_admin : (principal) -> ();
+  remove_liquidator : (principal) -> ();
+  remove_pool : (principal) -> (Result_8);
+  // Remove a wallet from a profile (requires at least one remaining wallet)
+  remove_wallet : (principal, SignedRequest_4) -> (Result);
+  // Scan for at-risk positions with cursor-based pagination
+  scan_at_risk_positions : (opt principal, nat64, nat64) -> (ScanResult) query;
+  set_base_rate : (principal, nat) -> ();
+  // Pause new withdrawals and borrows for everyone, and restrict liquidations to the existing whitelist.
+  // Only controllers may change this persistent flag. Accepted operations continue settling;
+  // resuming leaves the independent global borrowing-disable flag unchanged.
+  set_emergency_pause : (bool) -> (Result);
+  set_optimal_utilization_rate : (principal, nat) -> ();
+  // Sets the borrow origination fee (basis points). The borrower receives the amount they request
+  // and owes that amount plus this fee, which is booked to the pool's service fees. `0` disables it.
+  set_pool_activation_fee : (principal, nat64) -> ();
+  set_pool_borrow_cap : (principal, opt nat) -> ();
+  set_pool_liquidation_bonus : (principal, nat64) -> ();
+  set_pool_liquidation_threshold : (principal, nat64) -> ();
+  set_pool_max_ltv : (principal, nat64) -> ();
+  // Sets the repayment overpay refund threshold (native units). Overpay strictly above this is
+  // refunded to the user; at or below it, it is kept as a pool service fee. A positive threshold must
+  // be strictly above the pool's ledger transfer fee (enforced against the cached fee) so refunds are
+  // deliverable; `0` disables refunds.
+  //
+  // Returns a typed error instead of trapping: `NotAllowed` when the threshold fails validation (too
+  // low, or the pool fee has not been cached yet), and `PoolNotFound` when `pool_id` is unknown.
+  set_pool_overpay_refund_min : (principal, nat) -> (Result);
+  set_pool_protocol_liquidation_fee : (principal, nat64) -> ();
+  set_pool_reserve_factor : (principal, nat64) -> ();
+  set_pool_supply_cap : (principal, opt nat) -> ();
+  set_protocol_fee_claim_receiver : (principal) -> (Result_9);
+  set_rate_slope_after : (principal, nat) -> ();
+  set_rate_slope_before : (principal, nat) -> ();
+  set_same_asset_borrow_dust_threshold : (principal, nat) -> ();
+  // Authorise and relay an exact deposit recovery transaction to its registered pool.
+  sign_deposit_recovery : (principal, SignedRequest_5) -> (Result_10);
+  unfreeze_pool : (principal) -> ();
+  // Withdraw supplied assets from a pool
+  withdraw : (principal, SignedRequest_6) -> (Result_1);
+  // Withdraw funds stuck in pool subaccounts
+  withdraw_stuck_pool_funds : (principal, SignedRequest_6) -> (Result_11);
+}
