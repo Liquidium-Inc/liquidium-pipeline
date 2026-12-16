@@ -10,7 +10,8 @@ use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult};
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::finalizers::profit_calculator::ProfitCalculator;
 use crate::liquidation::collateral_payout_utils::collateral_landed;
-use crate::liquidation::lending_queries::get_liquidation;
+use crate::liquidation::funding_policy::SelectedFunding;
+use crate::liquidation::lending_queries::refresh_liquidation_receipt;
 
 use crate::persistance::{LiqMetaWrapper, LiqResultRecord, ResultStatus, WalProfitSnapshot, WalStore};
 use crate::stage::PipelineStage;
@@ -403,6 +404,9 @@ where
         receipt: &mut ExecutionReceipt,
         refreshed: bool,
     ) {
+        if matches!(receipt.request.funding, SelectedFunding::Supply { .. }) {
+            return;
+        }
         let change_pending = receipt
             .liquidation_result
             .as_ref()
@@ -415,15 +419,14 @@ where
     /// Asks the pool again while the collateral transfer is open, and saves a
     /// receipt that changed.
     async fn refresh_liquidation(&self, row_id: &str, liq_id: u128, receipt: &mut ExecutionReceipt) {
-        match get_liquidation(self.agent.as_ref(), &self.lending_canister, liq_id).await {
-            Ok(fresh) => {
-                if receipt.apply_pool_view(fresh)
-                    && let Err(err) = self.update_receipt_meta(row_id, receipt).await
-                {
+        match refresh_liquidation_receipt(self.agent.as_ref(), &self.lending_canister, receipt).await {
+            Ok(true) => {
+                if let Err(err) = self.update_receipt_meta(row_id, receipt).await {
                     warn!("Failed to update WAL meta for liq_id {}: {}", liq_id, err);
                 }
             }
-            Err(err) => warn!("[finalize] get_liquidation failed liq_id={} err={}", liq_id, err),
+            Ok(false) => {}
+            Err(err) => warn!("[finalize] liquidation refresh failed liq_id={} err={}", liq_id, err),
         }
     }
 
