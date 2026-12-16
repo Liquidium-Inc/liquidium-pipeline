@@ -28,7 +28,7 @@ use crate::{
             SupplyBlock, SupplyEligibility, read_supply_eligibility,
         },
         liquidation_math::{close_cap, compute_liquidation_amounts, max_repay_from_collateral},
-        payout_policy::{CollateralBudget, LiquidityPayoutPolicy},
+        payout_policy::{CollateralBudget, LiquidityPayoutPolicy, PayoutSelection},
         share_position_adapter::{LendingSharePositions, SharePosition, ledger_of},
         supply_adapter::read_supply_profile,
         supply_reservations::SupplyPositionKey,
@@ -41,10 +41,6 @@ use crate::{
 struct ReadOnlyReservations(Option<SqliteWalStore>);
 
 impl FundingReservations for ReadOnlyReservations {
-    fn supply_reserved(&self, _pool: Principal) -> std::result::Result<bool, String> {
-        Ok(false)
-    }
-
     fn available_position(
         &self,
         profile: Principal,
@@ -239,7 +235,6 @@ async fn quote(
         debt_pool,
         debt_asset: debt_token.clone(),
         target,
-        minimum_repayment: 1u8.into(),
         wallet_fee_budget: wallet_fee,
     };
     let offer = budget.select(&candidate)?;
@@ -312,15 +307,25 @@ async fn quote(
         collateral.protocol_liquidation_fee,
     )
     .map_err(anyhow::Error::msg)?;
-    let gross = borrower_collateral
-        .rounded_collateral(&seized)
-        .context("collateral lending index unavailable")?;
+    let gross = match offer.funding {
+        SelectedFunding::Wallet => seized,
+        SelectedFunding::Supply { .. } => borrower_collateral
+            .rounded_collateral(&seized)
+            .context("collateral lending index unavailable")?,
+    };
     let shares_enabled = parse_share_payout_enabled_from_env().map_err(anyhow::Error::msg)?;
     let margin = parse_share_payout_margin_bps_from_env().map_err(anyhow::Error::msg)?;
     let receiver = shares_enabled.then(|| offer.funding.payout_profile(profile)).flatten();
     let payout = LiquidityPayoutPolicy::new(positions, margin)
-        .select_mode(&mut CollateralBudget::default(), collateral_pool, &gross, receiver)
-        .await?;
+        .select_for_funding(
+            &mut CollateralBudget::default(),
+            collateral_pool,
+            &gross,
+            receiver,
+            offer.funding,
+        )
+        .await?
+        .unwrap_or(PayoutSelection::Tokens);
     let min_collateral = if matches!(offer.funding, SelectedFunding::Supply { .. }) {
         config
             .minimum_collateral(&ChainTokenAmount::from_raw(collateral_token.clone(), gross.clone()))?

@@ -69,14 +69,11 @@ async fn held_or_unresolved_supply_and_unreadable_reservations_cannot_be_spent()
         let mut agent = profile_agent(Some(profile()));
         expect_debts(&mut agent, vec![0]);
         expect_pool(&mut agent, true, false);
+        expect_position(&mut agent, 100, RAY);
         let reservations = Reservations { busy: true, failed };
         let snapshot = read_eligibility(agent, &reservations, None, &[pool()]).await;
         assert_eq!(snapshot.profile, Ok(profile()));
-        if failed {
-            assert!(matches!(snapshot.pools[&pool()], Err(SupplyBlock::Unavailable(_))));
-        } else {
-            assert_eq!(snapshot.pools[&pool()], Err(SupplyBlock::Reserved));
-        }
+        assert!(matches!(snapshot.pools[&pool()], Err(SupplyBlock::Unavailable(_))));
     }
 }
 

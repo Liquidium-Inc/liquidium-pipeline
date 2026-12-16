@@ -1,4 +1,5 @@
 use super::*;
+use crate::liquidation::funding_policy::SelectedFunding;
 
 #[tokio::test]
 async fn an_empty_pool_gets_a_share_payout_and_a_liquid_pool_does_not() {
@@ -75,6 +76,36 @@ async fn a_failed_liquidity_read_reports_unknown_liquidity() {
             reason: LiquidityBudgetError::ReadFailed("query failed".into()),
         }),
     );
+}
+
+#[tokio::test]
+async fn a_failed_read_keeps_wallet_tokens_but_holds_a_supply_payout() {
+    let mut positions = MockSharePositions::new();
+    positions
+        .expect_available_liquidity()
+        .times(2)
+        .returning(|_| Err("query failed".into()));
+    let policy = LiquidityPayoutPolicy::new(Arc::new(positions), 500);
+    let pool = Principal::anonymous();
+    let mut budget = CollateralBudget::default();
+    assert_eq!(
+        policy
+            .select_for_funding(&mut budget, pool, &nat(100), Some(pool), SelectedFunding::Wallet)
+            .await,
+        Ok(None),
+    );
+    assert!(matches!(
+        policy
+            .select_for_funding(
+                &mut budget,
+                pool,
+                &nat(100),
+                Some(pool),
+                SelectedFunding::Supply { profile: pool }
+            )
+            .await,
+        Err(PayoutSelectionError::Unavailable { .. })
+    ));
 }
 
 #[tokio::test]

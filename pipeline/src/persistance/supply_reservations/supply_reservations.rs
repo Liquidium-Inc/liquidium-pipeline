@@ -14,7 +14,7 @@ use crate::{
     liquidation::{
         funding_policy::SelectedFunding,
         share_position_adapter::SharePosition,
-        supply_reservations::{CommittedShares, ShareClaim, SupplyCapacity, SupplyPositionKey},
+        supply_reservations::{ShareClaim, SupplyCapacity, SupplyPositionKey},
     },
     utils::nat_saturating_sub,
 };
@@ -227,10 +227,7 @@ fn active_claims(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<
     .into_iter()
     .map(|row| {
         let shares = Nat::parse(row.reserved_shares.as_bytes()).context("decode reserved supply shares")?;
-        Ok(ShareClaim {
-            position: key,
-            shares: CommittedShares::Funding(shares),
-        })
+        Ok(ShareClaim { position: key, shares })
     })
     .collect()
 }

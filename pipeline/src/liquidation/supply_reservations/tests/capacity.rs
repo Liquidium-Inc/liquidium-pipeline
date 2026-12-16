@@ -1,7 +1,7 @@
 use candid::{Nat, Principal};
 use liquidium_pipeline_core::ray_math::RAY;
 
-use super::super::{CommittedShares, ShareClaim, SupplyCapacity, SupplyPositionKey, SupplyReservationError};
+use super::super::{ShareClaim, SupplyCapacity, SupplyPositionKey, SupplyReservationError};
 use crate::liquidation::share_position_adapter::SharePosition;
 
 fn key(profile: u8, pool: u8) -> SupplyPositionKey {
@@ -69,23 +69,20 @@ fn rounds_offers_larger_than_u128_without_narrowing() {
 }
 
 #[test]
-fn deducts_funding_held_collateral_and_withdrawals_once() {
+fn deducts_each_active_funding_claim_once() {
     let position = key(1, 2);
     let claims = [
         ShareClaim {
             position,
-            shares: CommittedShares::Funding(30u8.into()),
+            shares: 30u8.into(),
         },
         ShareClaim {
             position,
-            shares: CommittedShares::CollateralHolding {
-                held: 12u8.into(),
-                withdrawing: 8u8.into(),
-            },
+            shares: 20u8.into(),
         },
         ShareClaim {
             position,
-            shares: CommittedShares::StandaloneWithdrawal(5u8.into()),
+            shares: 5u8.into(),
         },
     ];
     let capacity = capacity(100, 100, Some(RAY), &claims);
@@ -105,11 +102,11 @@ fn isolates_other_profiles_and_pools() {
     let claims = [
         ShareClaim {
             position: key(4, 2),
-            shares: CommittedShares::Funding(100u8.into()),
+            shares: 100u8.into(),
         },
         ShareClaim {
             position: key(1, 5),
-            shares: CommittedShares::Funding(100u8.into()),
+            shares: 100u8.into(),
         },
     ];
     let capacity = capacity(15, 15, Some(RAY), &claims);
@@ -123,14 +120,11 @@ fn stale_position_read_cannot_restore_shares_after_a_partial_burn() {
     let remaining_claims = [
         ShareClaim {
             position,
-            shares: CommittedShares::Funding(30u8.into()),
+            shares: 30u8.into(),
         },
         ShareClaim {
             position,
-            shares: CommittedShares::CollateralHolding {
-                held: 20u8.into(),
-                withdrawing: 0u8.into(),
-            },
+            shares: 20u8.into(),
         },
     ];
     let capacity = capacity(100, 70, Some(RAY), &remaining_claims);
@@ -149,7 +143,7 @@ fn stale_position_read_cannot_restore_shares_after_a_partial_burn() {
 fn lower_observed_balance_limits_capacity_and_detects_overcommitment() {
     let claims = [ShareClaim {
         position: key(1, 2),
-        shares: CommittedShares::Funding(20u8.into()),
+        shares: 20u8.into(),
     }];
     let capacity = capacity(25, 100, Some(RAY), &claims);
     assert_eq!(offer(&capacity, 5), Ok(Nat::from(5u8)));

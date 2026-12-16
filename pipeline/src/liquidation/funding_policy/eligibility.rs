@@ -32,8 +32,6 @@ pub enum SupplyBlock {
     PoolMissing,
     #[error("the debt ledger differs from the funding pool ledger")]
     LedgerMismatch,
-    #[error("the pool supply is reserved by another operation")]
-    Reserved,
     #[error("the funding position has no supply shares")]
     NoShares,
     #[error("the funding position response has no lending index for debit rounding")]
@@ -59,9 +57,7 @@ impl SupplyEligibility {
 }
 
 pub trait FundingReservations {
-    /// Returns true while held collateral or unresolved supply work owns this pool.
-    fn supply_reserved(&self, pool: Principal) -> Result<bool, String>;
-
+    /// Applies current share reservations to the observed position for planning.
     fn available_position(
         &self,
         _profile: Principal,
@@ -73,10 +69,6 @@ pub trait FundingReservations {
 }
 
 impl FundingReservations for SqliteWalStore {
-    fn supply_reserved(&self, _pool: Principal) -> Result<bool, String> {
-        Ok(false)
-    }
-
     fn available_position(
         &self,
         profile: Principal,
@@ -223,9 +215,6 @@ async fn read_pool_funding(
     let AssetType::CkAsset(ledger) = info.asset_type else {
         return Err(SupplyBlock::LedgerMismatch);
     };
-    if reservations.supply_reserved(pool).map_err(SupplyBlock::Unavailable)? {
-        return Err(SupplyBlock::Reserved);
-    }
     // Reads supplied balances even when the pool is frozen.
     let position = account
         .position(positions, pool, ledger)

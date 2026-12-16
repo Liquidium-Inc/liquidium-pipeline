@@ -33,7 +33,6 @@ pub struct FundingCandidate {
     pub debt_pool: Principal,
     pub debt_asset: ChainToken,
     pub target: Nat,
-    pub minimum_repayment: Nat,
     pub wallet_fee_budget: Nat,
 }
 
@@ -47,11 +46,11 @@ pub struct FundingSelection {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FundingSelectionError {
-    #[error("repayment target must be positive and cover the minimum repayment")]
+    #[error("repayment target must be positive")]
     InvalidTarget,
     #[error("liquidation funding requires an ICP debt ledger")]
     UnsupportedAsset,
-    #[error("no configured funding source covers the minimum repayment; supply: {supply:?}")]
+    #[error("no configured funding source can make a positive repayment; supply: {supply:?}")]
     Insufficient { supply: Option<SupplyBlock> },
     #[error("the funding budget changed; rebuild the candidate quote")]
     BudgetChanged,
@@ -71,7 +70,7 @@ impl FundingBudget {
 
     /// Chooses full-target funding first and marks smaller offers for collateral and profit requoting.
     pub fn select(&self, candidate: &FundingCandidate) -> Result<FundingSelection, FundingSelectionError> {
-        if candidate.target == 0u8 || candidate.minimum_repayment > candidate.target {
+        if candidate.target == 0u8 {
             return Err(FundingSelectionError::InvalidTarget);
         }
         let ledger = debt_ledger(candidate)?;
@@ -96,7 +95,7 @@ impl FundingBudget {
                     continue;
                 }
                 let repayment = candidate.target.clone().min(available);
-                if repayment == 0u8 || repayment < candidate.minimum_repayment {
+                if repayment == 0u8 {
                     continue;
                 }
                 return Ok(FundingSelection {

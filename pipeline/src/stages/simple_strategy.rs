@@ -201,30 +201,21 @@ where
         if *seized == 0u8 {
             return Ok(None);
         }
-        let selection = match &self.share_payout {
-            Some(payout) => {
-                let profile = funding
-                    .payout_profile(Some(payout.profile))
-                    .ok_or(PayoutSelectionError::MissingProfile)?;
-                payout.policy.select(budget, pool, seized, profile).await
-            }
-            None if matches!(funding, SelectedFunding::Supply { .. }) => {
-                let policy = self
-                    .token_payout
+        let (policy, share_receiver) = match &self.share_payout {
+            Some(payout) => (&payout.policy, funding.payout_profile(Some(payout.profile))),
+            None if matches!(funding, SelectedFunding::Supply { .. }) => (
+                self.token_payout
                     .as_ref()
-                    .ok_or(PayoutSelectionError::InsufficientLiquidity)?;
-                policy.select_mode(budget, pool, seized, None).await
-            }
+                    .ok_or(PayoutSelectionError::InsufficientLiquidity)?,
+                None,
+            ),
             None => return Ok(None),
         };
-        let selection = match selection {
-            Ok(selection) => selection,
-            Err(PayoutSelectionError::Unavailable { reason, .. }) if funding == SelectedFunding::Wallet => {
-                // Keeps the existing wallet token payout when liquidity cannot be read.
-                warn!("share payout check skipped for pool {pool}: {reason}");
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+        let Some(selection) = policy
+            .select_for_funding(budget, pool, seized, share_receiver, funding)
+            .await?
+        else {
+            return Ok(None);
         };
         budget.reserve(pool, seized, selection)?;
         let receiver = selection.share_receiver();
@@ -256,7 +247,6 @@ where
             debt_pool: debt.pool_id,
             debt_asset: token.clone(),
             target: debt.debt_amount.clone() + buffer,
-            minimum_repayment: 1u8.into(),
             wallet_fee_budget,
         }
     }
@@ -747,10 +737,12 @@ where
             let selection = match funding_budget.select(&candidate) {
                 Ok(selection) => selection,
                 Err(error) => {
-                    self.watchdog.notify(WatchdogEvent::InsufficientFunds {
-                        asset: &debt_position.asset.to_string(),
-                        available: "below minimum repayment".to_string(),
-                    }).await;
+                    self.watchdog
+                        .notify(WatchdogEvent::InsufficientFunds {
+                            asset: &debt_position.asset.to_string(),
+                            available: "no positive offer after fees or supply limits".to_string(),
+                        })
+                        .await;
                     debug!("Skipping debt in {}: {error}", candidate.debt_pool);
                     continue;
                 }
@@ -758,7 +750,7 @@ where
             let debt_approval_needed =
                 selection.funding == SelectedFunding::Wallet && self.debt_approval_needed(&repayment_token);
             let debt_fee_total = selection.funding_fee.clone();
-            let max_balance = selection.repayment.value.clone();
+            let offered_repayment = selection.repayment.value.clone();
 
             // The estimator caps one call with the health factor before this request.
             let repay_cap = close_cap(&debt_position.debt_amount, &work_users[user_idx].health_factor);
@@ -769,7 +761,7 @@ where
             let mut estimation = match self
                 .collateral_service
                 .calculate_liquidation_amounts(
-                    max_balance.clone(),
+                    offered_repayment.clone(),
                     &debt_position,
                     &collateral_position,
                     &mut candidate_user,
@@ -968,7 +960,7 @@ where
                     borrower: debt_position.account,
                     debt_pool_id: debt_position.pool_id,
                     collateral_pool_id: collateral_position.pool_id,
-                    debt_amount: max_balance.clone(),
+                    debt_amount: offered_repayment.clone(),
                     receiver_address: collateral_receiver,
                     buy_bad_debt,
                     collateral_share_receiver,
@@ -999,7 +991,7 @@ where
                     "🧯 Buying bad debt: expected_repaid={} {} | requested={} {}",
                     Self::native_to_units(&expected_repaid_debt, repayment_token.decimals()),
                     repayment_token.symbol(),
-                    Self::native_to_units(&max_balance, repayment_token.decimals()),
+                    Self::native_to_units(&offered_repayment, repayment_token.decimals()),
                     repayment_token.symbol()
                 );
             }

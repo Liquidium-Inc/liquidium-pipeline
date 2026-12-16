@@ -4,7 +4,7 @@ use std::sync::Arc;
 use candid::{Nat, Principal};
 use serde::{Deserialize, Serialize};
 
-use crate::liquidation::liquidation_math::BPS_ONE;
+use crate::liquidation::{funding_policy::SelectedFunding, liquidation_math::BPS_ONE};
 use crate::liquidation::share_position_adapter::SharePositions;
 
 use super::{CollateralBudget, LiquidityBudgetError, PoolLiquidity};
@@ -88,6 +88,28 @@ impl LiquidityPayoutPolicy {
         Self { positions, margin_bps }
     }
 
+    /// Returns the checked payout, or leaves the wallet token payout unbudgeted when liquidity is unknown.
+    pub(crate) async fn select_for_funding(
+        &self,
+        budget: &mut CollateralBudget,
+        pool: Principal,
+        seized: &Nat,
+        share_receiver: Option<Principal>,
+        funding: SelectedFunding,
+    ) -> Result<Option<PayoutSelection>, PayoutSelectionError> {
+        if *seized == 0u8 || (funding == SelectedFunding::Wallet && share_receiver.is_none()) {
+            return Ok(None);
+        }
+        match self.select_mode(budget, pool, seized, share_receiver).await {
+            Ok(selection) => Ok(Some(selection)),
+            Err(PayoutSelectionError::Unavailable { reason, .. }) if funding == SelectedFunding::Wallet => {
+                tracing::warn!(%pool, "share payout check skipped: {reason}");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) async fn rounded_collateral(
         &self,
         borrower: Principal,
@@ -106,6 +128,7 @@ impl LiquidityPayoutPolicy {
     }
 
     /// Reads pool liquidity when needed and selects an explicit payout without reserving it.
+    #[cfg(test)]
     pub async fn select(
         &self,
         budget: &mut CollateralBudget,
