@@ -11,6 +11,7 @@ use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use tracing::{info, warn};
 
 use crate::executors::executor::ExecutorRequest;
+use crate::liquidation::funding_policy::SelectedFunding;
 use crate::liquidation::lending_queries::get_liquidation;
 use crate::persistance::{LiquidationIntentRecord, LiquidationIntentStore, WalStore};
 use crate::stages::executor::{ExecutionReceipt, ExecutionStatus};
@@ -92,6 +93,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         let entries = self.store.list_ambiguous().await.map_err(|error| error.to_string())?;
         let mut searched = Vec::with_capacity(entries.len());
         let mut unsearched_requests = Vec::new();
+        let mut unresolved_supply = 0;
         for entry in &entries {
             let request = match serde_json::from_str::<ExecutorRequest>(&entry.request_json) {
                 Ok(request) => request,
@@ -104,6 +106,12 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                     continue;
                 }
             };
+            // Keeps supply intents open until ingress recovery is connected, without matching wallet transfers.
+            if matches!(request.funding, SelectedFunding::Supply { .. }) {
+                unresolved_supply += 1;
+                warn!(intent_id = %entry.intent_id, "[recovery] supply-funded entry stays open for ingress reconciliation");
+                continue;
+            }
             match self.search(entry, &request).await {
                 Ok(found) => searched.push(found),
                 Err(error) => {
@@ -114,7 +122,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         }
         let shared = shared_ids(searched.iter().map(|found| found.candidates.as_slice()));
         let mut summary = RecoverySummary {
-            open: unsearched_requests.len(),
+            open: unsearched_requests.len() + unresolved_supply,
             ..RecoverySummary::default()
         };
         for found in searched {

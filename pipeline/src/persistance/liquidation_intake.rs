@@ -357,6 +357,7 @@ mod tests {
             fee: Nat::from(10_000u64),
         };
         ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: principal("2vxsx-fae"),
                 debt_pool_id: principal("hkmli-faaaa-aaaar-qb4ba-cai"),

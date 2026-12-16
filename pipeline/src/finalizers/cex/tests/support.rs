@@ -70,6 +70,7 @@ pub(super) fn make_execution_receipt(liq_id: u128) -> ExecutionReceipt {
     };
 
     let req = ExecutorRequest {
+        funding: Default::default(),
         liquidation,
         swap_args: None,
         debt_asset: debt_token.clone(),
@@ -129,6 +130,7 @@ pub(super) fn make_execution_receipt_with_assets(
     };
 
     let req = ExecutorRequest {
+        funding: Default::default(),
         liquidation,
         swap_args: None,
         debt_asset: debt_token,
