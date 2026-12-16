@@ -7,6 +7,7 @@ pub mod intent_recovery;
 pub mod ledger_party_utils;
 pub mod lending_queries;
 pub mod liquidation_math;
+pub(crate) mod resupply_proceeds;
 pub mod settlement_speed;
 pub mod payout_policy;
 pub mod share_position_adapter;

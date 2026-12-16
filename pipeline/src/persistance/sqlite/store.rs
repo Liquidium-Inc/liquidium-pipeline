@@ -311,6 +311,10 @@ impl WalStore for SqliteWalStore {
         Ok(())
     }
 
+    async fn finish_with_resupply(&self, liq_id: &str, proceeds: super::super::resupply::DebtProceeds) -> Result<()> {
+        self.finish_and_enqueue_resupply(liq_id, proceeds)
+    }
+
     async fn update_failure(
         &self,
         liq_id: &str,
@@ -523,6 +527,7 @@ pub fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
     restart_open_attempt_counts_once(conn)?;
     super::super::liquidation_intake::initialize_schema(conn)?;
     super::super::supply_records::initialize_supply_records(conn)?;
+    super::super::resupply::initialize_schema(conn)?;
     Ok(())
 }
 

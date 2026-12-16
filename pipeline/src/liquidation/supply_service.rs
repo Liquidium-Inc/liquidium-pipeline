@@ -79,6 +79,25 @@ impl SupplyOperations {
     /// Advances pending operations within one execution-worker cycle.
     pub async fn tick(&self) -> anyhow::Result<()> {
         let started = Instant::now();
+        for deposit in self.wal.queued_resupply()? {
+            let pool = deposit.proceeds.pool;
+            let Some(guard) = tokio::time::timeout(OPERATION_STEP_TIMEOUT, supply_lock::acquire(pool))
+                .await
+                .ok()
+            else {
+                break;
+            };
+            if started.elapsed() >= TICK_BUDGET {
+                break;
+            }
+            if deposit.proceeds.owner == self.ctx.config.liquidator_principal
+                && !self.wal.liquidation_supply_busy(pool, true)?
+            {
+                self.wal
+                    .start_resupply(deposit, self.ctx.config.lending_canister, &self.ctx.config.ic_url)?;
+            }
+            drop(guard);
+        }
         for saved in self.wal.active_supply_operations()? {
             if !saved.can_advance() {
                 continue;

@@ -132,6 +132,8 @@ pub struct SupplyOperation {
     pub(super) credit_event_cursor: Option<u128>,
     #[serde(default)]
     pub(super) deposit_sweep: Option<u64>,
+    #[serde(default)]
+    pub(crate) resupply: Option<crate::persistance::resupply::ResupplyDeposit>,
 }
 
 impl SupplyOperation {
@@ -147,6 +149,7 @@ impl SupplyOperation {
             note: None,
             credit_event_cursor: None,
             deposit_sweep: None,
+            resupply: None,
         }
     }
 

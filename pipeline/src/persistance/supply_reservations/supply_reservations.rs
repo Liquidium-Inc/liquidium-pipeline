@@ -49,6 +49,8 @@ pub(crate) enum SupplyJournalBlock {
     UnattributedCollateral { position: SupplyPositionKey },
     #[error("collateral pool {pool} has a withdrawal in progress")]
     ShareWithdrawal { pool: Principal },
+    #[error("wallet funds on ledger {ledger} are reserved for supply replenishment")]
+    WalletProceedsReserved { ledger: Principal },
 }
 
 #[derive(QueryableByName)]
