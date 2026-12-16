@@ -171,21 +171,24 @@ impl<'a, A: PipelineAgent, D: LiquidationIntentStore> PipelineStage<'a, Vec<Exec
 }
 
 impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
-    /// Locks the affected supply pools and dispatches to the selected funding path.
+    /// Dispatches to the selected funding path and coordinates wallet share payouts with supply operations.
     async fn execute_request(
         &self,
         request: ExecutorRequest,
         profile_recheck: impl Future<Output = ()>,
     ) -> Result<ExecutionReceipt, ExecutionError> {
+        let summary = request.to_string();
+        info!(funding = ?request.funding, "[executor] ⚡ liquidation req | {summary}");
+        if matches!(request.funding, SelectedFunding::Supply { .. }) {
+            return self.execute_supply_liquidation(request).await;
+        }
         // Waits for the shared recheck if a wallet-funded share payout's profile was left unverified.
-        // Supply-funded requests verify their linked profile during authorization.
-        if matches!(request.funding, SelectedFunding::Wallet) && request.liquidation.collateral_share_receiver.is_some()
-        {
+        if request.liquidation.collateral_share_receiver.is_some() {
             profile_recheck.await;
         }
         let pools = affected_supply_pools(&request);
         let mut supply_guards = Vec::with_capacity(pools.len());
-        for pool in pools {
+        for &pool in &pools {
             let guard = supply_lock::acquire(pool).await;
             let manual_supply_busy = self
                 .intents
@@ -200,12 +203,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             }
             supply_guards.push(guard);
         }
-        let summary = request.to_string();
-        info!(funding = ?request.funding, "[executor] ⚡ liquidation req | {summary}");
-        match request.funding {
-            SelectedFunding::Wallet => self.execute_wallet_liquidation(request, &summary).await,
-            SelectedFunding::Supply { .. } => self.execute_supply_liquidation(request).await,
-        }
+        self.execute_wallet_liquidation(request, &summary).await
     }
 
     /// Saves the wallet intent, submits the wallet-funded update, and records the outcome.
@@ -223,6 +221,10 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         let intent_id = uuid::Uuid::new_v4().to_string();
         if let Err(source) = self.intents.create_submitting(&intent_id, &request).await {
             if let Some(conflict) = source.downcast_ref::<LiquidationIntentConflict>() {
+                return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
+            }
+            if let Some(conflict) = source.downcast_ref::<crate::persistance::supply_reservations::SupplyJournalBlock>()
+            {
                 return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
             }
             return Err(ExecutionError::SaveWalletIntent { intent_id, source });

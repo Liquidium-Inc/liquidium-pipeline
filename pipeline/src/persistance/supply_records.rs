@@ -1,8 +1,8 @@
 //! Stores manual supply operations separately from liquidation results.
-use super::{LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, sqlite::SqliteWalStore};
+use super::{LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, sqlite::SqliteWalStore, supply_reservations::dirty_ceiling};
 use crate::{executors::executor::ExecutorRequest, stages::executor::ExecutionReceipt};
 use crate::liquidation::supply_reservations::SupplyPositionKey;
-use crate::liquidation::supply_service::{SupplyOperation, SupplyRequest};
+use crate::liquidation::supply_service::{SupplyOperation, SupplyPhase, SupplyRequest};
 use anyhow::Result;
 use candid::Principal;
 use diesel::{
@@ -125,6 +125,11 @@ impl SqliteWalStore {
         supply_pool_is_owned(&mut conn, pool)
     }
 
+    pub(super) fn supply_mutation_pending(&self, pool: Principal) -> Result<bool> {
+        let mut conn = self.get_conn()?;
+        manual_supply_reserves_pool(&mut conn, pool)
+    }
+
     /// Inserts a new request or returns the matching operation already stored under its id.
     pub fn insert_supply_operation(
         &self,
@@ -165,6 +170,9 @@ impl SqliteWalStore {
                     .bind::<Text, _>(&operation.request.id)
                     .execute(conn)?;
             anyhow::ensure!(changed == 1, "supply operation is missing from the journal");
+            if let SupplyPhase::Funding { profile, .. } | SupplyPhase::Withdrawing { profile, .. } = operation.phase {
+                dirty_ceiling(conn, operation.request.pool, Some(profile))?;
+            }
             Ok(())
         })
     }
@@ -179,7 +187,11 @@ impl SqliteWalStore {
         })
     }
 
-
+    /// Returns true while any liquidation may still debit or credit the pool's shares.
+    pub fn pending_supply_share_change(&self, pool: Principal) -> Result<bool> {
+        let mut conn = self.get_conn()?;
+        pending_liquidations_reserve_pool(&mut conn, pool)
+    }
 }
 
 pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {

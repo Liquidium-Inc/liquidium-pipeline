@@ -1,17 +1,28 @@
+use std::time::Duration;
+
+use ic_agent::agent::signed::SignedUpdate;
 use liquidium_pipeline_connectors::{
     lending::{accepted_supply_liquidation, decode_supply_liquidation, sign_supply_liquidation},
     pipeline_agent::PipelineAgent,
 };
-use liquidium_pipeline_core::types::lending_bindings::ProtocolError;
+use liquidium_pipeline_core::types::{
+    lending_bindings::ProtocolError, protocol_types::SignedLiquidateFromSupplyRequest,
+};
 
 use super::{
     ExecutionReceipt, ExecutionStatus,
     execution_error::{AcceptedHandoffError, ExecutionError, journal_failure_suffix},
+    execution_support::affected_supply_pools,
     supply_authorization::{SupplyAuthorizationError, prepare_supply_authorization},
 };
 use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
-    persistance::{LiquidationIntentConflict, LiquidationIntentStore},
+    liquidation::{
+        share_position_adapter::{ledger_of, read_share_position},
+        supply_lock,
+        supply_reservations::{SupplyPositionKey, SupplyReservationError},
+    },
+    persistance::{LiquidationIntentConflict, LiquidationIntentStore, supply_reservations::SupplyJournalBlock},
     utils::now_ts,
 };
 
@@ -23,6 +34,12 @@ pub(super) enum SupplySubmissionError {
     Signing(String),
     #[error(transparent)]
     Held(#[from] LiquidationIntentConflict),
+    #[error(transparent)]
+    JournalHold(#[from] SupplyJournalBlock),
+    #[error(transparent)]
+    Capacity(#[from] SupplyReservationError),
+    #[error("could not reconcile the funding position: {0}")]
+    Position(String),
     #[error("could not save supply intent {intent_id}: {source}")]
     SaveIntent { intent_id: String, source: anyhow::Error },
     #[error(
@@ -62,12 +79,27 @@ pub(super) enum SupplyRejection {
 }
 
 impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
-    /// Returns per-request outcomes and surfaces failures to save the journal or execution row.
+    /// Saves an amount-based claim before submitting the signed ingress.
     pub(super) async fn execute_supply_liquidation(
         &self,
         request: ExecutorRequest,
     ) -> Result<ExecutionReceipt, ExecutionError> {
-        let error = match self.submit_supply_liquidation(&request).await {
+        let pools = affected_supply_pools(&request);
+        for &pool in &pools {
+            // Checks again in the journal transaction after the position and authorization reads.
+            if self
+                .intents
+                .manual_supply_busy(pool)
+                .await
+                .map_err(|source| ExecutionError::CheckManualSupply { pool, source })?
+            {
+                return Ok(Self::no_repayment_receipt(
+                    request,
+                    format!("pool {pool} has a manual supply operation in progress"),
+                ));
+            }
+        }
+        let error = match self.reserve_and_submit_supply(&request, &pools).await {
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
@@ -91,17 +123,19 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             SupplySubmissionError::Authorization(_)
             | SupplySubmissionError::Signing(_)
             | SupplySubmissionError::Held(_)
+            | SupplySubmissionError::JournalHold(_)
+            | SupplySubmissionError::Capacity(_)
+            | SupplySubmissionError::Position(_)
             | SupplySubmissionError::Rejected {
                 journal_error: None, ..
             } => Ok(Self::no_repayment_receipt(request, error.to_string())),
         }
     }
 
-    /// Saves the signed ingress before sending and hands accepted supply results to the execution queue.
-    pub(super) async fn submit_supply_liquidation(
+    async fn sign_supply_request(
         &self,
         request: &ExecutorRequest,
-    ) -> Result<ExecutionReceipt, SupplySubmissionError> {
+    ) -> Result<(SignedLiquidateFromSupplyRequest, SignedUpdate), SupplySubmissionError> {
         let authorization = prepare_supply_authorization(
             self.agent.as_ref(),
             &self.lending_canister,
@@ -111,18 +145,91 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         .await?;
         let update = sign_supply_liquidation(&self.agent.agent(), self.lending_canister, &authorization)
             .map_err(SupplySubmissionError::Signing)?;
+        Ok((authorization, update))
+    }
+
+    async fn reserve_and_submit_supply(
+        &self,
+        request: &ExecutorRequest,
+        pools: &[candid::Principal],
+    ) -> Result<ExecutionReceipt, SupplySubmissionError> {
+        let (authorization, update) = self.sign_supply_request(request).await?;
+        let key = SupplyPositionKey {
+            profile: authorization.data.funding_profile,
+            pool: request.liquidation.debt_pool_id,
+        };
+        let ledger = ledger_of(&request.debt_asset).map_err(SupplySubmissionError::Position)?;
+        let read = |replicated| async move {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                read_share_position(
+                    self.agent.as_ref(),
+                    self.lending_canister,
+                    key.profile,
+                    key.pool,
+                    ledger,
+                    replicated,
+                ),
+            )
+            .await
+            .map_err(|_| SupplySubmissionError::Position("position read timed out".into()))?
+            .map_err(SupplySubmissionError::Position)
+        };
+        let observed = read(false).await?;
+        let intent_id = uuid::Uuid::new_v4().to_string();
+        let mut guards = Vec::with_capacity(pools.len());
+        for &pool in pools {
+            guards.push(supply_lock::acquire(pool).await);
+        }
+        let position = if self
+            .intents
+            .supply_ceiling_needs_reconciliation(key)
+            .await
+            .map_err(|error| supply_intake_error(&intent_id, error))?
+        {
+            let position = read(true).await?;
+            self.intents
+                .reconcile_supply_ceiling(key, &position)
+                .await
+                .map_err(|error| supply_intake_error(&intent_id, error))?;
+            position
+        } else {
+            observed
+        };
+        self.intents
+            .create_reserved_supply_submitting(&intent_id, request, &update, &position)
+            .await
+            .map_err(|error| supply_intake_error(&intent_id, error))?;
+        drop(guards);
+        self.send_supply_ingress(intent_id, request, authorization, update)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn submit_supply_liquidation(
+        &self,
+        request: &ExecutorRequest,
+    ) -> Result<ExecutionReceipt, SupplySubmissionError> {
+        let (authorization, update) = self.sign_supply_request(request).await?;
         let intent_id = uuid::Uuid::new_v4().to_string();
         if let Err(source) = self
             .intents
             .create_supply_submitting(&intent_id, request, &update)
             .await
         {
-            return Err(match source.downcast::<LiquidationIntentConflict>() {
-                Ok(conflict) => conflict.into(),
-                Err(source) => SupplySubmissionError::SaveIntent { intent_id, source },
-            });
+            return Err(supply_intake_error(&intent_id, source));
         }
+        self.send_supply_ingress(intent_id, request, authorization, update)
+            .await
+    }
 
+    async fn send_supply_ingress(
+        &self,
+        intent_id: String,
+        request: &ExecutorRequest,
+        authorization: SignedLiquidateFromSupplyRequest,
+        update: SignedUpdate,
+    ) -> Result<ExecutionReceipt, SupplySubmissionError> {
         if now_ts() as u64 >= authorization.data.expiry_timestamp {
             return Err(self.reject_supply_intent(intent_id, SupplyRejection::Expired).await);
         }
@@ -189,5 +296,23 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             reason,
             journal_error,
         }
+    }
+}
+
+fn supply_intake_error(intent_id: &str, source: anyhow::Error) -> SupplySubmissionError {
+    let source = match source.downcast::<LiquidationIntentConflict>() {
+        Ok(conflict) => return conflict.into(),
+        Err(source) => source,
+    };
+    let source = match source.downcast::<SupplyJournalBlock>() {
+        Ok(conflict) => return conflict.into(),
+        Err(source) => source,
+    };
+    match source.downcast::<SupplyReservationError>() {
+        Ok(conflict) => conflict.into(),
+        Err(source) => SupplySubmissionError::SaveIntent {
+            intent_id: intent_id.to_owned(),
+            source,
+        },
     }
 }

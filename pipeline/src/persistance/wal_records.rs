@@ -181,6 +181,8 @@ pub struct LiqResultRecord {
 pub trait WalStore: Send + Sync {
     /// Returns true while a manual supply operation owns this pool.
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
+    /// Returns true while an unresolved supply-funded liquidation can change the pool's shares.
+    async fn pending_supply_share_change(&self, pool: candid::Principal) -> Result<bool>;
 
     async fn upsert_result(&self, row: LiqResultRecord) -> Result<()>;
     async fn get_result(&self, liq_id: &str) -> Result<Option<LiqResultRecord>>;
