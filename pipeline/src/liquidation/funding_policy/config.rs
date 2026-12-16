@@ -7,6 +7,8 @@ use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 
 const DEFAULT_PREFERENCE: &str = "wallet,supply";
 const DEFAULT_SUPPLY_COLLATERAL_SLIPPAGE_BPS: u32 = 500;
+const DEFAULT_SUPPLY_EXPIRY_SECS: u64 = 120;
+const MAX_SUPPLY_EXPIRY_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +31,8 @@ pub enum FundingConfigError {
     InvalidProfile(String),
     #[error("SUPPLY_COLLATERAL_SLIPPAGE_BPS must be an integer from 0 to 10000")]
     InvalidSlippage,
+    #[error("SUPPLY_LIQUIDATION_EXPIRY_SECS must be an integer from 1 to 300")]
+    InvalidExpiry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,15 +40,22 @@ pub struct FundingConfig {
     preference: Vec<FundingSource>,
     pub expected_profile: Option<Principal>,
     collateral_slippage_bps: u32,
+    supply_expiry_secs: u64,
 }
 
 impl FundingConfig {
-    /// Reads the funding preference, optional profile pin, and supply collateral haircut.
+    /// Reads funding preferences and supply authorization settings.
     pub fn from_env() -> Result<Self, FundingConfigError> {
         let preference = read("LIQUIDATION_PREFERENCE")?;
         let profile = read("LIQUIDATION_FUNDING_PROFILE")?;
         let slippage = read("SUPPLY_COLLATERAL_SLIPPAGE_BPS")?;
-        Self::parse(preference.as_deref(), profile.as_deref(), slippage.as_deref())
+        let expiry = read("SUPPLY_LIQUIDATION_EXPIRY_SECS")?;
+        Self::parse(
+            preference.as_deref(),
+            profile.as_deref(),
+            slippage.as_deref(),
+            expiry.as_deref(),
+        )
     }
 
     /// Parses explicit settings while defaulting only settings that are absent.
@@ -52,6 +63,7 @@ impl FundingConfig {
         preference: Option<&str>,
         profile: Option<&str>,
         slippage: Option<&str>,
+        expiry: Option<&str>,
     ) -> Result<Self, FundingConfigError> {
         let mut sources = Vec::new();
         for value in preference.unwrap_or(DEFAULT_PREFERENCE).split(',') {
@@ -82,10 +94,20 @@ impl FundingConfig {
                 .filter(|value| *value <= 10_000)
                 .ok_or(FundingConfigError::InvalidSlippage)?,
         };
+        let supply_expiry_secs = match expiry {
+            None => DEFAULT_SUPPLY_EXPIRY_SECS,
+            Some(value) => value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|value| (1..=MAX_SUPPLY_EXPIRY_SECS).contains(value))
+                .ok_or(FundingConfigError::InvalidExpiry)?,
+        };
         Ok(Self {
             preference: sources,
             expected_profile,
             collateral_slippage_bps,
+            supply_expiry_secs,
         })
     }
 
@@ -97,6 +119,11 @@ impl FundingConfig {
     /// Returns the validated haircut applied to gross collateral native units.
     pub fn collateral_slippage_bps(&self) -> u32 {
         self.collateral_slippage_bps
+    }
+
+    /// Returns the validated supply authorization lifetime in seconds.
+    pub fn supply_expiry_secs(&self) -> u64 {
+        self.supply_expiry_secs
     }
 
     /// Returns minimum gross collateral after share rounding, before any token transfer fee.

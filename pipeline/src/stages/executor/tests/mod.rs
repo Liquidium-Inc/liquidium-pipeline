@@ -159,3 +159,5 @@ mod execution_flows;
 mod funding;
 mod profile_errors;
 mod receipts;
+mod supply_authorization;
+mod supply_submission;
