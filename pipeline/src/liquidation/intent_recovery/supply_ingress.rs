@@ -42,7 +42,8 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
     }
 
     async fn resolve_supply_intent(&self, entry: &LiquidationIntentRecord) -> Result<Resolution> {
-        if now_ts() - entry.created_at > MAX_ENTRY_AGE_SECS {
+        // Skips remote polling for old intents that have no saved acceptance.
+        if entry.receipt_json.is_none() && now_ts() - entry.created_at > MAX_ENTRY_AGE_SECS {
             return Ok(Resolution::Open);
         }
         let request: ExecutorRequest =

@@ -6,6 +6,7 @@ use crate::{
         supply_records::{HoldingScope, SupplyPayoutConflict},
     },
 };
+use crate::outbound::driver::LedgerTransferAttempt;
 use diesel::{
     Connection, RunQueryDsl,
     connection::SimpleConnection,
@@ -70,6 +71,14 @@ fn payout_claim(op: &mut SupplyOperation, block: u64, memo: &[u8]) {
     op.phase = SupplyPhase::Completed {
         receipt: block.to_string(),
     };
+}
+
+#[test]
+fn a_legacy_funding_operation_resumes_as_a_replay() {
+    let mut saved = serde_json::to_value(operation(funding())).unwrap();
+    saved.as_object_mut().unwrap().remove("funding_attempt");
+    let restored: SupplyOperation = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.funding_attempt, LedgerTransferAttempt::Replay);
 }
 
 #[test]

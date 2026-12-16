@@ -148,7 +148,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         Ok((authorization, update))
     }
 
-    async fn reserve_and_submit_supply(
+    pub(super) async fn reserve_and_submit_supply(
         &self,
         request: &ExecutorRequest,
         pools: &[candid::Principal],
@@ -201,24 +201,6 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             .await
             .map_err(|error| supply_intake_error(&intent_id, error))?;
         drop(guards);
-        self.send_supply_ingress(intent_id, request, authorization, update)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn submit_supply_liquidation(
-        &self,
-        request: &ExecutorRequest,
-    ) -> Result<ExecutionReceipt, SupplySubmissionError> {
-        let (authorization, update) = self.sign_supply_request(request).await?;
-        let intent_id = uuid::Uuid::new_v4().to_string();
-        if let Err(source) = self
-            .intents
-            .create_supply_submitting(&intent_id, request, &update)
-            .await
-        {
-            return Err(supply_intake_error(&intent_id, source));
-        }
         self.send_supply_ingress(intent_id, request, authorization, update)
             .await
     }

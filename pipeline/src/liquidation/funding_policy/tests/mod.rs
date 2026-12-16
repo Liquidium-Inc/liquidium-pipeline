@@ -65,7 +65,6 @@ fn candidate() -> FundingCandidate {
         debt_pool: pool(),
         debt_asset: token(),
         target: Nat::from(100u32),
-        minimum_repayment: Nat::from(10u32),
         wallet_fee_budget: Nat::from(2u8),
     }
 }
@@ -113,11 +112,20 @@ struct Reservations {
 }
 
 impl FundingReservations for Reservations {
-    fn supply_reserved(&self, _: Principal) -> Result<bool, String> {
+    fn available_position(
+        &self,
+        _profile: Principal,
+        _pool: Principal,
+        position: SharePosition,
+    ) -> Result<SharePosition, SupplyBlock> {
         if self.failed {
-            Err("reservation storage unavailable".into())
+            Err(SupplyBlock::Unavailable("reservation storage unavailable".into()))
+        } else if self.busy {
+            Err(SupplyBlock::Unavailable(
+                "pool supply is reserved by another operation".into(),
+            ))
         } else {
-            Ok(self.busy)
+            Ok(position)
         }
     }
 }

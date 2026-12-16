@@ -23,6 +23,8 @@ struct IcpSend {
     ledger: Principal,
     to: ChainAccount,
     amount: Nat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fee: Option<Nat>,
     created_at_time_nanos: u64,
 }
 
@@ -35,6 +37,33 @@ pub struct IcpSender<B: IcpBackend> {
 impl<B: IcpBackend> IcpSender<B> {
     pub fn new(backend: Arc<B>, account: Account) -> Self {
         Self { backend, account }
+    }
+
+    /// Pins the fee for an ICRC withdrawal that must fit a reserved wallet balance.
+    pub fn prepare_with_fee(&self, intent: &OutboundIntent, fee: Nat) -> Result<PreparedSend, String> {
+        Self::prepare_send(intent, Some(fee))
+    }
+
+    fn prepare_send(intent: &OutboundIntent, fee: Option<Nat>) -> Result<PreparedSend, String> {
+        let ChainToken::Icp { ledger, .. } = &intent.token else {
+            return Err(format!("ICP sender cannot send {}", intent.token.symbol()));
+        };
+        if !matches!(intent.to, ChainAccount::Icp(_) | ChainAccount::IcpLedger(_)) {
+            return Err(format!("ICP sender cannot reach {:?}", intent.to));
+        }
+        let created_at_time_nanos = now_nanos();
+        Ok(PreparedSend {
+            sender: NAME.to_string(),
+            identity: created_at_time_nanos.to_string(),
+            payload: encode_payload(&IcpSend {
+                ledger: *ledger,
+                to: intent.to.clone(),
+                amount: intent.amount_native.clone(),
+                fee,
+                created_at_time_nanos,
+            })?,
+            replay_safe: true,
+        })
     }
 
     /// One call serves as submit and as settle: the ledger applies the first
@@ -65,7 +94,7 @@ impl<B: IcpBackend> IcpSender<B> {
                         from_subaccount: self.account.subaccount,
                         to: *to,
                         amount: send.amount,
-                        fee: None,
+                        fee: send.fee,
                         memo: None,
                         created_at_time: Some(send.created_at_time_nanos),
                     },
@@ -87,24 +116,7 @@ impl<B: IcpBackend> IcpSender<B> {
 #[async_trait]
 impl<B: IcpBackend + Send + Sync> OutboundSender for IcpSender<B> {
     async fn prepare(&self, intent: &OutboundIntent) -> Result<PreparedSend, String> {
-        let ChainToken::Icp { ledger, .. } = &intent.token else {
-            return Err(format!("ICP sender cannot send {}", intent.token.symbol()));
-        };
-        if !matches!(intent.to, ChainAccount::Icp(_) | ChainAccount::IcpLedger(_)) {
-            return Err(format!("ICP sender cannot reach {:?}", intent.to));
-        }
-        let created_at_time_nanos = now_nanos();
-        Ok(PreparedSend {
-            sender: NAME.to_string(),
-            identity: created_at_time_nanos.to_string(),
-            payload: encode_payload(&IcpSend {
-                ledger: *ledger,
-                to: intent.to.clone(),
-                amount: intent.amount_native.clone(),
-                created_at_time_nanos,
-            })?,
-            replay_safe: true,
-        })
+        Self::prepare_send(intent, None)
     }
 
     async fn submit(&self, prepared: &PreparedSend) -> SendOutcome {
@@ -180,6 +192,19 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls[0], calls[1]);
         assert_eq!(calls[0].map(|t| t.to_string()), Some(prepared.identity.clone()));
+    }
+
+    #[tokio::test]
+    async fn guarded_icrc_withdrawal_replays_the_pinned_fee() {
+        let mut backend = MockIcpBackend::new();
+        backend.expect_icrc1_transfer_with_args().times(2).returning(|_, args| {
+            assert_eq!(args.fee, Some(Nat::from(30u8)));
+            Ok(Nat::from(9u8))
+        });
+        let sender = sender(backend);
+        let prepared = sender.prepare_with_fee(&intent(account()), 30u8.into()).unwrap();
+        assert_eq!(sender.submit(&prepared).await, SendOutcome::Landed { receipt: "9".into() });
+        assert_eq!(sender.settle(&prepared).await, SendOutcome::Landed { receipt: "9".into() });
     }
 
     #[tokio::test]

@@ -6,6 +6,28 @@ use liquidium_pipeline_connectors::backend::cex_backend::CexBackendError;
 use liquidium_pipeline_core::outbound::{OutboundIntent, OutboundSender, PreparedSend, SendOutcome};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum LedgerTransferAttempt {
+    First,
+    #[default]
+    Replay,
+}
+
+impl LedgerTransferAttempt {
+    /// Sends the saved transfer and keeps replay refusals unresolved because the original may have landed.
+    pub(crate) async fn send(self, sender: &dyn OutboundSender, prepared: &PreparedSend) -> SendOutcome {
+        match self {
+            Self::First => sender.submit(prepared).await,
+            Self::Replay => match sender.settle(prepared).await {
+                SendOutcome::NeverLanded { reason }
+                | SendOutcome::BelowMinimum { reason }
+                | SendOutcome::Reverted { reason } => SendOutcome::Open { reason },
+                outcome => outcome,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboundPhase {
     /// Saved and not sent yet.

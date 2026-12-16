@@ -11,7 +11,7 @@ use liquidium_pipeline_core::tokens::{
 use std::str::FromStr;
 
 use crate::commands::withdrawal::{
-    WithdrawDestination, WithdrawSource, destination_account, parse_typed_destination, withdraw_amount,
+    WithdrawDestination, WithdrawSource, destination_account, parse_typed_destination, send_withdrawal, withdraw_amount,
 };
 use crate::config::ConfigTrait;
 use crate::context::{PipelineContext, init_context};
@@ -260,10 +260,7 @@ async fn send_plan(
     // when they did not.
     let mut failures: Vec<String> = Vec::new();
     for planned in &plan {
-        let result = source
-            .transfers(ctx)
-            .transfer_by_asset_id(&planned.asset, planned.to.clone(), planned.amount.value.clone())
-            .await;
+        let result = send_withdrawal(ctx, source, &planned.asset, planned.to.clone(), planned.amount.clone()).await;
         println!("Transfer result:");
         print_transfer(ctx, source, planned);
         match result {

@@ -5,12 +5,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use candid::{Decode, Nat, Principal};
+use candid::{Decode, Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use liquidium_pipeline_core::types::protocol_types::{
-    AssetType, LiquidationAmounts, LiquidationInflowRecord, LiquidationRequest, LiquidationStatus, TxStatus,
+    AssetType, LiquidationAmounts, LiquidationInflowRecord, LiquidationRequest, LiquidationStatus, ProtocolError,
+    TxStatus,
 };
 
 use crate::{
@@ -97,8 +98,9 @@ fn lending_canister() -> Principal {
 
 fn test_executor<A: PipelineAgent>(
     agent: A,
-    intents: MockLiquidationIntentStore,
+    mut intents: MockLiquidationIntentStore,
 ) -> BasicExecutor<A, MockLiquidationIntentStore> {
+    intents.expect_manual_supply_busy().returning(|_| Ok(false));
     BasicExecutor::new(
         Arc::new(agent),
         Account {

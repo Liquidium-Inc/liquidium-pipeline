@@ -344,7 +344,7 @@ async fn canister_rejection_marks_a_definite_failure_without_handoff() {
 }
 
 #[tokio::test]
-async fn a_parked_manual_withdrawal_does_not_stop_a_share_payout() {
+async fn a_parked_manual_payout_does_not_stop_a_share_payout() {
     use crate::liquidation::supply_service::{SupplyAction, SupplyPhase, SupplyRequest};
     use crate::persistance::sqlite::SqliteWalStore;
 
@@ -368,11 +368,10 @@ async fn a_parked_manual_withdrawal_does_not_stop_a_share_payout() {
         )
         .unwrap();
     withdrawal.phase = SupplyPhase::NeedsReview {
-        reason: "withdrawal outcome unknown".into(),
-        previous: Box::new(SupplyPhase::Withdrawing {
-            profile,
+        reason: "withdrawal payout not verified".into(),
+        previous: Box::new(SupplyPhase::AwaitingPayout {
             amount: Nat::from(100u64),
-            expiry: 1,
+            outflow_id: "withdraw_7".into(),
             after_index: 42,
         }),
     };
@@ -396,6 +395,7 @@ async fn a_parked_manual_withdrawal_does_not_stop_a_share_payout() {
         lending_canister(),
         store.clone(),
         Arc::new(ApprovalState::new()),
+        FundingConfig::parse(None, None, None, None).unwrap(),
     );
     let receipts = executor.process(&vec![request]).await.unwrap();
     assert!(matches!(receipts[0].status, ExecutionStatus::Success));

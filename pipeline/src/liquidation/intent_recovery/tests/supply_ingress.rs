@@ -415,7 +415,7 @@ async fn recovery_holds_a_saved_ingress_with_a_mismatched_request_id() {
 }
 
 #[tokio::test]
-async fn recovered_acceptance_survives_queue_failure_and_an_expired_ingress_reply() {
+async fn saved_acceptance_survives_queue_failure_and_the_recovery_age_limit() {
     let fixture = SupplyRecoveryFixture::interrupted(false).await;
     fixture.exec_sql(
         "CREATE TRIGGER reject_handoff BEFORE INSERT ON liquidation_results
@@ -428,11 +428,21 @@ async fn recovered_acceptance_survives_queue_failure_and_an_expired_ingress_repl
     assert_eq!(saved.liquidation_id.as_deref(), Some("42"));
     assert!(saved.receipt_json.is_some());
     assert!(fixture.store.get_result("42").await.unwrap().is_none());
-    fixture.exec_sql("DROP TRIGGER reject_handoff;");
+    fixture.exec_sql("DROP TRIGGER reject_handoff; UPDATE liquidation_intents SET created_at = 0;");
     assert_eq!(fixture.recover(MockPipelineAgent::new()).await.recovered, 1);
     assert_eq!(fixture.status().await, LiquidationIntentStatus::Accepted);
     assert_eq!(
         fixture.store.get_result("42").await.unwrap().unwrap().status,
         ResultStatus::WaitingCollateral
     );
+}
+
+#[tokio::test]
+async fn old_supply_intent_without_a_saved_acceptance_stays_open_without_polling() {
+    let fixture = SupplyRecoveryFixture::interrupted(false).await;
+    fixture.exec_sql("UPDATE liquidation_intents SET created_at = 0;");
+
+    assert_eq!(fixture.recover(MockPipelineAgent::new()).await.open, 1);
+    assert_eq!(fixture.status().await, LiquidationIntentStatus::Ambiguous);
+    assert!(fixture.store.get_result("42").await.unwrap().is_none());
 }

@@ -80,7 +80,6 @@ fn supply_reservations_round_each_debit_up_to_whole_shares() {
     let mut budget = FundingBudget::new(config("supply"), HashMap::new(), snapshot);
     let mut request = candidate();
     request.target = Nat::from(4u8);
-    request.minimum_repayment = Nat::from(1u8);
     for _ in 0..3 {
         let selection = budget.select(&request).unwrap();
         assert_eq!(selection.repayment.value, Nat::from(4u8));
@@ -105,8 +104,8 @@ fn stale_selections_and_invalid_targets_cannot_change_the_budget() {
     let mut invalid = candidate();
     invalid.target = Nat::from(0u8);
     assert_eq!(budget.select(&invalid), Err(FundingSelectionError::InvalidTarget));
-    invalid.target = Nat::from(5u8);
-    assert_eq!(budget.select(&invalid), Err(FundingSelectionError::InvalidTarget));
+    invalid.target = Nat::from(1u8);
+    assert_eq!(budget.select(&invalid).unwrap().repayment.value, Nat::from(1u8));
 }
 
 #[test]
@@ -159,13 +158,12 @@ fn wrong_ledger_or_reserved_pool_cannot_supply_a_repayment() {
         })
     );
     let mut reserved = supply(200);
-    reserved.pools.insert(pool(), Err(SupplyBlock::Reserved));
+    let blocked = SupplyBlock::Unavailable("pool supply is reserved by another operation".into());
+    reserved.pools.insert(pool(), Err(blocked.clone()));
     let budget = FundingBudget::new(config("supply"), HashMap::new(), reserved);
     assert_eq!(
         budget.select(&candidate()),
-        Err(FundingSelectionError::Insufficient {
-            supply: Some(SupplyBlock::Reserved)
-        })
+        Err(FundingSelectionError::Insufficient { supply: Some(blocked) })
     );
 }
 

@@ -43,6 +43,7 @@ impl SupplyOperations {
     pub(super) async fn prepare(&self, operation: &mut SupplyOperation) -> Result<(), String> {
         match self.prepare_request(operation).await {
             Ok(()) => Ok(()),
+            Err(PreparationError::Rejected(reason)) if operation.resupply.is_some() => Err(reason),
             Err(PreparationError::Rejected(reason)) => {
                 operation.phase = SupplyPhase::Rejected { reason };
                 Ok(())
@@ -56,7 +57,17 @@ impl SupplyOperations {
         let deposit = matches!(operation.request.action, SupplyAction::Deposit { .. });
         let token = self.checked_pool_token(pool, deposit).await?;
         operation.token = Some(token.clone());
-        let profile = self.supply_profile(operation.owner, deposit).await?;
+        let profile = self
+            .supply_profile(operation.owner, deposit && operation.resupply.is_none())
+            .await?;
+        if let Some(resupply) = &operation.resupply
+            && (profile != resupply.proceeds.profile || token.asset_id() != resupply.proceeds.token.asset_id()
+                || token.decimals() != resupply.proceeds.token.decimals())
+        {
+            return Err(PreparationError::Pending(
+                "resupply profile or token metadata changed".into(),
+            ));
+        }
         match operation.request.action {
             SupplyAction::Deposit { source } => self.prepare_deposit(operation, source, token, profile).await,
             SupplyAction::Withdraw => {

@@ -4,19 +4,68 @@ use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase, Supply
 use crate::{
     context::build_ic_agent,
     liquidation::{
+        share_position_adapter::ledger_of,
         share_profile_adapter::verify_share_profile,
         supply_adapter::{check_deposit, deposit_subaccount},
     },
+    outbound::driver::LedgerTransferAttempt,
+    persistance::sqlite::SqliteWalStore,
 };
-use candid::{Nat, Principal};
+use candid::{Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::{backend::icp_backend::IcpBackendImpl, outbound::IcpSender};
+use liquidium_pipeline_connectors::{
+    backend::icp_backend::IcpBackendImpl, outbound::IcpSender, pipeline_agent::PipelineAgent,
+};
 use liquidium_pipeline_core::{
     account::model::ChainAccount,
-    outbound::{OutboundIntent, OutboundSender, PreparedSend, SendOutcome},
-    tokens::chain_token::ChainToken,
+    outbound::{OutboundIntent, OutboundSender, SendOutcome},
+    ray_math::{RAY, WadRayMath},
+    tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
+    types::lending_bindings::Pool,
 };
 use std::sync::Arc;
+
+/// Saves the replay marker before the first send so recovery preserves an unknown outcome.
+pub(crate) async fn send_deposit_funding(
+    wal: &SqliteWalStore,
+    operation: &mut SupplyOperation,
+    sender: &dyn OutboundSender,
+    subaccount: Vec<u8>,
+) -> Result<(), String> {
+    let SupplyPhase::Funding {
+        ref prepared,
+        profile,
+        ..
+    } = operation.phase
+    else {
+        return Err("deposit does not have a saved funding transfer".into());
+    };
+    let attempt = operation.funding_attempt;
+    if attempt == LedgerTransferAttempt::First {
+        operation.funding_attempt = LedgerTransferAttempt::Replay;
+        wal.save_supply_operation(operation)
+            .map_err(|error| error.to_string())?;
+    }
+    match attempt.send(sender, prepared).await {
+        SendOutcome::Landed { receipt } => {
+            operation.phase = SupplyPhase::Crediting {
+                profile,
+                transfer: receipt,
+                subaccount,
+            }
+        }
+        SendOutcome::NeverLanded { reason }
+        | SendOutcome::BelowMinimum { reason }
+        | SendOutcome::Reverted { reason } => operation.phase = SupplyPhase::Rejected { reason },
+        SendOutcome::Open { reason } | SendOutcome::InFlight { reason } | SendOutcome::Deferred { reason } => {
+            operation.note = Some(reason);
+            if operation.review_due() {
+                operation.park("funding has no confirmed receipt; inspect the ledger before resolving");
+            }
+        }
+    }
+    Ok(())
+}
 
 impl SupplyOperations {
     /// Builds a fixed transfer intent for the worker to save before funding.
@@ -35,18 +84,74 @@ impl SupplyOperations {
             SupplyWallet::Bridge => &self.ctx.bridge_service,
         };
         let balance = balance_service.get_balance(&token.asset_id()).await?;
-        let fee = token.fee();
-        // Leaves the sending fee in the source wallet when depositing all available funds.
-        let available = if balance.value > fee {
-            balance.value.clone() - fee.clone()
+        let reserved = if source == SupplyWallet::Main {
+            let ledger = ledger_of(&token)?;
+            self.wal
+                .reserved_resupply_proceeds(ledger, operation.owner, Some(&operation.request.id))
+                .map_err(|error| error.to_string())?
         } else {
             Nat::from(0u8)
         };
-        let amount = requested_amount(token.clone(), &operation.request.amount, available)?;
-        if amount.value <= fee || balance.value < amount.value.clone() + fee {
+        let spendable = crate::utils::nat_saturating_sub(&balance.value, &reserved);
+        let fee = token.fee();
+        // Leaves the sending fee in the source wallet when depositing all available funds.
+        let available = crate::utils::nat_saturating_sub(&spendable, &fee);
+        let amount = match &operation.resupply {
+            Some(resupply) => ChainTokenAmount::from_raw(
+                token.clone(),
+                crate::utils::nat_saturating_sub(&resupply.proceeds.received, &fee),
+            ),
+            None => requested_amount(token.clone(), &operation.request.amount, available.clone())?,
+        };
+        if operation.resupply.is_some() && amount.value <= fee {
+            operation.phase = SupplyPhase::Rejected {
+                reason: "proceeds retained, below deposit fees".into(),
+            };
+            return Ok(());
+        }
+        if amount.value <= fee || amount.value > available {
+            if operation.resupply.is_some() {
+                return Err(PreparationError::Pending(
+                    "resupply proceeds are not available after fees and other reservations".into(),
+                ));
+            }
             return Err(PreparationError::Rejected(
                 "amount must cover pool sweep fees and fit the source balance including transfer fee".into(),
             ));
+        }
+        if operation.resupply.is_some() {
+            let pool_state: Option<Pool> = self
+                .ctx
+                .agent
+                .call_query(
+                    &self.ctx.config.lending_canister,
+                    "get_pool",
+                    Encode!(&pool).map_err(|error| error.to_string())?,
+                )
+                .await?;
+            let pool_state =
+                pool_state.ok_or_else(|| PreparationError::Pending("resupply pool is unavailable".into()))?;
+            let net = amount.value.clone() - fee;
+            let index = if pool_state.lending_index == 0u8 {
+                Nat::from(RAY)
+            } else {
+                pool_state.lending_index
+            };
+            let credited = (net * RAY / index.clone()) * index.clone() / RAY;
+            if credited == 0u8 {
+                operation.phase = SupplyPhase::Rejected {
+                    reason: "proceeds retained, deposit rounds to zero shares".into(),
+                };
+                return Ok(());
+            }
+            if pool_state
+                .supply_cap
+                .is_some_and(|cap| pool_state.total_supply_at_last_sync.ray_mul(&index) + credited > cap)
+            {
+                return Err(PreparationError::Pending(
+                    "resupply amount exceeds the supply cap".into(),
+                ));
+            }
         }
         let subaccount = self.deposit_subaccount(profile, pool).await?;
         let to = ChainAccount::Icp(Account {
@@ -70,6 +175,7 @@ impl SupplyOperations {
             profile,
             source_account: source.account(&self.ctx),
         };
+        operation.funding_attempt = LedgerTransferAttempt::First;
         Ok(())
     }
 
@@ -77,13 +183,8 @@ impl SupplyOperations {
     pub(super) async fn step_deposit(&self, operation: &mut SupplyOperation) -> Result<(), String> {
         match operation.phase.clone() {
             SupplyPhase::Funding {
-                prepared,
-                profile,
-                source_account,
-            } => {
-                self.settle_deposit_funding(operation, prepared, profile, source_account)
-                    .await
-            }
+                profile, source_account, ..
+            } => self.settle_deposit_funding(operation, profile, source_account).await,
             SupplyPhase::Crediting {
                 profile,
                 transfer,
@@ -101,7 +202,6 @@ impl SupplyOperations {
     async fn settle_deposit_funding(
         &self,
         operation: &mut SupplyOperation,
-        prepared: PreparedSend,
         profile: Principal,
         source_account: Account,
     ) -> Result<(), String> {
@@ -123,26 +223,8 @@ impl SupplyOperations {
         .await
         .map_err(|e| e.to_string())?;
         let subaccount = self.deposit_subaccount(profile, pool).await?;
-        // Reuses the saved transfer identity so retries cannot create a fresh payment.
-        match self.sender(source).await?.settle(&prepared).await {
-            SendOutcome::Landed { receipt } => {
-                operation.phase = SupplyPhase::Crediting {
-                    profile,
-                    transfer: receipt,
-                    subaccount,
-                }
-            }
-            SendOutcome::NeverLanded { reason }
-            | SendOutcome::BelowMinimum { reason }
-            | SendOutcome::Reverted { reason } => operation.phase = SupplyPhase::Rejected { reason },
-            SendOutcome::Open { reason } | SendOutcome::InFlight { reason } | SendOutcome::Deferred { reason } => {
-                operation.note = Some(reason);
-                if operation.review_due() {
-                    operation.park("funding has no confirmed receipt; inspect the ledger before resolving");
-                }
-            }
-        }
-        Ok(())
+        let sender = self.sender(source).await?;
+        send_deposit_funding(&self.wal, operation, &sender, subaccount).await
     }
 
     /// Checks the pool credit after funding without sending another ledger transfer.

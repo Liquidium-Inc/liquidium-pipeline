@@ -22,20 +22,7 @@ pub struct SupplyPositionKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShareClaim {
     pub position: SupplyPositionKey,
-    pub shares: CommittedShares,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CommittedShares {
-    Funding(Nat),
-    /// Counts a holding's shares awaiting withdrawal and its shares already in withdrawal once each.
-    #[allow(dead_code, reason = "Connects attributed collateral holdings in Phase 4A.3.")]
-    CollateralHolding {
-        held: Nat,
-        withdrawing: Nat,
-    },
-    #[allow(dead_code, reason = "Connects standalone share withdrawals in Phase 4A.3.")]
-    StandaloneWithdrawal(Nat),
+    pub shares: Nat,
 }
 
 #[derive(Debug, PartialEq, Eq, Error)]
@@ -70,14 +57,7 @@ impl SupplyCapacity {
         let balance = (&position.shares).min(durable_ceiling);
         let mut committed = Nat::from(0u8);
         for claim in claims.iter().filter(|claim| claim.position == key) {
-            match &claim.shares {
-                CommittedShares::Funding(shares) | CommittedShares::StandaloneWithdrawal(shares) => {
-                    committed += shares.clone();
-                }
-                CommittedShares::CollateralHolding { held, withdrawing } => {
-                    committed += held.clone() + withdrawing.clone();
-                }
-            }
+            committed += claim.shares.clone();
         }
         if &committed > balance {
             return Err(SupplyReservationError::SharesOvercommitted {

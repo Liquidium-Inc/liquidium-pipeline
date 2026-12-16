@@ -4,6 +4,7 @@ use super::{PayoutSelection, PayoutSelectionError};
 
 use candid::{Nat, Principal};
 
+#[cfg(test)]
 use crate::liquidation::share_position_adapter::SharePositions;
 
 /// Keeps free collateral liquidity and token reservations for one strategy pass.
@@ -29,6 +30,7 @@ pub enum LiquidityBudgetError {
 
 impl CollateralBudget {
     /// Starts a pass with known liquidity or a saved query failure for each pool.
+    #[cfg(test)]
     pub fn new(liquidity: HashMap<Principal, PoolLiquidity>) -> Self {
         Self { liquidity }
     }
@@ -39,6 +41,7 @@ impl CollateralBudget {
     }
 
     /// Reads each pool once through the same position adapter used by the TUI and withdrawals.
+    #[cfg(test)]
     pub async fn read(positions: &dyn SharePositions, pools: &[Principal]) -> Self {
         let mut liquidity = HashMap::new();
         for pool in pools {

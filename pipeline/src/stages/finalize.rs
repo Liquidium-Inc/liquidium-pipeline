@@ -363,7 +363,7 @@ where
             self.refresh_pending_change(&row.id, liq_id, &mut receipt, refreshed)
                 .await;
             let result = FinalizerResult::finished_without_swap(Some("none".to_string()), None);
-            let write = wal_mark_succeeded(&*self.wal, &row.id).await;
+            let write = self.finish_success(&row.id, &receipt, &result).await;
             return Ok(published(write, liq_id, result, receipt));
         }
         let wrapper = decode_receipt_wrapper(row)?;
@@ -502,13 +502,30 @@ where
             return None;
         }
         if result.finalized {
-            let write = wal_mark_succeeded(&*self.wal, &row.id).await;
+            let write = self.finish_success(&row.id, &receipt, &result).await;
             return published(write, liq_id, result, receipt);
         }
         if let Err(error) = wal_mark_enqueued(&*self.wal, &row.id).await {
             warn!("Failed to re-enqueue unfinished WAL row {}: {}", row.id, error);
         }
         None
+    }
+
+    /// Commits confirmed debt-token proceeds with the liquidation's successful status.
+    async fn finish_success(
+        &self,
+        liq_id: &str,
+        receipt: &ExecutionReceipt,
+        result: &FinalizerResult,
+    ) -> Result<(), String> {
+        if let Some(proceeds) = super::super::liquidation::resupply_proceeds::confirmed_debt_proceeds(receipt, result) {
+            return self
+                .wal
+                .finish_with_resupply(liq_id, proceeds)
+                .await
+                .map_err(|error| error.to_string());
+        }
+        wal_mark_succeeded(&*self.wal, liq_id).await
     }
 
     /// The error variant decides the row's fate; the attempt count decides

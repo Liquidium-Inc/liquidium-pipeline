@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::liquidation::funding_policy::FundingConfig;
 
-fn expand_tilde(p: &str) -> std::path::PathBuf {
+pub(crate) fn expand_tilde(p: &str) -> std::path::PathBuf {
     if let Some(stripped) = p.strip_prefix("~/")
         && let Ok(home) = std::env::var("HOME")
     {
@@ -805,7 +805,7 @@ fn parse_rift_max_order_usd_from_env() -> Result<f64, String> {
 const DEFAULT_SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS: u32 = 500;
 
 /// Returns the share payout switch: on when unset, and a startup error for anything but `true` or `false`.
-fn parse_share_payout_enabled_from_env() -> Result<bool, String> {
+pub(crate) fn parse_share_payout_enabled_from_env() -> Result<bool, String> {
     let Ok(raw) = env::var("SHARE_PAYOUT_ENABLED") else {
         return Ok(true);
     };
@@ -817,7 +817,7 @@ fn parse_share_payout_enabled_from_env() -> Result<bool, String> {
 }
 
 /// Returns the liquidity margin of the share payout: the default when unset, and a startup error for a value that is not 0 to 10000.
-fn parse_share_payout_margin_bps_from_env() -> Result<u32, String> {
+pub(crate) fn parse_share_payout_margin_bps_from_env() -> Result<u32, String> {
     let Ok(raw) = env::var("SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS") else {
         return Ok(DEFAULT_SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS);
     };

@@ -81,6 +81,21 @@ enum Commands {
     // Shows wallet token balances
     Balance,
 
+    /// Quotes one liquidation using read-only canister calls and the local reservation journal.
+    LiquidationDryRun {
+        #[arg(long)]
+        borrower: candid::Principal,
+        #[arg(long)]
+        debt_pool: candid::Principal,
+        #[arg(long)]
+        collateral_pool: candid::Principal,
+        #[arg(long)]
+        repayment_native: candid::Nat,
+        /// Uses this principal for eligibility and wallet-balance checks.
+        #[arg(long)]
+        caller: Option<candid::Principal>,
+    },
+
     // Withdraws funds. Without flags, starts the interactive wizard.
     // With flags, performs a non-interactive withdrawal.
     Withdraw {
@@ -313,7 +328,7 @@ async fn main() -> ExitCode {
     // Telemetry writes to stdout by default; in TUI mode it will corrupt the terminal.
     // The TUI sets up its own in-app log sink instead.
     let _telemetry_guard = match &cli.command {
-        Commands::Tui { .. } => None,
+        Commands::Tui { .. } | Commands::LiquidationDryRun { .. } => None,
         Commands::Run {
             log_file, no_log_file, ..
         } => {
@@ -360,6 +375,23 @@ async fn main() -> ExitCode {
     };
 
     match cli.command {
+        Commands::LiquidationDryRun {
+            borrower,
+            debt_pool,
+            collateral_pool,
+            repayment_native,
+            caller,
+        } => {
+            match commands::liquidation_dry_run::run(borrower, debt_pool, collateral_pool, repayment_native, caller)
+                .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Liquidation dry run: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Run { sock_path, .. } => {
             let sock_path = sock_path.unwrap_or_else(control_plane::default_sock_path);
             run_liquidation_loop(sock_path).await
