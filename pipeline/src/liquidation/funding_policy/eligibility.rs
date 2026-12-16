@@ -1,13 +1,18 @@
 use candid::{CandidType, Encode, Nat, Principal};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
+use async_trait::async_trait;
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 use liquidium_pipeline_core::types::protocol_types::AssetType;
 
 use crate::liquidation::{
     share_position_adapter::{SharePosition, SharePositions},
     supply_adapter::{SupplyAccount, read_supply_account},
+    supply_reservations::SupplyPositionKey,
 };
 use crate::persistance::sqlite::SqliteWalStore;
 
@@ -56,15 +61,70 @@ impl SupplyEligibility {
 pub trait FundingReservations {
     /// Returns true while held collateral or unresolved supply work owns this pool.
     fn supply_reserved(&self, pool: Principal) -> Result<bool, String>;
+
+    fn available_position(
+        &self,
+        _profile: Principal,
+        _pool: Principal,
+        position: SharePosition,
+    ) -> Result<SharePosition, SupplyBlock> {
+        Ok(position)
+    }
 }
 
 impl FundingReservations for SqliteWalStore {
-    fn supply_reserved(&self, pool: Principal) -> Result<bool, String> {
-        let manual = self.supply_pool_busy(pool).map_err(|error| error.to_string())?;
-        let liquidation = self
-            .liquidation_supply_busy(pool, false)
-            .map_err(|error| error.to_string())?;
-        Ok(manual || liquidation)
+    fn supply_reserved(&self, _pool: Principal) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn available_position(
+        &self,
+        profile: Principal,
+        pool: Principal,
+        position: SharePosition,
+    ) -> Result<SharePosition, SupplyBlock> {
+        self.funding_position_snapshot(SupplyPositionKey { profile, pool }, position)
+            .map_err(|error| SupplyBlock::Unavailable(error.to_string()))
+    }
+}
+
+#[async_trait]
+pub trait SupplyEligibilityReader: Send + Sync {
+    async fn read(&self, pools: &[Principal]) -> SupplyEligibility;
+    fn wallet_is_reserved(&self, _ledger: Principal) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+pub struct LiveSupplyEligibility<A> {
+    pub agent: Arc<A>,
+    pub positions: Arc<dyn SharePositions>,
+    pub reservations: Arc<SqliteWalStore>,
+    pub lending: Principal,
+    pub caller: Principal,
+    pub expected_profile: Option<Principal>,
+}
+
+#[async_trait]
+impl<A: PipelineAgent> SupplyEligibilityReader for LiveSupplyEligibility<A> {
+    async fn read(&self, pools: &[Principal]) -> SupplyEligibility {
+        read_supply_eligibility(
+            self.agent.as_ref(),
+            self.positions.as_ref(),
+            self.reservations.as_ref(),
+            self.lending,
+            self.caller,
+            self.expected_profile,
+            pools,
+        )
+        .await
+    }
+
+    fn wallet_is_reserved(&self, ledger: Principal) -> Result<bool, String> {
+        self.reservations
+            .reserved_resupply_proceeds(ledger, self.caller, None)
+            .map(|amount| amount != 0u8)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -138,7 +198,7 @@ async fn load_supply_eligibility<A: PipelineAgent>(
     }
     let mut balances = HashMap::new();
     for pool in debt_pools.iter().copied().collect::<HashSet<_>>() {
-        let balance = read_pool_funding(&account, positions, reservations, pool).await;
+        let balance = read_pool_funding(&account, profile, positions, reservations, pool).await;
         balances.insert(pool, balance);
     }
     Ok(SupplyEligibility {
@@ -150,6 +210,7 @@ async fn load_supply_eligibility<A: PipelineAgent>(
 /// Reads one pool's unreserved supply and validates the shares and index needed for funding.
 async fn read_pool_funding(
     account: &SupplyAccount,
+    profile: Principal,
     positions: &dyn SharePositions,
     reservations: &impl FundingReservations,
     pool: Principal,
@@ -170,6 +231,7 @@ async fn read_pool_funding(
         .position(positions, pool, ledger)
         .await
         .map_err(|error| SupplyBlock::Unavailable(error.to_string()))?;
+    let position = reservations.available_position(profile, pool, position)?;
     if position.shares == 0u8 {
         return Err(SupplyBlock::NoShares);
     }

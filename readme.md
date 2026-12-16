@@ -186,6 +186,20 @@ liquidator run --log-file ./bot.log    # custom log path (--no-log-file disables
 
 Default control socket: `/run/liquidator/ctl.sock` on Linux, `<temp>/liquidator/ctl.sock` elsewhere. For non-systemd Linux runs without a writable `/run/liquidator`, pass `--sock-path /tmp/liquidator/ctl.sock`.
 
+### Quote a Liquidation
+
+Use the dev Lending canister with a borrower and pool IDs from the dev market. `--repayment-native` is the maximum offer in the debt ledger's smallest unit. Pass the bot's ICP principal with `--caller`, or let the command derive that principal locally from `MNEMONIC_FILE`.
+
+```bash
+IC_URL=https://icp0.io LENDING_CANISTER=nja4y-2yaaa-aaaae-qddxa-cai \
+LIQUIDATION_PREFERENCE=supply,wallet liquidator liquidation-dry-run \
+  --caller <bot-icp-principal> --borrower <borrower-profile> \
+  --debt-pool <debt-pool> --collateral-pool <collateral-pool> \
+  --repayment-native 1000000
+```
+
+The command uses read-only canister calls and opens `DB_PATH` read-only if it exists. It reports the funding selection, caller and profile, payout mode, native amounts, and supply authorization lifetime. Quotes use the current on-chain price and position views. The daemon checks the reservation again before it submits.
+
 ### Attachable TUI
 
 ```bash
@@ -217,6 +231,10 @@ liquidator withdraw \
 ---
 
 ## Operations Runbook
+
+For a timed-out supply submission, reconcile the original ingress request ID. Keep the reservation until a certified reply establishes acceptance or a pre-debit refusal. Once accepted, track the liquidation ID with `get_supply_funded_liquidation` or `get_liquidation`. Pending or failed collateral delivery leaves the repayment and share burn in effect. The saved funding metadata provides the exact burn.
+
+A position with an unresolved share withdrawal, deposit, or unattributed collateral credit can temporarily block new funding from that position. The worker continues payout recovery and deferred withdrawal. Supply replenishment with an ambiguous transfer reuses its saved transfer identity and can be inspected through the supply operations view. The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
 
 1. Verify account wiring and balances:
    ```bash

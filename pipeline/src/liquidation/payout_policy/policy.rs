@@ -88,6 +88,23 @@ impl LiquidityPayoutPolicy {
         Self { positions, margin_bps }
     }
 
+    pub(crate) async fn rounded_collateral(
+        &self,
+        borrower: Principal,
+        pool: Principal,
+        ledger: Principal,
+        seized: &Nat,
+    ) -> Result<Nat, String> {
+        if *seized == 0u8 {
+            return Ok(seized.clone());
+        }
+        self.positions
+            .position(borrower, pool, ledger)
+            .await?
+            .rounded_collateral(seized)
+            .ok_or_else(|| format!("collateral lending index for {pool} is unavailable"))
+    }
+
     /// Reads pool liquidity when needed and selects an explicit payout without reserving it.
     pub async fn select(
         &self,
@@ -95,6 +112,17 @@ impl LiquidityPayoutPolicy {
         pool: Principal,
         expected_seized: &Nat,
         profile: Principal,
+    ) -> Result<PayoutSelection, PayoutSelectionError> {
+        self.select_mode(budget, pool, expected_seized, Some(profile)).await
+    }
+
+    /// Allows share payouts when a verified receiver is supplied.
+    pub async fn select_mode(
+        &self,
+        budget: &mut CollateralBudget,
+        pool: Principal,
+        expected_seized: &Nat,
+        profile: Option<Principal>,
     ) -> Result<PayoutSelection, PayoutSelectionError> {
         if *expected_seized != 0u8 && budget.available(pool).is_err() {
             let result = self.positions.available_liquidity(pool).await;
@@ -104,6 +132,6 @@ impl LiquidityPayoutPolicy {
             };
             budget.record(pool, state);
         }
-        budget.select(pool, expected_seized, true, self.margin_bps, Some(profile))
+        budget.select(pool, expected_seized, profile.is_some(), self.margin_bps, profile)
     }
 }
