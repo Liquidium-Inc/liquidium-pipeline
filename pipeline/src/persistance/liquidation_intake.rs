@@ -11,7 +11,7 @@ use crate::{
     executors::executor::ExecutorRequest,
     liquidation::{
         funding_policy::SelectedFunding,
-        share_position_adapter::SharePosition,
+        share_position_adapter::{SharePosition, ledger_of},
         supply_reservations::SupplyPositionKey,
     },
     persistance::{
@@ -280,6 +280,12 @@ impl LiquidationIntentStore for SqliteWalStore {
         let mut conn = self.get_conn()?;
         conn.immediate_transaction(|conn| {
             check_intent_conflicts(conn, request, None)?;
+            if request.funding == SelectedFunding::Wallet
+                && let Ok(ledger) = ledger_of(&request.debt_asset)
+                && super::resupply::wallet_has_reserved_proceeds(conn, ledger)?
+            {
+                return Err(SupplyJournalBlock::WalletProceedsReserved { ledger }.into());
+            }
             insert_submitting(conn, intent_id, &request_json)
         })
     }

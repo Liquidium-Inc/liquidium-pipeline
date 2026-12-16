@@ -131,6 +131,8 @@ pub struct SupplyOperation {
     pub token: Option<ChainToken>,
     pub created_at: i64,
     pub note: Option<String>,
+    #[serde(default)]
+    pub(crate) resupply: Option<crate::persistance::resupply::ResupplyDeposit>,
 }
 
 impl SupplyOperation {
@@ -144,6 +146,7 @@ impl SupplyOperation {
             token: None,
             created_at: now_ts(),
             note: None,
+            resupply: None,
         }
     }
 

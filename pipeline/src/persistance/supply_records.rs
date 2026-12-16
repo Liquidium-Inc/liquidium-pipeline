@@ -131,6 +131,14 @@ impl SqliteWalStore {
         if let SupplyPhase::Funding { profile, .. } | SupplyPhase::Withdrawing { profile, .. } = operation.phase {
             dirty_ceiling(conn, operation.request.pool, Some(profile))?;
         }
+            if let Some(deposit) = &operation.resupply
+                && !operation.active()
+            {
+                let fees = matches!(operation.phase, SupplyPhase::Completed { .. }).then(|| {
+                    operation.token.as_ref().unwrap_or(&deposit.proceeds.token).fee() * 2u8
+                });
+                super::resupply::finish_resupply(conn, deposit, &operation.request.id, fees)?;
+            }
         Ok(())
         })
     }
@@ -161,7 +169,22 @@ pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal)
 
 /// Allows liquidations while automatic replenishment is waiting to prepare its deposit.
 pub(super) fn manual_supply_reserves_pool(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {
-    supply_pool_is_owned(conn, pool)
+    let active = diesel::sql_query("SELECT state_json FROM supply_operations WHERE pool = ? AND active = 1")
+        .bind::<Text, _>(pool.to_text())
+        .get_result::<JsonRow>(conn)
+        .optional()?;
+    let Some(active) = active else {
+        return Ok(false);
+    };
+    let operation = active.operation()?;
+    if operation.resupply.is_none() {
+        return Ok(true);
+    }
+    let phase = match &operation.phase {
+        SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
+        phase => phase,
+    };
+    Ok(!matches!(phase, SupplyPhase::Queued))
 }
 
 /// Reads wrapped metadata and older receipts without treating unreadable records as released shares.

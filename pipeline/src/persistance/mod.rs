@@ -1,6 +1,8 @@
 pub mod finalizer_meta_v2;
 mod intent_records;
 pub mod liquidation_intake;
+#[path = "resupply/resupply.rs"]
+pub(crate) mod resupply;
 mod share_holding_records;
 pub mod sqlite;
 mod wal_records;
