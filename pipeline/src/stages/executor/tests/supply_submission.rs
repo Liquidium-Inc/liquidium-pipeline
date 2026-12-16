@@ -373,9 +373,11 @@ async fn failed_supply_queue_insert_keeps_the_accepted_receipt_for_recovery() {
         .submit_supply_liquidation(&supply_request())
         .await
         .unwrap_err();
-    let SupplySubmissionError::AcceptedHandoffFailed { intent_id, .. } = error else {
+    let SupplySubmissionError::AcceptedHandoffFailed(error) = error else {
         panic!("unexpected outcome: {error:?}");
     };
+    assert_eq!(error.liquidation_id, "42");
+    let intent_id = error.intent_id;
 
     let saved = store.get_intent(&intent_id).await.unwrap().unwrap();
     assert_eq!(saved.status, LiquidationIntentStatus::Ambiguous);

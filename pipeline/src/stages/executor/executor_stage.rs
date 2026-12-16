@@ -3,11 +3,12 @@ use candid::Encode;
 
 use futures::{FutureExt, future::join_all};
 use serde::{Deserialize, Serialize};
-use tracing::instrument;
-use tracing::{debug, info};
+use tracing::{debug, info, instrument};
 
-use self::execution_support::{SHARE_PROFILE_STOPPED_MESSAGE, request_summary};
-
+use self::execution_error::ExecutionError;
+use self::execution_support::{
+    SHARE_PROFILE_STOPPED_MESSAGE, affected_supply_pools, initial_change_received, wallet_change_settled,
+};
 use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
     liquidation::{
@@ -26,6 +27,9 @@ use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 use liquidium_pipeline_core::types::protocol_types::{
     LiquidationResult, LiquidationStatus, ProtocolError, TransferStatus,
 };
+
+#[path = "execution_error.rs"]
+mod execution_error;
 
 #[path = "execution_support.rs"]
 mod execution_support;
@@ -96,10 +100,7 @@ impl ExecutionReceipt {
                 Err(error) => ExecutionStatus::CollateralPayoutMismatch(error),
             }
         };
-        // A failed liquidation keeps the default, as before. No retry reads this flag.
-        let change_received = matches!(request.funding, SelectedFunding::Supply { .. })
-            || matches!(status, ExecutionStatus::FailedLiquidation(_))
-            || matches!(liquidation.change_tx.status, TransferStatus::Success);
+        let change_received = initial_change_received(request.funding, &status, &liquidation.change_tx.status);
         Self {
             request,
             liquidation_result: Some(liquidation),
@@ -119,8 +120,7 @@ impl ExecutionReceipt {
             fresh.amounts.collateral_received = current.amounts.collateral_received.clone();
         }
         let collateral_landed = collateral_landed(self.request.liquidation.collateral_share_receiver, &fresh);
-        let change_received = matches!(self.request.funding, SelectedFunding::Supply { .. })
-            || matches!(fresh.change_tx.status, TransferStatus::Success);
+        let change_received = wallet_change_settled(self.request.funding, &fresh.change_tx.status);
         let mut changed = false;
         if self.change_received != change_received {
             self.change_received = change_received;
@@ -156,18 +156,14 @@ impl<'a, A: PipelineAgent, D: LiquidationIntentStore> PipelineStage<'a, Vec<Exec
         // One failed request fails the batch, after every request has finished.
         let mut liquidations = Vec::with_capacity(results.len());
         for res in results {
-            let receipt = res?;
+            let receipt = res.map_err(|error| error.to_string())?;
             debug!("Receipt result {:?}", receipt);
             liquidations.push(receipt);
         }
 
         // The batch end reports change or refunds that the pool has not paid yet.
-        for liquidation in liquidations
-            .iter()
-            .filter(|receipt| matches!(receipt.request.funding, SelectedFunding::Wallet))
-            .filter_map(|receipt| receipt.liquidation_result.as_ref())
-        {
-            self.report_unpaid_change_or_refund(liquidation).await;
+        for receipt in &liquidations {
+            self.report_unpaid_change_or_refund(receipt).await;
         }
 
         Ok(liquidations)
@@ -180,23 +176,14 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         &self,
         request: ExecutorRequest,
         profile_recheck: impl Future<Output = ()>,
-    ) -> Result<ExecutionReceipt, String> {
+    ) -> Result<ExecutionReceipt, ExecutionError> {
         // Waits for the shared recheck if a wallet-funded share payout's profile was left unverified.
         // Supply-funded requests verify their linked profile during authorization.
         if matches!(request.funding, SelectedFunding::Wallet) && request.liquidation.collateral_share_receiver.is_some()
         {
             profile_recheck.await;
         }
-        let mut pools = Vec::new();
-        if matches!(request.funding, SelectedFunding::Supply { .. }) {
-            pools.push(request.liquidation.debt_pool_id);
-        }
-        if request.liquidation.collateral_share_receiver.is_some() {
-            pools.push(request.liquidation.collateral_pool_id);
-        }
-        // Acquires each pool lock once in principal order.
-        pools.sort_unstable();
-        pools.dedup();
+        let pools = affected_supply_pools(&request);
         let mut supply_guards = Vec::with_capacity(pools.len());
         for pool in pools {
             let guard = supply_lock::acquire(pool).await;
@@ -204,7 +191,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 .intents
                 .manual_supply_busy(pool)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|source| ExecutionError::CheckManualSupply { pool, source })?;
             if manual_supply_busy {
                 return Ok(Self::no_repayment_receipt(
                     request,
@@ -213,7 +200,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             }
             supply_guards.push(guard);
         }
-        let summary = request_summary(&request);
+        let summary = request.to_string();
         info!(funding = ?request.funding, "[executor] ⚡ liquidation req | {summary}");
         match request.funding {
             SelectedFunding::Wallet => self.execute_wallet_liquidation(request, &summary).await,
@@ -226,8 +213,8 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         &self,
         request: ExecutorRequest,
         summary: &str,
-    ) -> Result<ExecutionReceipt, String> {
-        let args = Encode!(&request.liquidation, &request.min_collateral_amount).map_err(|error| error.to_string())?;
+    ) -> Result<ExecutionReceipt, ExecutionError> {
+        let args = Encode!(&request.liquidation, &request.min_collateral_amount)?;
 
         // Holds share payouts before journaling if the profile is unverified or share submissions have stopped.
         if let Some(reason) = self.share_request_hold(&request) {
@@ -238,7 +225,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             if let Some(conflict) = source.downcast_ref::<LiquidationIntentConflict>() {
                 return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
             }
-            return Err(format!("failed to persist liquidation intent {intent_id}: {source}"));
+            return Err(ExecutionError::SaveWalletIntent { intent_id, source });
         }
         // Closes the saved intent if another request stopped share submissions during the journal write.
         if request.liquidation.collateral_share_receiver.is_some() && self.share_submissions_stopped() {

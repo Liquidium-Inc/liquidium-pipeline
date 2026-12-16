@@ -148,6 +148,10 @@ async fn a_failed_liquidation_asks_the_pool_what_it_still_owes() {
         .await
         .expect("a failed liquidation is a receipt, not an error");
     assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
+    assert!(
+        receipts[0].change_received,
+        "a failed liquidation keeps the initial display flag"
+    );
 }
 
 #[tokio::test]
@@ -195,10 +199,14 @@ async fn intent_write_failure_prevents_the_external_call() {
     let executor = test_executor(agent, intents);
 
     let error = executor
-        .process(&vec![icp_request()])
+        .execute_request(icp_request(), std::future::ready(()))
         .await
         .expect_err("missing intent durability must stop submission");
-    assert!(error.contains("failed to persist liquidation intent"));
+    let ExecutionError::SaveWalletIntent { intent_id, source } = error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert!(!intent_id.is_empty());
+    assert_eq!(source.to_string(), "disk unavailable");
 }
 
 #[tokio::test]

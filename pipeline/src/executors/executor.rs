@@ -1,3 +1,5 @@
+use std::fmt;
+
 use candid::Nat;
 use liquidium_pipeline_core::{tokens::chain_token::ChainToken, types::protocol_types::LiquidationRequest};
 use serde::{Deserialize, Serialize};
@@ -35,4 +37,28 @@ pub struct ExecutorRequest {
     pub debt_approval_needed: bool,
     #[serde(default)]
     pub min_collateral_amount: Nat,
+}
+
+impl fmt::Display for ExecutorRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let liquidation = &self.liquidation;
+        let collateral_payout = if liquidation.collateral_share_receiver.is_some() {
+            "shares"
+        } else {
+            "underlying"
+        };
+        write!(
+            formatter,
+            "borrower={} | debt_pool={} | collateral_pool={} | debt={} | bad_debt={} | min_collateral_amount={} | collateral_payout={} | collateral_share_receiver={:?} | receiver_address={}",
+            liquidation.borrower.to_text(),
+            liquidation.debt_pool_id.to_text(),
+            liquidation.collateral_pool_id.to_text(),
+            liquidation.debt_amount,
+            liquidation.buy_bad_debt,
+            self.min_collateral_amount,
+            collateral_payout,
+            liquidation.collateral_share_receiver,
+            liquidation.receiver_address,
+        )
+    }
 }
