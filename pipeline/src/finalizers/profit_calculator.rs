@@ -96,6 +96,7 @@ mod tests {
 
     fn request(debt_asset: ChainToken, collateral_asset: ChainToken) -> ExecutorRequest {
         ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),

@@ -2,10 +2,13 @@ use candid::Nat;
 use liquidium_pipeline_core::{tokens::chain_token::ChainToken, types::protocol_types::LiquidationRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::swappers::model::SwapRequest;
+use crate::{liquidation::funding_policy::SelectedFunding, swappers::model::SwapRequest};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutorRequest {
+    /// Preserves the selected funding source, treating older saved requests as wallet-funded.
+    #[serde(default)]
+    pub funding: SelectedFunding,
     // The liquidation request to figure out how much debt we repay
     pub liquidation: LiquidationRequest,
     // If the debt and collaterals assets are the same we don't need to swap

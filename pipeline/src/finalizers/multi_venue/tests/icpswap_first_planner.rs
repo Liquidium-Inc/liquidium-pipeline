@@ -527,6 +527,7 @@ fn receipt_of(origin: RowOrigin) -> ExecutionReceipt {
     };
     ExecutionReceipt {
         request: ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),
@@ -3207,6 +3208,7 @@ async fn legacy_receipt_without_debt_oracle_price_skips_only_the_oracle_guard() 
     let debt = debt_token();
     let receipt = ExecutionReceipt {
         request: ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),

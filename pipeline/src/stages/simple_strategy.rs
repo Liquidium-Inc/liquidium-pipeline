@@ -6,6 +6,7 @@ use std::{
 use crate::config::ConfigTrait;
 use crate::constants::repay_buffer_native_units;
 use crate::executors::executor::ExecutorRequest;
+use crate::liquidation::funding_policy::SelectedFunding;
 use crate::liquidation::payout_policy::{CollateralBudget, LiquidityPayoutPolicy, PayoutSelectionError};
 
 use crate::approval_state::ApprovalState;
@@ -542,6 +543,7 @@ where
             }
 
             result.push(ExecutorRequest {
+                funding: SelectedFunding::Wallet,
                 debt_asset: repayment_token.clone(),
                 collateral_asset: repayment_token.clone(),
                 liquidation: LiquidationRequest {
@@ -953,6 +955,7 @@ where
                 self.config.get_liquidator_principal()
             };
             result.push(ExecutorRequest {
+                funding: SelectedFunding::Wallet,
                 debt_asset: repayment_token.clone(),
                 collateral_asset: collateral_token.clone(),
                 liquidation: LiquidationRequest {

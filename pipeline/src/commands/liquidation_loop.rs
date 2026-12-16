@@ -844,6 +844,7 @@ mod tests {
         };
         let receipt = ExecutionReceipt {
             request: ExecutorRequest {
+                funding: Default::default(),
                 liquidation: LiquidationRequest {
                     borrower: Principal::from_slice(&[6]),
                     debt_pool_id: Principal::from_slice(&[7]),

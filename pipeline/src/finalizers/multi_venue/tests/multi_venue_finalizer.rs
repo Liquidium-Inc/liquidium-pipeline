@@ -684,6 +684,7 @@ fn receipt_with_id(liquidation_id: u128) -> ExecutionReceipt {
     let debt = debt_token();
     ExecutionReceipt {
         request: ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),

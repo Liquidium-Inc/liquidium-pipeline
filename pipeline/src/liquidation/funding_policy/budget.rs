@@ -9,8 +9,9 @@ use liquidium_pipeline_core::{
 
 use super::{FundingConfig, FundingSource, SupplyBlock, SupplyEligibility};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SelectedFunding {
+    #[default]
     Wallet,
     Supply { profile: Principal },
 }
