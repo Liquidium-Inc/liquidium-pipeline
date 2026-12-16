@@ -29,6 +29,17 @@ impl TryFrom<i32> for LiquidationIntentStatus {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LiquidationIntentConflict {
+    #[error("intent {intent_id} must be resolved for this borrower and debt pool")]
+    Position { intent_id: String },
+    #[error("supply intent {intent_id} must be resolved for funding profile {profile}")]
+    FundingProfile {
+        intent_id: String,
+        profile: candid::Principal,
+    },
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct LiquidationIntentRecord {
@@ -49,8 +60,9 @@ pub trait LiquidationIntentStore: Send + Sync {
     /// Returns true while a manual supply operation owns this pool.
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
 
+    /// Saves a wallet intent unless it would replace an unresolved supply liquidation.
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()>;
-    /// Saves the supply intent and its signed request in one transaction before the update goes out.
+    /// Saves the supply intent and signed request if the position and funding profile are available.
     async fn create_supply_submitting(
         &self,
         intent_id: &str,

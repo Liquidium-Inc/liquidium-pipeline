@@ -258,6 +258,7 @@ async fn init(
         config.lending_canister,
         db.clone(),
         ctx.approval_state.clone(),
+        config.get_liquidation_funding(),
     )
     .with_watchdog(slack_watchdog.clone());
 

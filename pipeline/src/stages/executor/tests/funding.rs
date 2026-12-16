@@ -56,19 +56,14 @@ fn malformed_funding_never_defaults_to_wallet() {
 }
 
 #[tokio::test]
-async fn supply_requests_are_held_before_calls_or_intent_writes() {
+async fn wallet_only_configuration_holds_supply_before_calls_or_intent_writes() {
     let profile = Principal::self_authenticating(b"funding profile");
     for receiver in [None, Some(profile)] {
         let mut request = icp_request();
         request.funding = SelectedFunding::Supply { profile };
         request.liquidation.collateral_share_receiver = receiver;
-        let executor = BasicExecutor::new(
-            Arc::new(MockPipelineAgent::new()),
-            Account::from(p("2vxsx-fae")),
-            lending_canister(),
-            Arc::new(MockLiquidationIntentStore::new()),
-            Arc::new(ApprovalState::new()),
-        );
+        let mut executor = test_executor(MockPipelineAgent::new(), MockLiquidationIntentStore::new());
+        executor.liquidation_funding = FundingConfig::parse(Some("wallet"), None, None, None).unwrap();
         executor.share_profile_unverified.store(true, Ordering::SeqCst);
         let receipts = executor.process(&vec![request]).await.unwrap();
         assert_eq!(receipts.len(), 1);
@@ -109,7 +104,8 @@ async fn a_held_supply_request_does_not_change_wallet_profile_rechecks() {
             result.amounts.collateral_received = Nat::from(100u32);
             Ok(Ok(result))
         });
-    let executor = test_executor(agent, accepting_intent_store(1));
+    let mut executor = test_executor(agent, accepting_intent_store(1));
+    executor.liquidation_funding = FundingConfig::parse(Some("wallet"), None, None, None).unwrap();
     executor.share_profile_unverified.store(true, Ordering::SeqCst);
     let receipts = executor.process(&vec![supply, wallet]).await.unwrap();
     assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
