@@ -1,7 +1,128 @@
 //! Read-only queries to the lending canister about one liquidation.
 use candid::{Encode, Principal};
-use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
-use liquidium_pipeline_core::types::protocol_types::{LiquidationInflowRecord, LiquidationResult, ProtocolError};
+use liquidium_pipeline_connectors::{
+    lending::{InvalidSupplyLiquidationResult, accepted_supply_liquidation},
+    pipeline_agent::PipelineAgent,
+};
+use liquidium_pipeline_core::types::{
+    lending_bindings::ProtocolError as SupplyProtocolError,
+    protocol_types::{
+        LiquidationInflowRecord, LiquidationResult, ProtocolError, SupplyFundedLiquidationResult, TransferStatus,
+    },
+};
+
+use super::{
+    collateral_payout_utils::{CollateralPayoutError, classify_collateral_payout},
+    funding_policy::SelectedFunding,
+};
+use crate::{executors::executor::ExecutorRequest, stages::executor::ExecutionReceipt};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LiquidationRefreshError {
+    #[error("receipt has no liquidation result")]
+    MissingResult,
+    #[error("{0}")]
+    WalletLookup(String),
+    #[error("Lending refused the supply liquidation lookup: {0:?}")]
+    SupplyLookupRefused(Box<SupplyProtocolError>),
+    #[error("supply lookup failed: {supply}. Ordinary liquidation lookup failed: {ordinary}")]
+    SupplyLookup { supply: String, ordinary: String },
+    #[error("ordinary liquidation lookup and saved receipt have no supply funding details")]
+    MissingFunding,
+    #[error(transparent)]
+    InvalidSupplyResult(#[from] InvalidSupplyLiquidationResult),
+    #[error("supply payout status disagrees with the accepted receipt for liquidation {0}")]
+    InconsistentResult(u128),
+    #[error(transparent)]
+    InvalidPayout(#[from] CollateralPayoutError),
+}
+
+/// Refreshes the receipt using the lookup for its funding source and returns whether it changed.
+pub(crate) async fn refresh_liquidation_receipt<A: PipelineAgent>(
+    agent: &A,
+    lending_canister: &Principal,
+    receipt: &mut ExecutionReceipt,
+) -> Result<bool, LiquidationRefreshError> {
+    let current = receipt
+        .liquidation_result
+        .as_ref()
+        .ok_or(LiquidationRefreshError::MissingResult)?;
+    let fresh = match receipt.request.funding {
+        SelectedFunding::Wallet => get_liquidation(agent, lending_canister, current.id)
+            .await
+            .map_err(LiquidationRefreshError::WalletLookup)?,
+        SelectedFunding::Supply { profile } => {
+            supply_payout_view(agent, lending_canister, current, &receipt.request, profile).await?
+        }
+    };
+    Ok(receipt.apply_pool_view(fresh))
+}
+
+/// Updates the payout status of a confirmed supply repayment while keeping its accepted amounts.
+async fn supply_payout_view<A: PipelineAgent>(
+    agent: &A,
+    lending_canister: &Principal,
+    current: &LiquidationResult,
+    request: &ExecutorRequest,
+    profile: Principal,
+) -> Result<LiquidationResult, LiquidationRefreshError> {
+    let result = match get_supply_funded_liquidation(agent, lending_canister, current.id).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(refusal)) => return Err(LiquidationRefreshError::SupplyLookupRefused(Box::new(refusal))),
+        Err(supply) => {
+            let liquidation = get_liquidation(agent, lending_canister, current.id)
+                .await
+                .map_err(|ordinary| LiquidationRefreshError::SupplyLookup { supply, ordinary })?;
+            let funding = liquidation
+                .supply_funding
+                .as_ref()
+                .or(current.supply_funding.as_ref())
+                .cloned()
+                .ok_or(LiquidationRefreshError::MissingFunding)?;
+            SupplyFundedLiquidationResult { liquidation, funding }
+        }
+    };
+    let fresh = accepted_supply_liquidation(result, profile, &request.liquidation.debt_amount)?;
+    classify_collateral_payout(request.liquidation.collateral_share_receiver, &fresh)?;
+    if fresh.id != current.id
+        || fresh.timestamp != current.timestamp
+        || fresh.debt_asset != current.debt_asset
+        || fresh.collateral_asset != current.collateral_asset
+        || fresh.amounts.debt_repaid != current.amounts.debt_repaid
+        || fresh.collateral_share_receiver != current.collateral_share_receiver
+        || current
+            .supply_funding
+            .as_ref()
+            .is_some_and(|saved| Some(saved) != fresh.supply_funding.as_ref())
+        || (matches!(current.collateral_tx.status, TransferStatus::Success)
+            && !matches!(fresh.collateral_tx.status, TransferStatus::Success))
+    {
+        return Err(LiquidationRefreshError::InconsistentResult(current.id));
+    }
+
+    Ok(LiquidationResult {
+        status: fresh.status,
+        collateral_tx: fresh.collateral_tx,
+        supply_funding: fresh.supply_funding,
+        ..current.clone()
+    })
+}
+
+/// Reads the supply-funded liquidation and its funding metadata from Lending.
+async fn get_supply_funded_liquidation<A: PipelineAgent>(
+    agent: &A,
+    lending_canister: &Principal,
+    liquidation_id: u128,
+) -> Result<Result<SupplyFundedLiquidationResult, SupplyProtocolError>, String> {
+    let args = Encode!(&liquidation_id).map_err(|error| error.to_string())?;
+    agent
+        .call_query::<Result<SupplyFundedLiquidationResult, SupplyProtocolError>>(
+            lending_canister,
+            "get_supply_funded_liquidation",
+            args,
+        )
+        .await
+}
 
 /// The pool's current view of a liquidation, with the status of each transfer.
 pub async fn get_liquidation<A: PipelineAgent>(
