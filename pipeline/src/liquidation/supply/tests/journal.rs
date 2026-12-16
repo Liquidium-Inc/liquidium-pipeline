@@ -1,5 +1,6 @@
 use super::*;
 use crate::persistance::{LiquidationIntentStatus, ResultStatus, ShareHolding, supply_records::HoldingScope};
+use crate::outbound::driver::LedgerTransferAttempt;
 use diesel::{
     Connection, RunQueryDsl,
     connection::SimpleConnection,
@@ -32,6 +33,14 @@ fn insert_intent(
     .bind::<Nullable<Text>, _>(receipt.map(ToString::to_string))
     .execute(connection)
     .unwrap();
+}
+
+#[test]
+fn a_legacy_funding_operation_resumes_as_a_replay() {
+    let mut saved = serde_json::to_value(operation(funding())).unwrap();
+    saved.as_object_mut().unwrap().remove("funding_attempt");
+    let restored: SupplyOperation = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.funding_attempt, LedgerTransferAttempt::Replay);
 }
 
 #[test]

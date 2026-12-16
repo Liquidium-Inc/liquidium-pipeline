@@ -1,6 +1,11 @@
 //! Describes queued manual supply operations and their saved outcomes.
 use super::{CLOCK_MARGIN_SECS, OPERATION_REVIEW_SECS};
-use crate::{config::ConfigTrait, context::PipelineContext, outbound::driver::OperatorDecision, utils::now_ts};
+use crate::{
+    config::ConfigTrait,
+    context::PipelineContext,
+    outbound::driver::{LedgerTransferAttempt, OperatorDecision},
+    utils::now_ts,
+};
 use candid::{Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_core::{outbound::PreparedSend, tokens::chain_token::ChainToken};
@@ -128,6 +133,9 @@ pub struct SupplyOperation {
     pub token: Option<ChainToken>,
     pub created_at: i64,
     pub note: Option<String>,
+    /// Restores existing deposits as replays because their first send may have run.
+    #[serde(default)]
+    pub(super) funding_attempt: LedgerTransferAttempt,
     #[serde(default)]
     pub(super) credit_event_cursor: Option<u128>,
     #[serde(default)]
@@ -149,6 +157,7 @@ impl SupplyOperation {
             note: None,
             credit_event_cursor: None,
             deposit_sweep: None,
+            funding_attempt: LedgerTransferAttempt::First,
             resupply: None,
         }
     }

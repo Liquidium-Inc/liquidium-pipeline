@@ -7,6 +7,8 @@ use crate::{
         share_profile_adapter::verify_share_profile,
         supply_adapter::{check_deposit, deposit_subaccount},
     },
+    outbound::driver::LedgerTransferAttempt,
+    persistance::sqlite::SqliteWalStore,
 };
 use candid::{Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
@@ -15,12 +17,54 @@ use liquidium_pipeline_connectors::{
 };
 use liquidium_pipeline_core::{
     account::model::ChainAccount,
-    outbound::{OutboundIntent, OutboundSender, PreparedSend, SendOutcome},
+    outbound::{OutboundIntent, OutboundSender, SendOutcome},
     ray_math::{RAY, WadRayMath},
     tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
     types::lending_bindings::Pool,
 };
 use std::sync::Arc;
+
+/// Saves the replay marker before the first send so recovery preserves an unknown outcome.
+pub(crate) async fn send_deposit_funding(
+    wal: &SqliteWalStore,
+    operation: &mut SupplyOperation,
+    sender: &dyn OutboundSender,
+    subaccount: Vec<u8>,
+) -> Result<(), String> {
+    let SupplyPhase::Funding {
+        ref prepared,
+        profile,
+        ..
+    } = operation.phase
+    else {
+        return Err("deposit does not have a saved funding transfer".into());
+    };
+    let attempt = operation.funding_attempt;
+    if attempt == LedgerTransferAttempt::First {
+        operation.funding_attempt = LedgerTransferAttempt::Replay;
+        wal.save_supply_operation(operation)
+            .map_err(|error| error.to_string())?;
+    }
+    match attempt.send(sender, prepared).await {
+        SendOutcome::Landed { receipt } => {
+            operation.phase = SupplyPhase::Crediting {
+                profile,
+                transfer: receipt,
+                subaccount,
+            }
+        }
+        SendOutcome::NeverLanded { reason }
+        | SendOutcome::BelowMinimum { reason }
+        | SendOutcome::Reverted { reason } => operation.phase = SupplyPhase::Rejected { reason },
+        SendOutcome::Open { reason } | SendOutcome::InFlight { reason } | SendOutcome::Deferred { reason } => {
+            operation.note = Some(reason);
+            if operation.review_due() {
+                operation.park("funding has no confirmed receipt; inspect the ledger before resolving");
+            }
+        }
+    }
+    Ok(())
+}
 
 impl SupplyOperations {
     /// Builds a fixed transfer intent for the worker to save before funding.
@@ -130,6 +174,7 @@ impl SupplyOperations {
             profile,
             source_account: source.account(&self.ctx),
         };
+        operation.funding_attempt = LedgerTransferAttempt::First;
         Ok(())
     }
 
@@ -137,13 +182,8 @@ impl SupplyOperations {
     pub(super) async fn step_deposit(&self, operation: &mut SupplyOperation) -> Result<(), String> {
         match operation.phase.clone() {
             SupplyPhase::Funding {
-                prepared,
-                profile,
-                source_account,
-            } => {
-                self.settle_deposit_funding(operation, prepared, profile, source_account)
-                    .await
-            }
+                profile, source_account, ..
+            } => self.settle_deposit_funding(operation, profile, source_account).await,
             SupplyPhase::Crediting {
                 profile,
                 transfer,
@@ -161,7 +201,6 @@ impl SupplyOperations {
     async fn settle_deposit_funding(
         &self,
         operation: &mut SupplyOperation,
-        prepared: PreparedSend,
         profile: Principal,
         source_account: Account,
     ) -> Result<(), String> {
@@ -183,26 +222,8 @@ impl SupplyOperations {
         .await
         .map_err(|e| e.to_string())?;
         let subaccount = self.deposit_subaccount(profile, pool).await?;
-        // Reuses the saved transfer identity so retries cannot create a fresh payment.
-        match self.sender(source).await?.settle(&prepared).await {
-            SendOutcome::Landed { receipt } => {
-                operation.phase = SupplyPhase::Crediting {
-                    profile,
-                    transfer: receipt,
-                    subaccount,
-                }
-            }
-            SendOutcome::NeverLanded { reason }
-            | SendOutcome::BelowMinimum { reason }
-            | SendOutcome::Reverted { reason } => operation.phase = SupplyPhase::Rejected { reason },
-            SendOutcome::Open { reason } | SendOutcome::InFlight { reason } | SendOutcome::Deferred { reason } => {
-                operation.note = Some(reason);
-                if operation.review_due() {
-                    operation.park("funding has no confirmed receipt; inspect the ledger before resolving");
-                }
-            }
-        }
-        Ok(())
+        let sender = self.sender(source).await?;
+        send_deposit_funding(&self.wal, operation, &sender, subaccount).await
     }
 
     /// Checks the pool credit after funding without sending another ledger transfer.
