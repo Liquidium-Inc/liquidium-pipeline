@@ -7,9 +7,17 @@ mod config;
 #[path = "funding_policy/eligibility.rs"]
 mod eligibility;
 
-pub use budget::{FundingBudget, FundingCandidate, FundingSelection, FundingSelectionError, SelectedFunding};
-pub use config::{FundingConfig, FundingConfigError, FundingSource};
-pub use eligibility::{FundingReservations, SupplyBlock, SupplyEligibility, read_supply_eligibility};
+pub use budget::{FundingBudget, FundingCandidate, SelectedFunding};
+pub use config::{FundingConfig, FundingSource};
+pub use eligibility::{
+    FundingReservations, LiveSupplyEligibility, SupplyBlock, SupplyEligibility, SupplyEligibilityReader,
+    read_supply_eligibility,
+};
+#[cfg(test)]
+use {
+    budget::{FundingSelection, FundingSelectionError},
+    config::FundingConfigError,
+};
 
 #[cfg(test)]
 #[path = "funding_policy/tests/mod.rs"]
