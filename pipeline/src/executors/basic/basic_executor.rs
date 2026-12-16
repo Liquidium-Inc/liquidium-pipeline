@@ -18,7 +18,7 @@ use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 
 use crate::{
     approval_state::ApprovalState,
-    liquidation::funding_policy::FundingConfig,
+    liquidation::funding_policy::{FundingConfig, FundingSource},
     persistance::LiquidationIntentStore,
     utils::{approval_threshold, max_for_ledger},
     watchdog::{Watchdog, noop_watchdog},
@@ -96,6 +96,9 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
     }
 
     pub async fn refresh_allowances(&self, tokens: &[Principal]) -> Result<(), String> {
+        if !self.liquidation_funding.preference().contains(&FundingSource::Wallet) {
+            return Ok(());
+        }
         for (ledger, result) in self.collect_allowance_results(tokens).await {
             self.log_refresh_allowance_result(ledger, result);
         }

@@ -44,7 +44,7 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 
 ## Supply-Funded Liquidation Implementation
 
-The diagram shows the agreed target behavior. The API bindings are in place; funding selection, supply submission, recovery, and automatic resupply are being implemented in phases.
+The diagram follows a liquidation from funding selection through settlement and supply replenishment.
 
 ```mermaid
 flowchart TD
@@ -125,7 +125,10 @@ See [`config.env`](config.env) for the complete, annotated list of configuration
 - **Share payout:** `SHARE_PAYOUT_ENABLED` (default `true`) takes collateral as pool supply shares when free liquidity is below seized collateral plus `SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS` (default `500`), then withdraws when liquidity returns.
   - **No cap & price risk:** nothing caps total held shares; watch `share_holding_total`, `share_holding_total_usd`, and low-balance alerts. Turning `SHARE_PAYOUT_ENABLED=false` stops new share liquidations while still withdrawing existing held rows.
 
-The supply-funded planner validates `LIQUIDATION_PREFERENCE` (default `wallet,supply`), optional `LIQUIDATION_FUNDING_PROFILE`, and `SUPPLY_COLLATERAL_SLIPPAGE_BPS` (default `500`). It tries each source for the full target before attempting partial sizing in preference order, with no combined wallet/supply offer. `SHARE_PAYOUT_ENABLED` remains the only payout switch. The planner is implemented independently; connecting it to live submission is the next implementation phase, so the daemon still uses its existing wallet-funded strategy.
+- **Funding order.** Use `LIQUIDATION_PREFERENCE=wallet,supply` for wallet-first funding, `supply,wallet` for supply-first funding, or list a single source. The bot tries each source for the full offer before trying partial sizes. Each liquidation uses a single funding source.
+- **Supply account.** The bot uses the ICP caller's registered lending profile. Set `LIQUIDATION_FUNDING_PROFILE` to pin it. The profile must have no outstanding debt, differ from the borrower, and cover the full offer in the debt asset. Frozen pools can still qualify for supply-funded liquidations.
+- **Supply authorization.** `SUPPLY_COLLATERAL_SLIPPAGE_BPS` defaults to `500` and applies to gross collateral after share rounding. `SUPPLY_LIQUIDATION_EXPIRY_SECS` defaults to `120` and accepts `1` to `300` seconds. Emergency-pause permissions apply to the caller principal.
+- **Replenishment.** After a supply-funded liquidation settles, the bot reserves the confirmed debt-token proceeds, including profit, and deposits them into the funding profile after fees. While those funds are reserved, the bot defers wallet-funded liquidations in that debt token. Proceeds too small to cover both fees stay in the wallet.
 
 ### Parked Rows & Operator Reconciliation
 

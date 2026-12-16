@@ -8,6 +8,7 @@ use liquidium_pipeline_core::{
 };
 
 use super::{FundingConfig, FundingSource, SupplyBlock, SupplyEligibility};
+use crate::liquidation::supply_reservations::native_to_shares_ceil;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SelectedFunding {
@@ -138,8 +139,7 @@ impl FundingBudget {
                 let index = balance
                     .normalized_lending_index()
                     .ok_or(FundingSelectionError::BudgetChanged)?;
-                let shares = (selection.repayment.value.clone() * Nat::from(RAY) + index.clone() - Nat::from(1u8))
-                    / index.clone();
+                let shares = native_to_shares_ceil(&selection.repayment.value, &index);
                 if shares > balance.shares {
                     return Err(FundingSelectionError::BudgetChanged);
                 }
