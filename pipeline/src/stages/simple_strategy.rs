@@ -354,19 +354,43 @@ where
         }
     }
 
+    /// Builds the cycle's funding budget from the configured sources.
+    async fn funding_budget_for_users(&self, users: &[LiquidatebleUser]) -> Result<FundingBudget, String> {
+        let preference = self.funding.preference();
+
+        // Reads wallet balances only when wallet funding is enabled.
+        let balances = if preference.contains(&FundingSource::Wallet) {
+            self.prefetch_balances_for_users(users).await?
+        } else {
+            HashMap::new()
+        };
+
+        let supply = match &self.supply_eligibility {
+            Some(reader) if preference.contains(&FundingSource::Supply) => {
+                // Collects each pool once across borrowers with outstanding debt in supported assets.
+                let pools = users
+                    .iter()
+                    .flat_map(|user| self.supported_debt_positions(user))
+                    .map(|position| position.pool_id)
+                    .unique()
+                    .collect::<Vec<_>>();
+                // Checks the bot's linked profile and its spendable supply in those pools.
+                reader.read(&pools).await
+            }
+            // Blocks supply funding for this cycle when it is disabled or has no reader.
+            _ => SupplyEligibility::blocked(SupplyBlock::ProfileMissing),
+        };
+
+        Ok(FundingBudget::new(self.funding.clone(), balances, supply))
+    }
+
     // Helper: Prefetch balances for all debt assets we might need
     async fn prefetch_balances_for_users(&self, users: &[LiquidatebleUser]) -> Result<HashMap<Principal, Nat>, String> {
-        let mut debt_assets: HashSet<ChainToken> = HashSet::new();
-        for user in users.iter() {
-            for pos in user.positions.iter() {
-                if pos.debt_amount > 0u8
-                    && self.has_debt_role(pos)
-                    && let Some(token) = resolve_token_for_position(self.registry.as_ref(), pos)
-                {
-                    debt_assets.insert(token);
-                }
-            }
-        }
+        let debt_assets = users
+            .iter()
+            .flat_map(|user| self.supported_debt_positions(user))
+            .filter_map(|position| resolve_token_for_position(self.registry.as_ref(), position))
+            .collect::<HashSet<_>>();
 
         let mut balances = HashMap::new();
         for asset in debt_assets {
@@ -404,8 +428,15 @@ where
             .collect()
     }
 
-    fn has_debt_role(&self, pos: &LiquidateblePosition) -> bool {
-        position_asset_id(pos).is_some_and(|id| self.registry.is_debt_asset(&id))
+    /// Yields positions with outstanding debt in assets enabled for repayment.
+    fn supported_debt_positions<'a>(
+        &'a self,
+        user: &'a LiquidatebleUser,
+    ) -> impl Iterator<Item = &'a LiquidateblePosition> {
+        user.positions.iter().filter(move |position| {
+            position.debt_amount > 0u8
+                && position_asset_id(position).is_some_and(|id| self.registry.is_debt_asset(&id))
+        })
     }
 
     fn has_collateral_role(&self, pos: &LiquidateblePosition) -> bool {
@@ -424,12 +455,7 @@ where
         let mut bad_debts: Vec<(usize, LiquidateblePosition)> = Vec::new();
 
         for (idx, user) in work_users.iter().enumerate() {
-            let debts: Vec<_> = user
-                .positions
-                .iter()
-                .filter(|p| p.debt_amount > 0u8 && self.has_debt_role(p))
-                .cloned()
-                .collect();
+            let debts: Vec<_> = self.supported_debt_positions(user).cloned().collect();
             if debts.is_empty() {
                 continue;
             }
@@ -580,24 +606,7 @@ where
         // The liquidations of the last pass ran before this one, so this budget starts from the chain.
         let mut pool_liquidity = CollateralBudget::default();
 
-        let balances = if self.funding.preference().contains(&FundingSource::Wallet) {
-            self.prefetch_balances_for_users(users).await?
-        } else {
-            HashMap::new()
-        };
-        let supply = match &self.supply_eligibility {
-            Some(reader) if self.funding.preference().contains(&FundingSource::Supply) => {
-                let pools = users
-                    .iter()
-                    .flat_map(|user| &user.positions)
-                    .filter(|position| position.debt_amount != 0u8 && self.has_debt_role(position))
-                    .map(|position| position.pool_id)
-                    .collect::<HashSet<_>>();
-                reader.read(&pools.into_iter().collect::<Vec<_>>()).await
-            }
-            _ => SupplyEligibility::blocked(SupplyBlock::ProfileMissing),
-        };
-        let mut funding_budget = FundingBudget::new(self.funding.clone(), balances, supply);
+        let mut funding_budget = self.funding_budget_for_users(users).await?;
 
         // Take smallest hf first
         let users_sorted: Vec<LiquidatebleUser> = self.sort_users_by_health(users);
