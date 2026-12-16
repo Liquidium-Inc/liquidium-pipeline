@@ -61,7 +61,7 @@ impl SupplyOperations {
             SupplyAction::Deposit { source } => self.prepare_deposit(operation, source, token, profile).await,
             SupplyAction::Withdraw => {
                 let ledger = ledger_of(&token)?;
-                let position = self.positions.position(profile, pool, ledger).await?;
+                let position = self.positions.confirmed_position(profile, pool, ledger).await?;
                 self.prepare_withdrawal(operation, token, profile, position).await
             }
         }

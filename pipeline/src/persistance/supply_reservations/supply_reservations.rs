@@ -47,6 +47,8 @@ pub(crate) enum SupplyJournalBlock {
     ManualOperation { position: SupplyPositionKey },
     #[error("supply position {position:?} has collateral whose share count has not been reconciled")]
     UnattributedCollateral { position: SupplyPositionKey },
+    #[error("collateral pool {pool} has a withdrawal in progress")]
+    ShareWithdrawal { pool: Principal },
 }
 
 #[derive(QueryableByName)]
@@ -97,6 +99,39 @@ pub(super) fn validate_request(request: &ExecutorRequest, update: &SignedUpdate)
 }
 
 impl SqliteWalStore {
+    /// Returns advisory capacity for strategy sizing and leaves authorization to the intake transaction.
+    pub(crate) fn funding_position_snapshot(
+        &self,
+        key: SupplyPositionKey,
+        mut position: SharePosition,
+    ) -> Result<SharePosition> {
+        self.get_conn()?.transaction(|conn| {
+            check_unattributed_changes(conn, key)?;
+            let ceiling = load_ceiling(conn, key)?;
+            let needs_read = ceiling.as_ref().is_none_or(|row| row.needs_reconciliation);
+            for entry in open_intents(conn, true)? {
+                let untracked_debit = funding_position(&entry.request).is_some_and(|other| {
+                    other.profile == key.profile && (!entry.has_reservation || (needs_read && other.pool == key.pool))
+                });
+                if untracked_debit || credits_position(&entry.request, key) {
+                    return Err(SupplyJournalBlock::PendingShareChange {
+                        position: key,
+                        intent_id: entry.id,
+                    }
+                    .into());
+                }
+            }
+            let Some(ceiling) = ceiling.filter(|row| !row.needs_reconciliation) else {
+                return Ok(position);
+            };
+            let shares = Nat::parse(ceiling.shares.as_bytes()).context("decode supply balance ceiling")?;
+            let claims = active_claims(conn, key)?;
+            let capacity = SupplyCapacity::from_position(key, &position, &shares, &claims)?;
+            position.shares = capacity.available_shares().clone();
+            Ok(position)
+        })
+    }
+
     /// Seeds a ceiling once from a reconciled position with no outstanding mutations.
     #[cfg(test)]
     pub(crate) fn initialize_supply_ceiling(&self, key: SupplyPositionKey, reconciled_shares: &Nat) -> Result<()> {
@@ -162,6 +197,18 @@ fn load_ceiling(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<O
 
 fn read_ceiling(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<CeilingRow> {
     load_ceiling(conn, key)?.ok_or_else(|| SupplyJournalBlock::Uninitialized { position: key }.into())
+}
+
+pub(super) fn dirty_ceiling(conn: &mut SqliteConnection, pool: Principal, profile: Option<Principal>) -> Result<()> {
+    let profile = profile.map(|id| id.to_text());
+    diesel::sql_query(
+        "UPDATE liquidation_supply_positions SET needs_reconciliation = 1 WHERE pool = ? AND (? IS NULL OR profile = ?)",
+    )
+    .bind::<Text, _>(pool.to_text())
+    .bind::<Nullable<Text>, _>(profile.as_deref())
+    .bind::<Nullable<Text>, _>(profile.as_deref())
+    .execute(conn)?;
+    Ok(())
 }
 
 fn active_claims(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<Vec<ShareClaim>> {

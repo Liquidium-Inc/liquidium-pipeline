@@ -195,7 +195,7 @@ fn liquid_pool(liquidity: u64, deposited: u64) -> MockSharePositions {
         .expect_available_liquidity()
         .returning(move |_| Ok(Nat::from(liquidity)));
     positions
-        .expect_position()
+        .expect_confirmed_position()
         .returning(move |_, _, ledger| {
             let position = position(deposited, SHARES);
             assert_eq!(ledger, position.ledger);

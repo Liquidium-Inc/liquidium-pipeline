@@ -82,7 +82,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         let ledger = ledger_of(&entry.wrapper.receipt.request.collateral_asset)?;
         let position = self
             .positions
-            .position(entry.holding.profile, entry.holding.pool, ledger)
+            .confirmed_position(entry.holding.profile, entry.holding.pool, ledger)
             .await?;
         if position.shares != shares_before {
             let note = format!(
