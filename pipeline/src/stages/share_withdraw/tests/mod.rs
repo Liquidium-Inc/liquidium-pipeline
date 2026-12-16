@@ -46,6 +46,7 @@ fn held_record(id: &str, seized: u64, created_at: i64, with_swap: bool) -> LiqRe
     let debt = token("ckUSDC", 10_000);
     let receipt = ExecutionReceipt {
         request: ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),

@@ -24,6 +24,7 @@ fn p(text: &str) -> Principal {
 
 fn make_request(borrower: Principal, debt_asset: ChainToken) -> ExecutorRequest {
     ExecutorRequest {
+        funding: Default::default(),
         liquidation: LiquidationRequest {
             borrower,
             debt_pool_id: p("hkmli-faaaa-aaaar-qb4ba-cai"),
@@ -154,5 +155,6 @@ impl crate::watchdog::Watchdog for RecordingWatchdog {
 }
 
 mod execution_flows;
+mod funding;
 mod profile_errors;
 mod receipts;

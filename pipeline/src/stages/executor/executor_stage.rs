@@ -14,6 +14,7 @@ use crate::{
         collateral_payout_utils::{
             CollateralPayout, CollateralPayoutError, classify_collateral_payout, collateral_landed,
         },
+        funding_policy::SelectedFunding,
         lending_queries::get_liquidation_inflow,
         share_profile_adapter::{ShareProfileError, liquidation_profile_error, verify_share_profile},
     },
@@ -175,6 +176,13 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         request: ExecutorRequest,
         profile_recheck: impl Future<Output = ()>,
     ) -> Result<ExecutionReceipt, String> {
+        // Holds supply requests until their submission path is connected.
+        if matches!(request.funding, SelectedFunding::Supply { .. }) {
+            return Ok(Self::not_submitted(
+                request,
+                "not submitted: supply funding is not connected yet".into(),
+            ));
+        }
         // Only a share request depends on the profile, so only it waits for the recheck.
         if request.liquidation.collateral_share_receiver.is_some() {
             profile_recheck.await;
@@ -409,6 +417,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         // Only a share request names the profile to check. Without one, the batch has nothing that waits.
         let Some(expected) = requests
             .iter()
+            .filter(|request| matches!(request.funding, SelectedFunding::Wallet))
             .find_map(|request| request.liquidation.collateral_share_receiver)
         else {
             return;

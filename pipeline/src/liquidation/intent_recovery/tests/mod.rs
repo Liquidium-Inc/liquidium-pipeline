@@ -50,6 +50,7 @@ pub(super) fn request(collateral_share_receiver: bool) -> ExecutorRequest {
     let debt = token(debt_ledger(), "ckUSDT", 6);
     let collateral = token(collateral_ledger(), "ckETH", 18);
     ExecutorRequest {
+        funding: Default::default(),
         liquidation: LiquidationRequest {
             borrower: p("mfddq-cyaaa-aaaaa-aaaaa-aaaaa-aaaaa-pbai"),
             debt_pool_id: debt_pool(),
