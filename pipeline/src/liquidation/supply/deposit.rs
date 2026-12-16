@@ -170,7 +170,7 @@ impl SupplyOperations {
             Err(e) => format!("deposit sent; credit check pending: {e}"),
         });
         // Checks minted shares so interest growth alone cannot confirm the deposit.
-        if self.positions.position(profile, pool, ledger).await?.shares > shares_before {
+        if self.positions.confirmed_position(profile, pool, ledger).await?.shares > shares_before {
             operation.phase = SupplyPhase::Completed { receipt: transfer };
         } else if operation.review_due() {
             operation

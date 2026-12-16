@@ -1,8 +1,8 @@
 //! Stores manual supply operations separately from liquidation results.
-use super::{LiqMetaWrapper, LiquidationIntentStatus, sqlite::SqliteWalStore};
+use super::{LiqMetaWrapper, LiquidationIntentStatus, sqlite::SqliteWalStore, supply_reservations::dirty_ceiling};
 use crate::liquidation::{
     supply_reservations::SupplyPositionKey,
-    supply_service::{SupplyOperation, SupplyRequest},
+    supply_service::{SupplyOperation, SupplyPhase, SupplyRequest},
 };
 use crate::{executors::executor::ExecutorRequest, stages::executor::ExecutionReceipt};
 use anyhow::Result;
@@ -84,6 +84,11 @@ impl SqliteWalStore {
         supply_pool_is_owned(&mut conn, pool)
     }
 
+    pub(super) fn supply_mutation_pending(&self, pool: Principal) -> Result<bool> {
+        let mut conn = self.get_conn()?;
+        manual_supply_reserves_pool(&mut conn, pool)
+    }
+
     /// Inserts a new request or returns the matching operation already stored under its id.
     pub fn insert_supply_operation(
         &self,
@@ -115,14 +120,19 @@ impl SqliteWalStore {
     /// Saves the current phase and releases the pool only when the operation becomes terminal.
     pub fn save_supply_operation(&self, operation: &SupplyOperation) -> Result<()> {
         self.ensure_writable()?;
+        self.get_conn()?.immediate_transaction(|conn| {
         let changed =
             diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
                 .bind::<Integer, _>(i32::from(operation.active()))
                 .bind::<Text, _>(serde_json::to_string(operation)?)
                 .bind::<Text, _>(&operation.request.id)
-                .execute(&mut self.get_conn()?)?;
+                .execute(conn)?;
         anyhow::ensure!(changed == 1, "supply operation is missing from the journal");
+        if let SupplyPhase::Funding { profile, .. } | SupplyPhase::Withdrawing { profile, .. } = operation.phase {
+            dirty_ceiling(conn, operation.request.pool, Some(profile))?;
+        }
         Ok(())
+        })
     }
 
     /// Returns true for pending share changes, including held collateral when `pending_changes_only` is false.
@@ -135,7 +145,11 @@ impl SqliteWalStore {
         })
     }
 
-
+    /// Returns true while any liquidation may still debit or credit the pool's shares.
+    pub fn pending_supply_share_change(&self, pool: Principal) -> Result<bool> {
+        let mut conn = self.get_conn()?;
+        pending_liquidations_reserve_pool(&mut conn, pool)
+    }
 }
 
 pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {

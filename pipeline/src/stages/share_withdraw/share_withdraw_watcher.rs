@@ -189,6 +189,15 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             }
             None if pools.busy.contains(&pool) => Ok(()),
             None => {
+                // Leaves new withdrawals waiting while an unresolved liquidation can change the share count.
+                let share_change_pending = self
+                    .wal
+                    .pending_supply_share_change(pool)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if share_change_pending {
+                    return Ok(());
+                }
                 let started = self.start_withdraw(entry).await;
                 // Only a row whose withdraw started takes the pool.
                 // A row that waits leaves the pool to the next row.

@@ -38,7 +38,10 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         let pool = entry.holding.pool;
         let ledger = ledger_of(&entry.wrapper.receipt.request.collateral_asset)?;
         let liquidity = self.positions.available_liquidity(pool).await?;
-        let position = self.positions.position(entry.holding.profile, pool, ledger).await?;
+        let position = self
+            .positions
+            .confirmed_position(entry.holding.profile, pool, ledger)
+            .await?;
         let step = next_withdraw(&WithdrawInputs {
             remaining: entry.holding.remaining(),
             min_withdraw: Self::min_withdraw(entry),

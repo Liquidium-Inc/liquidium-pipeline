@@ -78,6 +78,7 @@ impl SharePosition {
             }
         })
     }
+
     /// Values the seized shares after Lending rounds them down, before token-transfer fees.
     pub(crate) fn rounded_collateral(&self, native: &Nat) -> Option<Nat> {
         let index = self.normalized_lending_index()?;
@@ -97,6 +98,13 @@ pub trait SharePositions: Send + Sync {
     async fn available_liquidity(&self, pool: Principal) -> Result<Nat, String>;
     /// Returns the supply position with the known ledger, or zeros when there is none, without another lookup.
     async fn position(&self, profile: Principal, pool: Principal, ledger: Principal) -> Result<SharePosition, String>;
+    /// Reads the position through consensus for recovery based on a before-and-after share count.
+    async fn confirmed_position(
+        &self,
+        profile: Principal,
+        pool: Principal,
+        ledger: Principal,
+    ) -> Result<SharePosition, String>;
     /// Withdraws `amount` to `destination` with the exact saved expiry in Unix seconds.
     /// The canister pays at most the whole position.
     async fn withdraw(
@@ -145,6 +153,37 @@ pub(crate) fn ledger_of(token: &ChainToken) -> Result<Principal, String> {
     }
 }
 
+/// Reads the same position in query mode or through consensus when reconciling durable balances.
+pub(crate) async fn read_share_position<A: PipelineAgent>(
+    agent: &A,
+    lending: Principal,
+    profile: Principal,
+    pool: Principal,
+    ledger: Principal,
+    replicated: bool,
+) -> Result<SharePosition, String> {
+    let arg = Encode!(&profile, &pool).map_err(|error| error.to_string())?;
+    let view: Option<LendingPositionView> = if replicated {
+        agent.call_update(&lending, "get_position", arg).await?
+    } else {
+        agent.call_query(&lending, "get_position", arg).await?
+    };
+    Ok(match view {
+        Some(view) => SharePosition {
+            ledger,
+            native: view.deposited_native_now,
+            shares: view.deposit_scaled,
+            lending_index: view.lending_index_now,
+        },
+        None => SharePosition {
+            ledger,
+            native: Nat::from(0u8),
+            shares: Nat::from(0u8),
+            lending_index: None,
+        },
+    })
+}
+
 /// Returns the memo that the pool writes on the payout of `outflow_id`.
 fn payout_memo(outflow_id: &str) -> Vec<u8> {
     outflow_id.as_bytes().iter().take(PAYOUT_MEMO_BYTES).copied().collect()
@@ -177,25 +216,16 @@ impl<A: PipelineAgent> SharePositions for LendingSharePositions<A> {
     }
 
     async fn position(&self, profile: Principal, pool: Principal, ledger: Principal) -> Result<SharePosition, String> {
-        let arg = Encode!(&profile, &pool).map_err(|error| error.to_string())?;
-        let position: Option<LendingPositionView> = self
-            .agent
-            .call_query(&self.lending_canister, "get_position", arg)
-            .await?;
-        Ok(match position {
-            Some(view) => SharePosition {
-                ledger,
-                native: view.deposited_native_now,
-                shares: view.deposit_scaled,
-                lending_index: view.lending_index_now,
-            },
-            None => SharePosition {
-                ledger,
-                native: Nat::from(0u8),
-                shares: Nat::from(0u8),
-                lending_index: None,
-            },
-        })
+        read_share_position(self.agent.as_ref(), self.lending_canister, profile, pool, ledger, false).await
+    }
+
+    async fn confirmed_position(
+        &self,
+        profile: Principal,
+        pool: Principal,
+        ledger: Principal,
+    ) -> Result<SharePosition, String> {
+        read_share_position(self.agent.as_ref(), self.lending_canister, profile, pool, ledger, true).await
     }
 
     async fn withdraw(

@@ -25,7 +25,8 @@ use crate::liquidation::collateral_payout_utils::{CollateralPayout, classify_col
 
 use super::{
     sqlite::SqliteWalStore,
-    supply_reservations,
+    supply_records::{holdings_reserve_pool, manual_supply_reserves_pool},
+    supply_reservations::{self, SupplyJournalBlock},
 };
 use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, TransferStatus};
 
@@ -186,6 +187,18 @@ fn check_intent_conflicts(
             .into());
         }
     }
+    if let Some(profile) = request.liquidation.collateral_share_receiver {
+        let pool = request.liquidation.collateral_pool_id;
+        if manual_supply_reserves_pool(conn, pool)? {
+            return Err(SupplyJournalBlock::ManualOperation {
+                position: SupplyPositionKey { profile, pool },
+            }
+            .into());
+        }
+        if holdings_reserve_pool(conn, pool, true)? {
+            return Err(SupplyJournalBlock::ShareWithdrawal { pool }.into());
+        }
+    }
     Ok(())
 }
 
@@ -249,7 +262,7 @@ impl SqliteWalStore {
 #[async_trait]
 impl LiquidationIntentStore for SqliteWalStore {
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool> {
-        self.supply_pool_busy(pool)
+        self.supply_mutation_pending(pool)
     }
 
     async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool> {
@@ -354,6 +367,17 @@ impl LiquidationIntentStore for SqliteWalStore {
                 anyhow::bail!("intent {intent_id} is missing or already closed");
             }
             supply_reservations::apply_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
+            if let Some(profile) = liquidation
+                .collateral_share_receiver
+                .or(receipt.request.liquidation.collateral_share_receiver)
+                && !liquidation.amounts.paid_nothing()
+            {
+                supply_reservations::dirty_ceiling(
+                    conn,
+                    receipt.request.liquidation.collateral_pool_id,
+                    Some(profile),
+                )?;
+            }
             diesel::sql_query(
                 "INSERT INTO liquidation_results (liq_id, status, created_at, updated_at, meta_json, last_error) \
                  SELECT ?, ?, created_at, ?, ?, ? FROM liquidation_intents WHERE intent_id = ?",

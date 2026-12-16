@@ -22,10 +22,14 @@ use liquidium_pipeline_core::types::{
 use super::super::{IntentRecovery, RecoverySummary};
 use super::*;
 use crate::{
-    liquidation::funding_policy::SelectedFunding,
+    liquidation::{
+        funding_policy::SelectedFunding,
+        share_position_adapter::{MockSharePositions, SharePosition, WithdrawAccepted},
+    },
     persistance::{LiquidationIntentStatus, LiquidationIntentStore, ResultStatus, WalStore, sqlite::SqliteWalStore},
+    stages::share_withdraw_watcher::ShareWithdrawWatcher,
     utils::now_ts,
-    wal::decode_receipt_wrapper,
+    wal::{decode_receipt_wrapper, encode_meta},
 };
 
 const INTENT_ID: &str = "supply-intent";
@@ -119,6 +123,13 @@ impl SupplyRecoveryFixture {
         Arc::new(SqliteWalStore::new(self.file.path().to_str().unwrap()).unwrap())
     }
 
+    async fn withdraw_tick(&self, positions: MockSharePositions) {
+        ShareWithdrawWatcher::new(self.reopen(), Arc::new(positions), liquidator(), liquidator())
+            .tick()
+            .await
+            .unwrap();
+    }
+
     async fn status(&self) -> LiquidationIntentStatus {
         self.store.get_intent(INTENT_ID).await.unwrap().unwrap().status
     }
@@ -157,6 +168,23 @@ fn signed_supply_request(request: &ExecutorRequest) -> SignedUpdate {
         }),
     };
     sign_supply_liquidation(&signer, lending(), &authorization).unwrap()
+}
+
+fn share_pool_mock(liquidity: Nat, held_value: Nat) -> MockSharePositions {
+    let mut positions = MockSharePositions::new();
+    positions
+        .expect_available_liquidity()
+        .once()
+        .returning(move |_| Ok(liquidity.clone()));
+    positions.expect_confirmed_position().once().returning(move |_, _, ledger| {
+        Ok(SharePosition {
+            ledger,
+            lending_index: None,
+            native: held_value.clone(),
+            shares: Nat::from(1_000u64),
+        })
+    });
+    positions
 }
 
 fn replied(result: Result<SupplyFundedLiquidationResult, ProtocolError>) -> RequestStatusResponse {
@@ -246,6 +274,118 @@ async fn typed_refusals_close_supply_intents_but_unproven_outcomes_keep_the_guar
         .create_submitting("replacement", &request(false))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn recovered_share_payout_waits_for_supply_reservations_then_withdraws_once_across_restarts() {
+    let fixture = SupplyRecoveryFixture::interrupted(true).await;
+    let accepted = fixture.accepted_reply(TransferStatus::Success);
+    assert_eq!(fixture.recover_status(replied(Ok(accepted.clone()))).await.recovered, 1);
+    let collateral_pool = fixture.request.liquidation.collateral_pool_id;
+    let seized = accepted.liquidation.amounts.share_payout_native();
+
+    let mut competing = fixture.request.clone();
+    std::mem::swap(
+        &mut competing.liquidation.debt_pool_id,
+        &mut competing.liquidation.collateral_pool_id,
+    );
+    std::mem::swap(&mut competing.debt_asset, &mut competing.collateral_asset);
+    competing.liquidation.collateral_share_receiver = None;
+    competing.swap_args = None;
+    let update = signed_supply_request(&competing);
+    fixture
+        .store
+        .create_supply_submitting("competing", &competing, &update)
+        .await
+        .unwrap();
+    fixture
+        .store
+        .recover_submitting_as_ambiguous("process restarted")
+        .await
+        .unwrap();
+    assert!(fixture.reopen().pending_supply_share_change(collateral_pool).unwrap());
+
+    fixture.withdraw_tick(MockSharePositions::new()).await;
+    let row = fixture.store.get_result("42").await.unwrap().unwrap();
+    assert_eq!(row.status, ResultStatus::HeldAsShares);
+    assert!(
+        decode_receipt_wrapper(&row)
+            .unwrap()
+            .unwrap()
+            .share_holding
+            .unwrap()
+            .open
+            .is_none()
+    );
+
+    let mut agent = MockPipelineAgent::new();
+    agent.expect_read_ingress_status().once().returning(move |_, id| {
+        assert_eq!(*id, update.request_id);
+        Ok(replied(Err(ProtocolError::InsufficientFunds)))
+    });
+    assert_eq!(fixture.recover(agent).await.failed, 1);
+    assert!(!fixture.reopen().pending_supply_share_change(collateral_pool).unwrap());
+
+    fixture
+        .withdraw_tick(share_pool_mock(Nat::from(0u8), seized.clone()))
+        .await;
+    let mut row = fixture.store.get_result("42").await.unwrap().unwrap();
+    let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+    assert_eq!(row.status, ResultStatus::HeldAsShares);
+    let holding = wrapper.share_holding.as_mut().unwrap();
+    assert!(holding.open.is_none());
+    holding.next_try_at = 0;
+    encode_meta(&mut row, &wrapper).unwrap();
+    fixture.store.upsert_result(row).await.unwrap();
+
+    let mut positions = share_pool_mock(seized.clone(), seized.clone());
+    positions.expect_newest_index().once().returning(|_, _| Ok(500));
+    let expected_amount = seized.clone();
+    let expected_profile = accepted.funding.funding_profile;
+    positions
+        .expect_withdraw()
+        .once()
+        .returning(move |profile, pool, amount, _, _| {
+            assert_eq!(
+                (profile, pool, &amount),
+                (expected_profile, collateral_pool, &expected_amount)
+            );
+            Ok(WithdrawAccepted {
+                outflow_id: "supply-withdrawal".into(),
+                amount,
+            })
+        });
+    fixture.withdraw_tick(positions).await;
+    assert_eq!(
+        fixture.store.get_result("42").await.unwrap().unwrap().status,
+        ResultStatus::HeldAsShares
+    );
+
+    let mut positions = MockSharePositions::new();
+    let received = seized.clone() - Nat::from(10_000u64);
+    let payout = received.clone();
+    positions.expect_arrived().once().returning(move |query| {
+        assert_eq!(query.outflow_id, "supply-withdrawal");
+        assert_eq!(query.after_index, 500);
+        Ok(Some(payout.clone()))
+    });
+    fixture.withdraw_tick(positions).await;
+    fixture.withdraw_tick(MockSharePositions::new()).await;
+
+    let row = fixture.store.get_result("42").await.unwrap().unwrap();
+    let wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+    assert_eq!(row.status, ResultStatus::Enqueued);
+    let holding = wrapper.share_holding.unwrap();
+    assert!(holding.open.is_none());
+    assert_eq!(holding.arrived, received);
+    let liquidation = wrapper.receipt.liquidation_result.unwrap();
+    assert_eq!(liquidation.supply_funding.as_ref(), Some(&accepted.funding));
+    assert_eq!(
+        liquidation.amounts.debt_repaid,
+        accepted.liquidation.amounts.debt_repaid
+    );
+    assert_eq!(liquidation.amounts.collateral_received, received);
+    assert_eq!(liquidation.amounts.share_payout_native(), seized);
 }
 
 #[tokio::test]

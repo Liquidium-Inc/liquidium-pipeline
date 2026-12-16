@@ -352,13 +352,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
 
 /// Returns the pools where the request burns or credits supply shares, in lock order.
 pub(super) fn affected_supply_pools(request: &ExecutorRequest) -> Vec<Principal> {
-    let mut pools = Vec::new();
-    if matches!(request.funding, SelectedFunding::Supply { .. }) {
-        pools.push(request.liquidation.debt_pool_id);
-    }
-    if request.liquidation.collateral_share_receiver.is_some() {
-        pools.push(request.liquidation.collateral_pool_id);
-    }
+    let mut pools: Vec<_> = request.supply_change_pools().collect();
     pools.sort_unstable();
     pools.dedup();
     pools

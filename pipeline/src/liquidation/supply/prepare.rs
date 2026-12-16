@@ -58,7 +58,7 @@ impl SupplyOperations {
         operation.token = Some(token.clone());
         let profile = self.supply_profile(operation.owner, deposit).await?;
         let ledger = ledger_of(&token)?;
-        let position = self.positions.position(profile, pool, ledger).await?;
+        let position = self.positions.confirmed_position(profile, pool, ledger).await?;
         match operation.request.action {
             SupplyAction::Deposit { source } => self.prepare_deposit(operation, source, token, profile, position).await,
             SupplyAction::Withdraw => self.prepare_withdrawal(operation, token, profile, position).await,

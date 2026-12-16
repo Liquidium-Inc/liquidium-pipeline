@@ -3,9 +3,15 @@ use std::time::Duration;
 use candid::Encode;
 use diesel::{Connection, SqliteConnection, connection::SimpleConnection, prelude::*, sql_types::Text};
 use ic_agent::agent::signed::SignedUpdate;
-use liquidium_pipeline_core::types::{
-    lending_bindings::ProtocolError as SupplyRefusal,
-    protocol_types::{LiquidationSupplyFunding, SignedLiquidateFromSupplyRequest, SupplyFundedLiquidationResult},
+use liquidium_pipeline_core::{
+    ray_math::RAY,
+    types::{
+        lending_bindings::ProtocolError as SupplyRefusal,
+        protocol_types::{
+            LendingPositionView, LiquidationSupplyFunding, SignedLiquidateFromSupplyRequest,
+            SupplyFundedLiquidationResult,
+        },
+    },
 };
 
 use super::super::supply_submission::{SupplyRejection, SupplySubmissionError};
@@ -20,7 +26,24 @@ fn preflight_agent() -> (MockPipelineAgent, Principal) {
     let (mut agent, caller) = mock_signer(true, 2);
     expect_pause(&mut agent, false);
     expect_link(&mut agent, caller, Some(funding_profile()));
+    agent
+        .expect_call_query::<Option<LendingPositionView>>()
+        .withf(|_, name, _| name == "get_position")
+        .returning(|_, _, _| Ok(Some(test_supply_balance())));
+    agent
+        .expect_call_update::<Option<LendingPositionView>>()
+        .withf(|_, name, _| name == "get_position")
+        .returning(|_, _, _| Ok(Some(test_supply_balance())));
     (agent, caller)
+}
+
+fn test_supply_balance() -> LendingPositionView {
+    let shares = supply_request().liquidation.debt_amount * 2u8;
+    LendingPositionView {
+        deposited_native_now: shares.clone(),
+        deposit_scaled: shares,
+        lending_index_now: Some(RAY.into()),
+    }
 }
 
 fn executor<D: LiquidationIntentStore>(
@@ -65,6 +88,55 @@ struct SavedIngress {
     request_json: String,
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn two_fitting_liquidations_reach_ingress_together_and_timeouts_keep_only_their_amounts() {
+    use std::sync::{Condvar, Mutex};
+    let db = tempfile::NamedTempFile::new().unwrap();
+    let store = Arc::new(SqliteWalStore::new(db.path().to_str().unwrap()).unwrap());
+    let gate = Arc::new((Mutex::new(0), Condvar::new()));
+    let mut tasks = Vec::new();
+    let pool = Principal::self_authenticating(b"two concurrent supply liquidations");
+    for seed in [11, 12] {
+        let mut request = supply_request();
+        request.liquidation.borrower = Principal::self_authenticating([seed]);
+        request.liquidation.debt_pool_id = pool;
+        let (mut agent, caller) = preflight_agent();
+        let gate = gate.clone();
+        agent.expect_call_signed_update().once().returning(move |_| {
+            tokio::task::block_in_place(|| {
+                let (count, ready) = &*gate;
+                let mut arrived = count.lock().unwrap();
+                *arrived += 1;
+                ready.notify_all();
+                let (_arrived, result) = ready
+                    .wait_timeout_while(arrived, Duration::from_secs(5), |arrived| *arrived < 2)
+                    .unwrap();
+                assert!(
+                    !result.timed_out(),
+                    "both funded requests must reach ingress before either returns"
+                );
+            });
+            Err("ambiguous timeout".into())
+        });
+        let exec = executor(agent, caller, store.clone());
+        tasks.push(tokio::spawn(async move { exec.process(&vec![request]).await.unwrap() }));
+    }
+    for task in tasks {
+        assert!(matches!(
+            task.await.unwrap()[0].status,
+            ExecutionStatus::LiquidationCallFailed(_)
+        ));
+    }
+    assert_eq!(store.list_ambiguous_supply().await.unwrap().len(), 2);
+
+    let mut oversized = supply_request();
+    oversized.liquidation.borrower = Principal::self_authenticating([13]);
+    oversized.liquidation.debt_pool_id = pool;
+    let (agent, caller) = preflight_agent();
+    let result = executor(agent, caller, store).process(&vec![oversized]).await.unwrap();
+    assert!(matches!(result[0].status, ExecutionStatus::FailedLiquidation(_)));
+}
+
 #[tokio::test]
 async fn persists_the_exact_ingress_before_sending_and_keeps_repayment_when_payout_is_pending_or_failed() {
     for (status, shares, same_pool, row_status) in [
@@ -85,7 +157,8 @@ async fn persists_the_exact_ingress_before_sending_and_keeps_repayment_when_payo
         let (mut agent, caller) = preflight_agent();
         let mut request = supply_request();
         request.liquidation.collateral_share_receiver = shares.then(funding_profile);
-        let debt_pool = request.liquidation.debt_pool_id;
+        let debt_pool = Principal::self_authenticating(b"supply ingress lock test debt pool");
+        request.liquidation.debt_pool_id = debt_pool;
         let collateral_pool = if same_pool {
             debt_pool
         } else {
@@ -101,12 +174,13 @@ async fn persists_the_exact_ingress_before_sending_and_keeps_repayment_when_payo
         }
         let reply = Encode!(&Ok::<_, SupplyRefusal>(&expected)).unwrap();
         agent.expect_call_signed_update().once().returning(move |update| {
-            assert!(supply_lock::acquire(debt_pool).now_or_never().is_none());
-            assert_eq!(supply_lock::acquire(collateral_pool).now_or_never().is_none(), shares);
+            assert!(supply_lock::acquire(debt_pool).now_or_never().is_some());
+            assert!(supply_lock::acquire(collateral_pool).now_or_never().is_some());
             let mut reader = SqliteConnection::establish(&path).unwrap();
             let saved = diesel::sql_query(
                 "SELECT signed_update_json, request_json FROM liquidation_supply_ingress \
-                 JOIN liquidation_intents USING (intent_id) WHERE request_id = ? AND status = 0",
+                 JOIN liquidation_intents USING (intent_id) JOIN liquidation_supply_reservations USING (intent_id) \
+                 WHERE request_id = ? AND status = 0",
             )
             .bind::<Text, _>(update.request_id.to_string())
             .get_result::<SavedIngress>(&mut reader)
@@ -183,6 +257,30 @@ async fn manual_supply_holds_new_supply_liquidations_before_authorization() {
         assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
         assert!(receipts[0].liquidation_result.is_none());
     }
+}
+
+#[tokio::test]
+async fn held_collateral_in_the_debt_pool_blocks_supply_funding() {
+    let request = supply_request();
+    let db = tempfile::NamedTempFile::new().unwrap();
+    let store = Arc::new(SqliteWalStore::new(db.path().to_str().unwrap()).unwrap());
+    let mut wallet = request.clone();
+    wallet.funding = SelectedFunding::Wallet;
+    wallet.liquidation.borrower = Principal::self_authenticating(b"held collateral borrower");
+    wallet.liquidation.collateral_pool_id = request.liquidation.debt_pool_id;
+    wallet.liquidation.collateral_share_receiver = Some(funding_profile());
+    let mut result = reply(TransferStatus::Success).liquidation;
+    result.collateral_share_receiver = Some(funding_profile());
+    result.amounts.collateral_received = 0u8.into();
+    result.amounts.collateral_received_as_shares_native = Some(100u8.into());
+    store.create_submitting("credit", &wallet).await.unwrap();
+    store
+        .mark_accepted("credit", "42", &ExecutionReceipt::from_result(wallet, result))
+        .await
+        .unwrap();
+    let (agent, caller) = preflight_agent();
+    let receipts = executor(agent, caller, store).process(&vec![request]).await.unwrap();
+    assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
 }
 
 #[tokio::test]
@@ -305,16 +403,21 @@ async fn unresolved_wallet_holds_supply_on_the_same_position_until_resolved() {
 async fn unresolved_replies_preserve_ingress_and_typed_refusals_close_the_intent() {
     let mut wrong_profile = reply(TransferStatus::Success);
     wrong_profile.funding.funding_profile = Principal::anonymous();
-    for (reply, refused) in [
-        (Err("timeout".to_string()), false),
-        (Ok(b"invalid candid".to_vec()), false),
-        (Ok(Encode!(&Ok::<_, SupplyRefusal>(wrong_profile)).unwrap()), false),
+    let slippage = SupplyRefusal::NotAllowed("Liquidation slippage exceeded".into());
+    for (reply, refusal) in [
+        (Err("timeout".to_string()), None),
+        (Ok(b"invalid candid".to_vec()), None),
+        (Ok(Encode!(&Ok::<_, SupplyRefusal>(wrong_profile)).unwrap()), None),
         (
             Ok(Encode!(&Err::<SupplyFundedLiquidationResult, _>(
                 SupplyRefusal::InsufficientFunds
             ))
             .unwrap()),
-            true,
+            Some(SupplyRefusal::InsufficientFunds),
+        ),
+        (
+            Ok(Encode!(&Err::<SupplyFundedLiquidationResult, _>(slippage.clone())).unwrap()),
+            Some(slippage),
         ),
     ] {
         let db = tempfile::NamedTempFile::new().unwrap();
@@ -332,15 +435,15 @@ async fn unresolved_replies_preserve_ingress_and_typed_refusals_close_the_intent
                 intent_id,
                 reason: SupplyRejection::Canister(reason),
                 journal_error: None,
-            } if refused => {
-                assert_eq!(*reason, SupplyRefusal::InsufficientFunds);
+            } if refusal.is_some() => {
+                assert_eq!(Some(*reason), refusal);
                 (intent_id, LiquidationIntentStatus::Failed)
             }
             SupplySubmissionError::Ambiguous {
                 intent_id,
                 journal_error: None,
                 ..
-            } if !refused => (intent_id, LiquidationIntentStatus::Ambiguous),
+            } if refusal.is_none() => (intent_id, LiquidationIntentStatus::Ambiguous),
             other => panic!("unexpected outcome: {other:?}"),
         };
         assert_eq!(store.get_intent(&intent_id).await.unwrap().unwrap().status, status);

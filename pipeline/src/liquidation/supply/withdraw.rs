@@ -93,7 +93,7 @@ impl SupplyOperations {
         if read_started > expiry as i64 + CLOCK_MARGIN_SECS {
             let token = operation.token.as_ref().ok_or("missing operation token")?;
             let ledger = ledger_of(token)?;
-            let position = self.positions.position(profile, pool, ledger).await?;
+            let position = self.positions.confirmed_position(profile, pool, ledger).await?;
             operation.observe_withdrawal(position.shares, read_started);
         }
         Ok(())

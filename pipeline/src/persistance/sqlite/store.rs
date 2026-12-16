@@ -179,7 +179,11 @@ impl SqliteWalStore {
 #[async_trait]
 impl WalStore for SqliteWalStore {
     async fn manual_supply_busy(&self, pool: candid::Principal) -> anyhow::Result<bool> {
-        self.supply_pool_busy(pool)
+        self.supply_mutation_pending(pool)
+    }
+
+    async fn pending_supply_share_change(&self, pool: candid::Principal) -> anyhow::Result<bool> {
+        SqliteWalStore::pending_supply_share_change(self, pool)
     }
 
     async fn get_pending(&self, limit: usize) -> Result<Vec<LiqResultRecord>> {
