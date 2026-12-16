@@ -7,7 +7,6 @@ use liquidium_pipeline_core::types::{
 
 use super::super::supply_authorization::{SupplyAuthorizationError, prepare_supply_authorization};
 use super::*;
-use crate::liquidation::funding_policy::FundingConfig;
 use crate::utils::now_ts;
 
 pub(super) fn funding_profile() -> Principal {
@@ -19,6 +18,7 @@ pub(super) fn supply_request() -> ExecutorRequest {
     request.funding = SelectedFunding::Supply {
         profile: funding_profile(),
     };
+    request.debt_approval_needed = false;
     request
 }
 

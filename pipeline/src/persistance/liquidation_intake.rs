@@ -3,15 +3,16 @@ use async_trait::async_trait;
 use diesel::{
     connection::SimpleConnection,
     prelude::*,
-    sql_types::{BigInt, Integer, Nullable, Text},
+    sql_types::{BigInt, Bool, Integer, Nullable, Text},
 };
 use ic_agent::agent::signed::SignedUpdate;
 
 use crate::{
     executors::executor::ExecutorRequest,
+    liquidation::funding_policy::SelectedFunding,
     persistance::{
-        LiqMetaWrapper, LiquidationIntentRecord, LiquidationIntentStatus, LiquidationIntentStore, ResultStatus,
-        ShareHolding, WalProfitSnapshot, now_secs,
+        LiqMetaWrapper, LiquidationIntentConflict, LiquidationIntentRecord, LiquidationIntentStatus,
+        LiquidationIntentStore, ResultStatus, ShareHolding, WalProfitSnapshot, now_secs,
     },
     stages::executor::ExecutionReceipt,
 };
@@ -103,6 +104,50 @@ impl TryFrom<IntentSqlRow> for LiquidationIntentRecord {
     }
 }
 
+/// Checks unresolved intents inside the same write transaction that saves the new intent.
+fn check_intent_conflicts(conn: &mut SqliteConnection, request: &ExecutorRequest) -> Result<()> {
+    #[derive(QueryableByName)]
+    struct OpenIntent {
+        #[diesel(sql_type = Text)]
+        intent_id: String,
+        #[diesel(sql_type = Text)]
+        request_json: String,
+    }
+
+    let uses_supply = matches!(request.funding, SelectedFunding::Supply { .. });
+    let unresolved = diesel::sql_query(
+        "SELECT saved.intent_id, saved.request_json FROM liquidation_intents AS saved \
+         LEFT JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = saved.intent_id \
+         WHERE saved.status IN (?, ?) AND (? OR ingress.intent_id IS NOT NULL)",
+    )
+    .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+    .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+    .bind::<Bool, _>(uses_supply)
+    .load::<OpenIntent>(conn)?;
+    for saved in unresolved {
+        let previous: ExecutorRequest = serde_json::from_str(&saved.request_json)
+            .with_context(|| format!("decode unresolved liquidation intent {}", saved.intent_id))?;
+        if previous.liquidation.borrower == request.liquidation.borrower
+            && previous.liquidation.debt_pool_id == request.liquidation.debt_pool_id
+        {
+            return Err(LiquidationIntentConflict::Position {
+                intent_id: saved.intent_id,
+            }
+            .into());
+        }
+        if let SelectedFunding::Supply { profile } = request.funding
+            && previous.funding == request.funding
+        {
+            return Err(LiquidationIntentConflict::FundingProfile {
+                intent_id: saved.intent_id,
+                profile,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn insert_submitting(conn: &mut SqliteConnection, intent_id: &str, request_json: &str) -> Result<()> {
     let now = now_secs();
     diesel::sql_query(
@@ -128,7 +173,10 @@ impl LiquidationIntentStore for SqliteWalStore {
         self.ensure_writable()?;
         let request_json = serde_json::to_string(request).context("encode liquidation intent request")?;
         let mut conn = self.get_conn()?;
-        insert_submitting(&mut conn, intent_id, &request_json)
+        conn.immediate_transaction(|conn| {
+            check_intent_conflicts(conn, request)?;
+            insert_submitting(conn, intent_id, &request_json)
+        })
     }
 
     async fn create_supply_submitting(
@@ -141,7 +189,8 @@ impl LiquidationIntentStore for SqliteWalStore {
         let request_json = serde_json::to_string(request).context("encode supply liquidation request")?;
         let signed_update_json = serde_json::to_string(update).context("encode signed supply ingress")?;
         let mut conn = self.get_conn()?;
-        conn.transaction::<_, anyhow::Error, _>(|conn| {
+        conn.immediate_transaction(|conn| {
+            check_intent_conflicts(conn, request)?;
             insert_submitting(conn, intent_id, &request_json)?;
             diesel::sql_query(
                 "INSERT INTO liquidation_supply_ingress (intent_id, request_id, signed_update_json) VALUES (?, ?, ?)",

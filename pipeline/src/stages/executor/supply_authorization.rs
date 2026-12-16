@@ -12,7 +12,7 @@ use liquidium_pipeline_core::types::protocol_types::{
 use crate::{
     executors::executor::ExecutorRequest,
     liquidation::{
-        funding_policy::{FundingConfig, SelectedFunding},
+        funding_policy::{FundingConfig, FundingSource, SelectedFunding},
         share_profile_adapter::{ShareProfileError, verify_share_profile},
     },
 };
@@ -23,6 +23,8 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) enum SupplyAuthorizationError {
     #[error("request does not select supply funding")]
     WalletFunding,
+    #[error("LIQUIDATION_PREFERENCE does not allow supply funding")]
+    SupplyDisabled,
     #[error("cannot read the submitting principal: {0}")]
     Caller(String),
     #[error("supply funding requires an authenticated submitting principal")]
@@ -57,6 +59,9 @@ pub(super) async fn prepare_supply_authorization<A: PipelineAgent>(
     let SelectedFunding::Supply { profile } = request.funding else {
         return Err(SupplyAuthorizationError::WalletFunding);
     };
+    if !config.preference().contains(&FundingSource::Supply) {
+        return Err(SupplyAuthorizationError::SupplyDisabled);
+    }
     if let Some(expected) = config.expected_profile
         && profile != expected
     {
