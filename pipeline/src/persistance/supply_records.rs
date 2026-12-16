@@ -1,12 +1,21 @@
 //! Stores manual supply operations separately from liquidation results.
-use super::{LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, sqlite::SqliteWalStore, supply_reservations::dirty_ceiling};
+use super::{
+    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding,
+    main_wallet::{MainWalletHold, main_withdrawal_pending},
+    sqlite::SqliteWalStore,
+    supply_reservations::dirty_ceiling,
+};
+use crate::liquidation::{
+    share_position_adapter::ledger_of,
+    supply_reservations::SupplyPositionKey,
+    supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
+};
 use crate::{executors::executor::ExecutorRequest, stages::executor::ExecutionReceipt};
-use crate::liquidation::supply_reservations::SupplyPositionKey;
-use crate::liquidation::supply_service::{SupplyOperation, SupplyPhase, SupplyRequest};
 use anyhow::Result;
 use candid::Principal;
 use diesel::{
     Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
+    connection::SimpleConnection,
     sql_types::{BigInt, Integer, Nullable, Text},
 };
 use serde::Deserialize;
@@ -22,8 +31,6 @@ const SUPPLY_POOL_RESERVATION: &str = "active = 1 AND CASE WHEN json_valid(state
 
 /// Creates the pool reservation index and the liquidation scope journal.
 pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<()> {
-    use diesel::connection::SimpleConnection;
-
     conn.transaction(|conn| {
         conn.batch_execute(&format!(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_pool_reservation
@@ -152,16 +159,21 @@ impl SqliteWalStore {
     pub fn save_supply_operation(&self, operation: &SupplyOperation) -> Result<()> {
         self.ensure_writable()?;
         self.get_conn()?.immediate_transaction(|conn| {
-        let changed =
-            diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
-                .bind::<Integer, _>(i32::from(operation.active()))
-                .bind::<Text, _>(serde_json::to_string(operation)?)
-                .bind::<Text, _>(&operation.request.id)
-                .execute(conn)?;
-        anyhow::ensure!(changed == 1, "supply operation is missing from the journal");
-        if let SupplyPhase::Funding { profile, .. } | SupplyPhase::Withdrawing { profile, .. } = operation.phase {
-            dirty_ceiling(conn, operation.request.pool, Some(profile))?;
-        }
+            if let Some(ledger) = main_deposit_ledger(operation)
+                && main_withdrawal_pending(conn, ledger)?
+            {
+                return Err(MainWalletHold::Withdrawal(ledger).into());
+            }
+            let changed =
+                diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
+                    .bind::<Integer, _>(i32::from(operation.active()))
+                    .bind::<Text, _>(serde_json::to_string(operation)?)
+                    .bind::<Text, _>(&operation.request.id)
+                    .execute(conn)?;
+            anyhow::ensure!(changed == 1, "supply operation is missing from the journal");
+            if let SupplyPhase::Funding { profile, .. } | SupplyPhase::Withdrawing { profile, .. } = operation.phase {
+                dirty_ceiling(conn, operation.request.pool, Some(profile))?;
+            }
             if let Some(deposit) = &operation.resupply
                 && !operation.active()
             {
@@ -170,7 +182,7 @@ impl SqliteWalStore {
                 });
                 super::resupply::finish_resupply(conn, deposit, &operation.request.id, fees)?;
             }
-        Ok(())
+            Ok(())
         })
     }
 
@@ -191,21 +203,58 @@ impl SqliteWalStore {
     }
 }
 
+fn main_deposit_ledger(operation: &SupplyOperation) -> Option<Principal> {
+    if !matches!(
+        operation.request.action,
+        SupplyAction::Deposit {
+            source: SupplyWallet::Main
+        }
+    ) {
+        return None;
+    }
+    let phase = match &operation.phase {
+        SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
+        phase => phase,
+    };
+    if !matches!(phase, SupplyPhase::Funding { .. }) {
+        return None;
+    }
+    operation.token.as_ref().and_then(|token| ledger_of(token).ok())
+}
+
+pub(super) fn main_deposit_in_funding(
+    conn: &mut SqliteConnection,
+    owner: Principal,
+    ledger: Principal,
+) -> Result<bool> {
+    let active =
+        diesel::sql_query("SELECT state_json FROM supply_operations WHERE active = 1").load::<JsonRow>(conn)?;
+    for row in active {
+        let operation = row.operation()?;
+        if operation.owner == owner && main_deposit_ledger(&operation) == Some(ledger) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {
     let active = diesel::sql_query(format!(
         "SELECT COUNT(*) AS count FROM supply_operations WHERE pool = ? AND {SUPPLY_POOL_RESERVATION}"
     ))
-        .bind::<Text, _>(pool.to_text())
-        .get_result::<CountRow>(conn)?;
+    .bind::<Text, _>(pool.to_text())
+    .get_result::<CountRow>(conn)?;
     Ok(active.count != 0)
 }
 
 /// Allows liquidations while automatic replenishment is waiting to prepare its deposit.
 pub(super) fn manual_supply_reserves_pool(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {
-    let active = diesel::sql_query("SELECT state_json FROM supply_operations WHERE pool = ? AND active = 1")
-        .bind::<Text, _>(pool.to_text())
-        .get_result::<JsonRow>(conn)
-        .optional()?;
+    let active = diesel::sql_query(format!(
+        "SELECT state_json FROM supply_operations WHERE pool = ? AND {SUPPLY_POOL_RESERVATION}"
+    ))
+    .bind::<Text, _>(pool.to_text())
+    .get_result::<JsonRow>(conn)
+    .optional()?;
     let Some(active) = active else {
         return Ok(false);
     };
@@ -421,7 +470,11 @@ fn is_present(value: Option<&Value>) -> bool {
 }
 
 /// Checks open withdrawals first and includes held shares when the caller requests them.
-pub(super) fn holdings_reserve_pool(conn: &mut SqliteConnection, pool: Principal, pending_changes_only: bool) -> Result<bool> {
+pub(super) fn holdings_reserve_pool(
+    conn: &mut SqliteConnection,
+    pool: Principal,
+    pending_changes_only: bool,
+) -> Result<bool> {
     let rows = diesel::sql_query(
         "SELECT result.status, result.meta_json, intent.receipt_json, intent.request_json,
                 scope.liq_id AS scope_id, scope.pool AS scope_pool
@@ -441,8 +494,41 @@ fn liquidation_metadata(json: &str) -> Result<LiqMetaWrapper> {
         .map_err(Into::into)
 }
 
-fn any_liquidation_metadata(conn: &mut SqliteConnection, matches: impl Fn(LiqMetaWrapper) -> bool) -> Result<bool> {
-    let rows = diesel::sql_query("SELECT meta_json AS state_json FROM liquidation_results").load::<JsonRow>(conn)?;
+// Projects the pool of an unresolved share holding, or an empty string for rows with no share work.
+// Leaves malformed metadata unknown so the guard fails closed if the pool cannot be determined.
+const ACTIVE_HOLDING_POOL: &str = "CASE WHEN json_valid(meta_json) THEN CASE
+    WHEN json_type(meta_json, '$.share_holding') = 'object' THEN
+        CASE WHEN json_extract(meta_json, '$.share_holding.released_at') IS NULL
+                  OR json_type(meta_json, '$.share_holding.open') = 'object'
+             THEN json_extract(meta_json, '$.share_holding.pool') ELSE '' END
+    WHEN COALESCE(json_type(meta_json, '$.receipt.request'), json_type(meta_json, '$.request')) = 'object' THEN
+        CASE WHEN COALESCE(json_extract(meta_json, '$.receipt.request.liquidation.collateral_share_receiver'),
+                          json_extract(meta_json, '$.receipt.liquidation_result.collateral_share_receiver'),
+                          json_extract(meta_json, '$.request.liquidation.collateral_share_receiver'),
+                          json_extract(meta_json, '$.liquidation_result.collateral_share_receiver')) IS NOT NULL
+             THEN COALESCE(json_extract(meta_json, '$.receipt.request.liquidation.collateral_pool_id'),
+                           json_extract(meta_json, '$.request.liquidation.collateral_pool_id')) ELSE '' END
+    WHEN meta_json = '{}' THEN '' END END";
+
+pub(super) fn initialize_holding_index(conn: &mut SqliteConnection) -> Result<()> {
+    conn.batch_execute(&format!(
+        "CREATE INDEX IF NOT EXISTS idx_active_share_holding_pool \
+        ON liquidation_results ({ACTIVE_HOLDING_POOL});"
+    ))?;
+    Ok(())
+}
+
+fn any_pool_holding(
+    conn: &mut SqliteConnection,
+    pool: Principal,
+    matches: impl Fn(LiqMetaWrapper) -> bool,
+) -> Result<bool> {
+    let rows = diesel::sql_query(format!(
+        "SELECT meta_json AS state_json FROM liquidation_results \
+        WHERE ({ACTIVE_HOLDING_POOL}) = ? OR ({ACTIVE_HOLDING_POOL}) IS NULL"
+    ))
+    .bind::<Text, _>(pool.to_text())
+    .load::<JsonRow>(conn)?;
     for row in rows {
         if row.state_json.is_empty() || row.state_json == "{}" {
             continue;
@@ -456,7 +542,7 @@ fn any_liquidation_metadata(conn: &mut SqliteConnection, matches: impl Fn(LiqMet
 
 /// Guards collateral whose share count has yet to be reconciled, including older receipts.
 pub(super) fn has_unattributed_collateral(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<bool> {
-    any_liquidation_metadata(conn, |meta| {
+    any_pool_holding(conn, key.pool, |meta| {
         if let Some(holding) = meta.share_holding {
             return holding.profile == key.profile
                 && holding.pool == key.pool

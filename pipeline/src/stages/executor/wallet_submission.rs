@@ -19,7 +19,8 @@ use crate::{
         supply_lock,
     },
     persistance::{
-        LiquidationIntentConflict, LiquidationIntentStore, supply_reservations::SupplyJournalBlock,
+        LiquidationIntentConflict, LiquidationIntentStore, main_wallet::MainWalletHold,
+        supply_reservations::SupplyJournalBlock,
     },
     watchdog::WatchdogEvent,
 };
@@ -79,6 +80,9 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
             }
             if let Some(conflict) = source.downcast_ref::<SupplyJournalBlock>() {
+                return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
+            }
+            if let Some(conflict) = source.downcast_ref::<MainWalletHold>() {
                 return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
             }
             return Err(ExecutionError::SaveWalletIntent { intent_id, source });

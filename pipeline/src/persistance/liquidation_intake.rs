@@ -1,5 +1,6 @@
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+use candid::Principal;
 use diesel::{
     connection::SimpleConnection,
     prelude::*,
@@ -118,6 +119,13 @@ pub(super) struct OpenIntent {
     pub has_reservation: bool,
 }
 
+/// Returns true while an unresolved wallet-funded liquidation may still debit the ledger.
+pub(super) fn wallet_payment_pending(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
+    Ok(open_intents(conn, true)?.into_iter().any(|entry| {
+        entry.request.funding == SelectedFunding::Wallet && ledger_of(&entry.request.debt_asset).ok() == Some(ledger)
+    }))
+}
+
 pub(super) fn open_intents(conn: &mut SqliteConnection, include_wallet: bool) -> Result<Vec<OpenIntent>> {
     #[derive(QueryableByName)]
     struct OpenRow {
@@ -160,13 +168,18 @@ fn check_intent_conflicts(
     reservation_position: Option<SupplyPositionKey>,
 ) -> Result<()> {
     let uses_supply = matches!(request.funding, SelectedFunding::Supply { .. });
+    // Checks both funding modes for a supply request and only saved supply ingress for a wallet request.
     for saved in open_intents(conn, uses_supply)? {
         let previous = saved.request;
+
+        // Blocks a second attempt on the same borrower and debt pool across funding modes.
         if previous.liquidation.borrower == request.liquidation.borrower
             && previous.liquidation.debt_pool_id == request.liquidation.debt_pool_id
         {
             return Err(LiquidationIntentConflict::Position { intent_id: saved.id }.into());
         }
+
+        // Holds further supply debits from the profile if either request lacks an amount reservation.
         if let SelectedFunding::Supply { profile } = request.funding
             && previous.funding == request.funding
             && (reservation_position.is_none() || !saved.has_reservation)
@@ -282,14 +295,19 @@ impl LiquidationIntentStore for SqliteWalStore {
             check_intent_conflicts(conn, request, None)?;
             if request.funding == SelectedFunding::Wallet
                 && let Ok(ledger) = ledger_of(&request.debt_asset)
-                && super::resupply::wallet_has_reserved_proceeds(conn, ledger)?
             {
-                return Err(SupplyJournalBlock::WalletProceedsReserved { ledger }.into());
+                if super::main_wallet::main_withdrawal_pending(conn, ledger)? {
+                    return Err(super::main_wallet::MainWalletHold::Withdrawal(ledger).into());
+                }
+                if super::resupply::wallet_has_reserved_proceeds(conn, ledger)? {
+                    return Err(SupplyJournalBlock::WalletProceedsReserved { ledger }.into());
+                }
             }
             insert_submitting(conn, intent_id, &request_json)
         })
     }
 
+    #[cfg(test)]
     async fn create_supply_submitting(
         &self,
         intent_id: &str,

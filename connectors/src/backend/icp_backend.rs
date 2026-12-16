@@ -13,6 +13,8 @@ use num_traits::ToPrimitive;
 use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
 
+pub const NATIVE_ICP_FEE_E8S: u64 = 10_000;
+
 /// Why an `icrc1_transfer` submission failed, keeping the two `created_at_time`
 /// verdicts separable from every other failure.
 ///
@@ -243,7 +245,9 @@ impl<A: PipelineAgent> IcpBackend for IcpBackendImpl<A> {
         // return is a refusal that moved no funds.
         let to = hex::decode(to_account_id_hex).map_err(|e| TransferFailure::Rejected(e.to_string()))?;
 
-        let fee = Tokens { e8s: 10_000 }; // default ICP fee
+        let fee = Tokens {
+            e8s: NATIVE_ICP_FEE_E8S,
+        };
 
         let e8s = amount_e8s
             .0

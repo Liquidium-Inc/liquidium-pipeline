@@ -128,7 +128,7 @@ See [`config.env`](config.env) for the complete, annotated list of configuration
 - **Funding order.** Use `LIQUIDATION_PREFERENCE=wallet,supply` for wallet-first funding, `supply,wallet` for supply-first funding, or list a single source. The bot tries each source for the full offer before trying partial sizes. Each liquidation uses a single funding source.
 - **Supply account.** The bot uses the ICP caller's registered lending profile. Set `LIQUIDATION_FUNDING_PROFILE` to pin it. The profile must have no outstanding debt, differ from the borrower, and cover the full offer in the debt asset. Frozen pools can still qualify for supply-funded liquidations.
 - **Supply authorization.** `SUPPLY_COLLATERAL_SLIPPAGE_BPS` defaults to `500` and applies to gross collateral after share rounding. `SUPPLY_LIQUIDATION_EXPIRY_SECS` defaults to `120` and accepts `1` to `300` seconds. Emergency-pause permissions apply to the caller principal.
-- **Replenishment.** After a supply-funded liquidation settles, the bot reserves the confirmed debt-token proceeds, including profit, and deposits them into the funding profile after fees. While those funds are reserved, the bot defers wallet-funded liquidations in that debt token. Proceeds too small to cover both fees stay in the wallet.
+- **Replenishment.** After a supply-funded liquidation settles, the bot reserves the confirmed debt-token proceeds, including profit, and deposits them into the funding profile after fees. Wallet-funded liquidations in that debt token wait while Main still holds the reserved proceeds. Main-wallet ICP withdrawals through the CLI and TUI can use the balance above those reservations and the ledger fee. Once the deposit transfer is confirmed, the wallet hold clears while the pool guard stays in place until the credit is resolved. Proceeds too small to cover both fees stay in the wallet.
 
 ### Parked Rows & Operator Reconciliation
 
@@ -237,7 +237,9 @@ liquidator withdraw \
 
 For a timed-out supply submission, reconcile the original ingress request ID. Keep the reservation until a certified reply establishes acceptance or a pre-debit refusal. Once accepted, track the liquidation ID with `get_supply_funded_liquidation` or `get_liquidation`. Pending or failed collateral delivery leaves the repayment and share burn in effect. The saved funding metadata provides the exact burn.
 
-A position with an unresolved share withdrawal, deposit, or unattributed collateral credit can temporarily block new funding from that position. The worker continues payout recovery and deferred withdrawal. Supply replenishment with an ambiguous transfer reuses its saved transfer identity and can be inspected through the supply operations view. The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
+A position with an unresolved share withdrawal, deposit, or unattributed collateral credit can temporarily block new funding from that position. The worker continues payout recovery and deferred withdrawal. Supply replenishment with an ambiguous transfer reuses its saved transfer identity and stays reserved if a replay is refused. Use the supply operations view to reconcile the original transfer. The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
+
+A Main-wallet withdrawal that reports a pending operation ID remains in the SQLite journal. The daemon rechecks the exact transfer on the same ledger. If the automatic recovery window passes, use the operation ID and ledger in the worker log to reconcile the transfer before further Main-wallet sends on that ledger.
 
 1. Verify account wiring and balances:
    ```bash

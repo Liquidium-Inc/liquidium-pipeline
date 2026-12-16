@@ -4,6 +4,7 @@ use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase, Supply
 use crate::{
     context::build_ic_agent,
     liquidation::{
+        share_position_adapter::ledger_of,
         share_profile_adapter::verify_share_profile,
         supply_adapter::{check_deposit, deposit_subaccount},
     },

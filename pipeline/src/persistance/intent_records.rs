@@ -66,7 +66,8 @@ pub trait LiquidationIntentStore: Send + Sync {
 
     /// Saves a wallet intent unless it would replace an unresolved supply liquidation.
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()>;
-    /// Saves the supply intent and signed request if the position and funding profile are available.
+    /// Creates an unreserved intent for legacy journal tests.
+    #[cfg(test)]
     async fn create_supply_submitting(
         &self,
         intent_id: &str,

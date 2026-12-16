@@ -3,7 +3,7 @@ use candid::{Nat, Principal};
 use diesel::{
     connection::SimpleConnection,
     prelude::*,
-    sql_types::{BigInt, Integer, Text},
+    sql_types::{BigInt, Integer, Nullable, Text},
 };
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use serde::{Deserialize, Serialize};
@@ -11,13 +11,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     liquidation::{
         share_position_adapter::ledger_of,
-        supply_service::{SupplyAction, SupplyOperation, SupplyRequest, SupplyWallet},
+        supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
     },
     utils::nat_saturating_sub,
 };
 
 use super::{
-    LiqMetaWrapper, ResultStatus, liquidation_intake::open_intents, now_secs, sqlite::SqliteWalStore,
+    LiqMetaWrapper, ResultStatus, liquidation_intake::wallet_payment_pending, now_secs, sqlite::SqliteWalStore,
     supply_records::supply_pool_is_owned,
 };
 
@@ -50,6 +50,14 @@ struct ProceedsRow {
     proceeds_json: String,
 }
 
+#[derive(QueryableByName)]
+struct QueuedResupply {
+    #[diesel(sql_type = BigInt)]
+    cursor: i64,
+    #[diesel(embed)]
+    proceeds: ProceedsRow,
+}
+
 impl SqliteWalStore {
     pub(super) fn finish_and_enqueue_resupply(&self, liq_id: &str, proceeds: DebtProceeds) -> Result<()> {
         self.ensure_writable()?;
@@ -80,16 +88,26 @@ impl SqliteWalStore {
     }
 
     /// Returns pending refills that do not yet have a supply operation.
+    #[cfg(test)]
     pub(crate) fn queued_resupply(&self) -> Result<Vec<ResupplyDeposit>> {
+        Ok(self
+            .queued_resupply_after(0)?
+            .into_iter()
+            .map(|(_, deposit)| deposit)
+            .collect())
+    }
+
+    /// Reads one page so a blocked refill cannot hide later work on other pools.
+    pub(crate) fn queued_resupply_after(&self, cursor: i64) -> Result<Vec<(i64, ResupplyDeposit)>> {
         let mut conn = self.get_conn()?;
         diesel::sql_query(
-            "SELECT resupply.liq_id, resupply.operation_id, resupply.proceeds_json FROM liquidation_resupply AS resupply \
+            "SELECT resupply.rowid AS cursor, resupply.liq_id, resupply.operation_id, resupply.proceeds_json FROM liquidation_resupply AS resupply \
              LEFT JOIN supply_operations AS operation USING (operation_id) WHERE resupply.active = 1 \
-             AND operation.operation_id IS NULL ORDER BY resupply.rowid LIMIT 100",
-        ).load::<ProceedsRow>(&mut conn)?.into_iter().map(|row| Ok(ResupplyDeposit {
-            liquidation_id: row.liq_id,
-            proceeds: serde_json::from_str(&row.proceeds_json)?,
-        })).collect()
+             AND operation.operation_id IS NULL AND resupply.rowid > ? ORDER BY resupply.rowid LIMIT 100",
+        ).bind::<BigInt, _>(cursor).load::<QueuedResupply>(&mut conn)?.into_iter().map(|row| Ok((row.cursor, ResupplyDeposit {
+            liquidation_id: row.proceeds.liq_id,
+            proceeds: serde_json::from_str(&row.proceeds.proceeds_json)?,
+        }))).collect()
     }
 
     /// Creates the fixed supply operation once its pool is available.
@@ -97,13 +115,12 @@ impl SqliteWalStore {
         self.ensure_writable()?;
         let ledger = ledger_of(&deposit.proceeds.token).map_err(anyhow::Error::msg)?;
         self.get_conn()?.immediate_transaction(|conn| {
-            if supply_pool_is_owned(conn, deposit.proceeds.pool)? {
+            if supply_pool_is_owned(conn, deposit.proceeds.pool)?
+                || super::main_wallet::main_withdrawal_pending(conn, ledger)?
+            {
                 return Ok(());
             }
-            if open_intents(conn, true)?.into_iter().any(|entry| {
-                entry.request.funding == crate::liquidation::funding_policy::SelectedFunding::Wallet
-                    && ledger_of(&entry.request.debt_asset).ok() == Some(ledger)
-            }) {
+            if wallet_payment_pending(conn, ledger)? {
                 return Ok(());
             }
             let row = diesel::sql_query(
@@ -153,23 +170,26 @@ impl SqliteWalStore {
         except_operation: Option<&str>,
     ) -> Result<Nat> {
         let mut conn = self.get_conn()?;
+        #[derive(QueryableByName)]
+        struct Table {
+            #[diesel(sql_type = Text)]
+            name: String,
+        }
+        // An older read-only journal with no resupply table has no reserved proceeds.
+        let exists =
+            diesel::sql_query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'liquidation_resupply'")
+                .get_result::<Table>(&mut conn)
+                .optional()?
+                .is_some_and(|table| table.name == "liquidation_resupply");
+        if !exists {
+            return Ok(Nat::from(0u8));
+        }
         reserved_proceeds(&mut conn, ledger, owner, except_operation)
     }
 }
 
 pub(super) fn wallet_has_reserved_proceeds(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    #[derive(QueryableByName)]
-    struct Active {
-        #[diesel(sql_type = Integer)]
-        active: i32,
-    }
-    Ok(
-        diesel::sql_query("SELECT active FROM liquidation_resupply WHERE ledger = ? AND active = 1 LIMIT 1")
-            .bind::<Text, _>(ledger.to_text())
-            .get_result::<Active>(conn)
-            .optional()?
-            .is_some_and(|row| row.active == 1),
-    )
+    Ok(wallet_proceeds(conn, ledger, None, None)? != 0u8)
 }
 
 pub(super) fn reserved_proceeds(
@@ -178,19 +198,52 @@ pub(super) fn reserved_proceeds(
     owner: Principal,
     except_operation: Option<&str>,
 ) -> Result<Nat> {
+    wallet_proceeds(conn, ledger, Some(owner), except_operation)
+}
+
+fn wallet_proceeds(
+    conn: &mut SqliteConnection,
+    ledger: Principal,
+    owner: Option<Principal>,
+    except_operation: Option<&str>,
+) -> Result<Nat> {
+    #[derive(QueryableByName)]
+    struct WalletReservation {
+        #[diesel(sql_type = Text)]
+        operation_id: String,
+        #[diesel(sql_type = Text)]
+        proceeds_json: String,
+        #[diesel(sql_type = Nullable<Text>)]
+        state_json: Option<String>,
+    }
     let rows = diesel::sql_query(
-        "SELECT liq_id, operation_id, proceeds_json FROM liquidation_resupply WHERE ledger = ? AND active = 1",
+        "SELECT resupply.operation_id, resupply.proceeds_json, operation.state_json \
+        FROM liquidation_resupply AS resupply LEFT JOIN supply_operations AS operation USING (operation_id) \
+        WHERE resupply.ledger = ? AND resupply.active = 1",
     )
     .bind::<Text, _>(ledger.to_text())
-    .load::<ProceedsRow>(conn)?;
+    .load::<WalletReservation>(conn)?;
     let mut reserved = Nat::from(0u8);
     for row in rows {
-        if except_operation != Some(row.operation_id.as_str()) {
-            let proceeds: DebtProceeds = serde_json::from_str(&row.proceeds_json)?;
-            if proceeds.owner == owner {
-                reserved += proceeds.received;
+        if except_operation == Some(row.operation_id.as_str()) {
+            continue;
+        }
+        let proceeds: DebtProceeds = serde_json::from_str(&row.proceeds_json)?;
+        if owner.is_some_and(|owner| owner != proceeds.owner) {
+            continue;
+        }
+        if let Some(state) = row.state_json {
+            let operation: SupplyOperation = serde_json::from_str(&state)?;
+            let phase = match &operation.phase {
+                SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
+                phase => phase,
+            };
+            // Releases wallet funds once the ledger transfer lands. The pool guard still protects share credit.
+            if matches!(phase, SupplyPhase::Crediting { .. }) {
+                continue;
             }
         }
+        reserved += proceeds.received;
     }
     Ok(reserved)
 }

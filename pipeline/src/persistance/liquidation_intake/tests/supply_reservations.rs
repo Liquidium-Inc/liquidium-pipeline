@@ -451,6 +451,35 @@ async fn pending_and_unattributed_share_credits_do_not_create_capacity() {
 }
 
 #[tokio::test]
+async fn unreadable_holding_does_not_block_an_unrelated_pool() {
+    let journal = Journal::seeded();
+    let other_pool = position_key(1, 7).pool;
+    let mut wallet = tests::request();
+    wallet.liquidation.collateral_pool_id = other_pool;
+    wallet.liquidation.collateral_share_receiver = Some(journal.key.profile);
+    journal.store.create_submitting("credit", &wallet).await.unwrap();
+    let mut credit = tests::receipt(42).liquidation_result.unwrap();
+    credit.collateral_share_receiver = Some(journal.key.profile);
+    credit.amounts.collateral_received = 0u8.into();
+    credit.amounts.collateral_received_as_shares_native = Some(100u8.into());
+    let receipt = ExecutionReceipt::from_result(wallet, credit);
+    journal.store.mark_accepted("credit", "42", &receipt).await.unwrap();
+    journal
+        .store
+        .get_conn()
+        .unwrap()
+        .batch_execute(
+            "UPDATE liquidation_results SET meta_json = json_remove(meta_json, '$.receipt') WHERE liq_id = '42'",
+        )
+        .unwrap();
+
+    assert!(journal.store.liquidation_supply_busy(other_pool, false).unwrap());
+    assert!(!journal.store.liquidation_supply_busy(journal.key.pool, false).unwrap());
+    let debit = supply_request(journal.key, 4, 50u8);
+    journal.claim("unrelated", &debit, 200).unwrap();
+}
+
+#[tokio::test]
 async fn requires_a_reconciled_ceiling_and_preserves_large_claims_as_integers() {
     let journal = Journal::new();
     let request = supply_request(journal.key, 4, 1u8);
