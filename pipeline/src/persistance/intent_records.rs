@@ -1,6 +1,7 @@
 //! Liquidation intents: saved before the executor call, decided after it.
 use anyhow::Result;
 use async_trait::async_trait;
+use ic_agent::agent::signed::SignedUpdate;
 
 use crate::executors::executor::ExecutorRequest;
 use crate::stages::executor::ExecutionReceipt;
@@ -49,6 +50,15 @@ pub trait LiquidationIntentStore: Send + Sync {
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
 
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()>;
+    /// Saves the supply intent and its signed request in one transaction before the update goes out.
+    async fn create_supply_submitting(
+        &self,
+        intent_id: &str,
+        request: &ExecutorRequest,
+        update: &SignedUpdate,
+    ) -> Result<()>;
+    /// Reads the original signed request and ingress request ID for reconciliation.
+    async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>>;
     async fn mark_accepted(&self, intent_id: &str, liquidation_id: &str, receipt: &ExecutionReceipt) -> Result<()>;
     async fn mark_failed(
         &self,

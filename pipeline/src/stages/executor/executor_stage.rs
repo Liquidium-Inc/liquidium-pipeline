@@ -33,6 +33,14 @@ const SHARE_PROFILE_RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const SHARE_PROFILE_STOPPED_MESSAGE: &str =
     "not submitted: share liquidations stopped after a profile error; repair the profile setup and restart";
 
+#[allow(dead_code, reason = "The durable supply submission increment connects authorization to the executor.")]
+#[path = "supply_authorization.rs"]
+mod supply_authorization;
+
+#[allow(dead_code, reason = "The strategy handoff increment connects supply submission to execution.")]
+#[path = "supply_submission.rs"]
+mod supply_submission;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExecutionStatus {
     Pending,
@@ -348,14 +356,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         }
 
         debug!("Executed liquidation {:?}", liquidation);
-        // The chain already moved funds, so a failed local write goes to an operator.
-        if let Err(details) =
-            persist_accepted_receipt(self.intents.as_ref(), intent_id, &liquidation_id, &receipt).await
-        {
-            self.alert_unrecorded(intent_id, "persist-liquidation-result", details.clone())
-                .await;
-            return Err(details);
-        }
+        self.persist_accepted_receipt(intent_id, &liquidation_id, &receipt).await?;
         Ok(receipt)
     }
 
@@ -518,6 +519,40 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             ),
         }
     }
+
+    /// Saves acceptance and queue handoff together, retaining the receipt for recovery if the write fails.
+    async fn persist_accepted_receipt(
+        &self,
+        intent_id: &str,
+        liquidation_id: &str,
+        receipt: &ExecutionReceipt,
+    ) -> Result<(), String> {
+        // The chain has already moved funds. Retry only the atomic local write,
+        // never the liquidation call. Keep retries bounded within the cycle timeout.
+        let mut last_error = String::new();
+        for attempt in 0..3 {
+            match self.intents.mark_accepted(intent_id, liquidation_id, receipt).await {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = error.to_string(),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+
+        let mut details = format!(
+            "liquidation {liquidation_id} succeeded on-chain but intent {intent_id} could not be accepted: {last_error}; operator reconciliation required; do not resubmit"
+        );
+        // Preserve the successful receipt separately from the failed execution-row
+        // insert. Ambiguous intents are never picked up for automatic resubmission.
+        if let Err(error) = self.intents.mark_ambiguous(intent_id, &details, Some(receipt.clone())).await {
+            details.push_str(&format!("; could not persist ambiguous state: {error}"));
+        }
+        tracing::error!(intent_id, liquidation_id, receipt = ?receipt, "{details}");
+        self.alert_unrecorded(intent_id, "persist-liquidation-result", details.clone())
+            .await;
+        Err(details)
+    }
 }
 
 fn request_summary(request: &ExecutorRequest) -> String {
@@ -538,37 +573,6 @@ fn request_summary(request: &ExecutorRequest) -> String {
         liquidation.collateral_share_receiver,
         liquidation.receiver_address,
     )
-}
-
-async fn persist_accepted_receipt<D: LiquidationIntentStore>(
-    intents: &D,
-    intent_id: &str,
-    liquidation_id: &str,
-    receipt: &ExecutionReceipt,
-) -> Result<(), String> {
-    // The chain has already moved funds. Retry only the atomic local write,
-    // never the liquidation call. Keep retries bounded within the cycle timeout.
-    let mut last_error = String::new();
-    for attempt in 0..3 {
-        match intents.mark_accepted(intent_id, liquidation_id, receipt).await {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = error.to_string(),
-        }
-        if attempt < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    }
-
-    let mut details = format!(
-        "liquidation {liquidation_id} succeeded on-chain but intent {intent_id} could not be accepted: {last_error}; operator reconciliation required; do not resubmit"
-    );
-    // Preserve the successful receipt separately from the failed execution-row
-    // insert. Ambiguous intents are never picked up for automatic resubmission.
-    if let Err(error) = intents.mark_ambiguous(intent_id, &details, Some(receipt.clone())).await {
-        details.push_str(&format!("; could not persist ambiguous state: {error}"));
-    }
-    tracing::error!(intent_id, liquidation_id, receipt = ?receipt, "{details}");
-    Err(details)
 }
 
 #[cfg(test)]
