@@ -10,3 +10,5 @@ pub use intent_records::*;
 pub use share_holding_records::*;
 pub use wal_records::*;
 pub(crate) mod supply_records;
+#[path = "supply_reservations/supply_reservations.rs"]
+pub(crate) mod supply_reservations;
