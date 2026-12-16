@@ -79,10 +79,13 @@ pub trait LiquidationIntentStore: Send + Sync {
         receipt: Option<ExecutionReceipt>,
         error: &str,
     ) -> Result<()>;
+    /// Marks a submission ambiguous or keeps a recovered receipt on an open intent for that liquidation.
     async fn mark_ambiguous(&self, intent_id: &str, error: &str, receipt: Option<ExecutionReceipt>) -> Result<()>;
     async fn recover_submitting_as_ambiguous(&self, reason: &str) -> Result<usize>;
     /// Returns the entries whose call outcome the bot does not know, oldest first.
     async fn list_ambiguous(&self) -> Result<Vec<LiquidationIntentRecord>>;
+    /// Returns ambiguous intents with saved supply ingress for certified status checks.
+    async fn list_ambiguous_supply(&self) -> Result<Vec<LiquidationIntentRecord>>;
     async fn get_intent(&self, intent_id: &str) -> Result<Option<LiquidationIntentRecord>>;
     /// Returns the entry that holds `liquidation_id`, in any status.
     /// The column is unique, so at most one entry holds it.

@@ -1,7 +1,7 @@
 use candid::{CandidType, Decode, Encode, Nat, Principal};
 use ic_agent::{
-    Agent,
-    agent::{CallResponse, signed::SignedUpdate},
+    Agent, AgentError, RequestId,
+    agent::{CallResponse, RequestStatusResponse, signed::SignedUpdate},
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -45,6 +45,18 @@ pub trait PipelineAgent: Send + Sync {
     ) -> Result<R, String>;
 
     async fn call_update_raw(&self, canister: &Principal, method: &str, arg: Vec<u8>) -> Result<Vec<u8>, String>;
+
+    /// Reads the certified status of an existing ingress request.
+    async fn read_ingress_status(
+        &self,
+        canister: Principal,
+        request_id: &RequestId,
+    ) -> Result<RequestStatusResponse, AgentError> {
+        self.agent()
+            .request_status_raw(request_id, canister)
+            .await
+            .map(|(status, _)| status)
+    }
 
     /// Sends the saved envelope and, if needed, polls its original ingress request for a reply.
     async fn call_signed_update(&self, update: &SignedUpdate) -> Result<Vec<u8>, String> {

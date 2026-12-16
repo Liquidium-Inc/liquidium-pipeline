@@ -1,6 +1,6 @@
 use std::fmt;
 
-use candid::Nat;
+use candid::{Nat, Principal};
 use liquidium_pipeline_core::{tokens::chain_token::ChainToken, types::protocol_types::LiquidationRequest};
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,18 @@ pub struct ExecutorRequest {
     pub debt_approval_needed: bool,
     #[serde(default)]
     pub min_collateral_amount: Nat,
+}
+
+impl ExecutorRequest {
+    /// Returns the pools where this request can burn or credit supply shares.
+    pub(crate) fn supply_change_pools(&self) -> impl Iterator<Item = Principal> {
+        let debit = matches!(self.funding, SelectedFunding::Supply { .. }).then_some(self.liquidation.debt_pool_id);
+        let credit = self
+            .liquidation
+            .collateral_share_receiver
+            .map(|_| self.liquidation.collateral_pool_id);
+        debit.into_iter().chain(credit)
+    }
 }
 
 impl fmt::Display for ExecutorRequest {

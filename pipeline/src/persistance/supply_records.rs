@@ -392,7 +392,7 @@ fn pending_liquidations_reserve_pool(conn: &mut SqliteConnection, pool: Principa
         .load::<JsonRow>(conn)?;
     for row in rows {
         let request: ExecutorRequest = serde_json::from_str(&row.state_json)?;
-        if request.liquidation.collateral_pool_id == pool && request.liquidation.collateral_share_receiver.is_some() {
+        if request.supply_change_pools().any(|affected| affected == pool) {
             return Ok(true);
         }
     }

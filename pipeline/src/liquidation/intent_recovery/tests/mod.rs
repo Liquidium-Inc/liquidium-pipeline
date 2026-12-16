@@ -12,6 +12,7 @@ use crate::swappers::model::SwapRequest;
 
 mod offer_matching;
 mod recovery_flows;
+mod supply_ingress;
 
 pub(super) const OFFER: u64 = 7_179_194;
 pub(super) const CREATED_AT: i64 = 1_795_101_146;

@@ -20,6 +20,8 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 
 #[path = "offer_matching.rs"]
 mod offer_matching;
+#[path = "supply_ingress.rs"]
+mod supply_ingress;
 use offer_matching::{OfferQuery, OfferTransfer, choose_offer, confirms, offer_candidates, shared_ids};
 
 /// How many of the newest transactions of the liquidator one search reads.
@@ -87,7 +89,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         self
     }
 
-    /// Tries to close each journal entry with an unknown outcome, and leaves open each entry that it cannot prove.
+    /// Tries to close wallet-funded journal entries with unknown outcomes using ledger evidence.
     /// A failed search also leaves open each entry that can have the same offer transfer, except one that holds its id.
     pub async fn resolve_ambiguous(&self) -> Result<RecoverySummary, String> {
         let entries = self.store.list_ambiguous().await.map_err(|error| error.to_string())?;
@@ -106,10 +108,9 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                     continue;
                 }
             };
-            // Keeps supply intents open until ingress recovery is connected, without matching wallet transfers.
+            // Supply recovery reads certified ingress status in its own loop.
             if matches!(request.funding, SelectedFunding::Supply { .. }) {
                 unresolved_supply += 1;
-                warn!(intent_id = %entry.intent_id, "[recovery] supply-funded entry stays open for ingress reconciliation");
                 continue;
             }
             match self.search(entry, &request).await {
