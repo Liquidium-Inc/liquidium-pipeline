@@ -115,6 +115,8 @@ fn check_intent_conflicts(conn: &mut SqliteConnection, request: &ExecutorRequest
     }
 
     let uses_supply = matches!(request.funding, SelectedFunding::Supply { .. });
+    // Checks both funding modes for a new supply request. A new wallet request checks only
+    // unresolved supply intents, which have a saved ingress row.
     let unresolved = diesel::sql_query(
         "SELECT saved.intent_id, saved.request_json FROM liquidation_intents AS saved \
          LEFT JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = saved.intent_id \
@@ -127,6 +129,8 @@ fn check_intent_conflicts(conn: &mut SqliteConnection, request: &ExecutorRequest
     for saved in unresolved {
         let previous: ExecutorRequest = serde_json::from_str(&saved.request_json)
             .with_context(|| format!("decode unresolved liquidation intent {}", saved.intent_id))?;
+
+        // Blocks a second attempt on the same borrower and debt pool across funding modes.
         if previous.liquidation.borrower == request.liquidation.borrower
             && previous.liquidation.debt_pool_id == request.liquidation.debt_pool_id
         {
@@ -135,6 +139,8 @@ fn check_intent_conflicts(conn: &mut SqliteConnection, request: &ExecutorRequest
             }
             .into());
         }
+
+        // Holds further supply debits from the same profile until the first request is resolved.
         if let SelectedFunding::Supply { profile } = request.funding
             && previous.funding == request.funding
         {
