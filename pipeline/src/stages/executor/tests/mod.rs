@@ -15,7 +15,7 @@ use liquidium_pipeline_core::types::protocol_types::{
 
 use crate::{
     approval_state::ApprovalState, liquidation::funding_policy::FundingConfig, persistance::MockLiquidationIntentStore,
-    stage::PipelineStage, swappers::model::SwapRequest,
+    stage::PipelineStage, swappers::model::SwapRequest, watchdog::WatchdogEvent,
 };
 
 fn p(text: &str) -> Principal {
