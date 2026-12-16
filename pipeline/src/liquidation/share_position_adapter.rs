@@ -6,7 +6,7 @@ use candid::{Decode, Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerHistoryBackend, LedgerTransfer};
 use liquidium_pipeline_connectors::pipeline_agent::{PipelineAgent, UpdateFailure};
-use liquidium_pipeline_core::ray_math::RAY;
+use liquidium_pipeline_core::ray_math::{RAY, WadRayMath};
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use liquidium_pipeline_core::types::protocol_types::{
     IcpCallerAuth, LendingOutflow, LendingPositionView, LendingSignature, LendingWithdrawRequest, ProtocolError,
@@ -77,6 +77,16 @@ impl SharePosition {
                 index.clone()
             }
         })
+    }
+    /// Values the seized shares after Lending rounds them down, before token-transfer fees.
+    pub(crate) fn rounded_collateral(&self, native: &Nat) -> Option<Nat> {
+        let index = self.normalized_lending_index()?;
+        let shares = if native >= &self.shares.ray_mul(&index) {
+            self.shares.clone()
+        } else {
+            (native.clone() * RAY / index.clone()).min(self.shares.clone())
+        };
+        Some(shares * index / RAY)
     }
 }
 
