@@ -4,8 +4,11 @@ use liquidium_pipeline_connectors::{
 };
 use liquidium_pipeline_core::types::{lending_bindings::ProtocolError, protocol_types::LiquidationStatus};
 
-use super::supply_authorization::{SupplyAuthorizationError, prepare_supply_authorization};
-use super::{ExecutionReceipt, ExecutionStatus};
+use super::{
+    ExecutionReceipt, ExecutionStatus,
+    execution_error::{AcceptedHandoffError, ExecutionError, journal_failure_suffix},
+    supply_authorization::{SupplyAuthorizationError, prepare_supply_authorization},
+};
 use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
     persistance::{LiquidationIntentConflict, LiquidationIntentStore},
@@ -22,20 +25,32 @@ pub(super) enum SupplySubmissionError {
     Held(#[from] LiquidationIntentConflict),
     #[error("could not save supply intent {intent_id}: {source}")]
     SaveIntent { intent_id: String, source: anyhow::Error },
-    #[error("supply intent {intent_id} was rejected: {reason}")]
+    #[error(
+        "supply intent {intent_id} was rejected: {reason}{}",
+        journal_failure_suffix("update liquidation journal", .journal_error.as_ref())
+    )]
     Rejected {
         intent_id: String,
         reason: SupplyRejection,
+        #[source]
         journal_error: Option<anyhow::Error>,
     },
-    #[error("supply intent {intent_id} needs reconciliation: {reason}")]
+    #[error(
+        "supply intent {intent_id} needs reconciliation: {reason}{}",
+        journal_failure_suffix("update liquidation journal", .journal_error.as_ref())
+    )]
     Ambiguous {
         intent_id: String,
         reason: String,
+        #[source]
         journal_error: Option<anyhow::Error>,
     },
-    #[error("accepted supply intent {intent_id} needs reconciliation: {reason}")]
-    AcceptedHandoffFailed { intent_id: String, reason: String },
+    #[error(
+        "accepted supply intent {intent_id} needs reconciliation: {handoff}",
+        intent_id = .0.intent_id,
+        handoff = .0
+    )]
+    AcceptedHandoffFailed(#[from] AcceptedHandoffError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,23 +66,20 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
     pub(super) async fn execute_supply_liquidation(
         &self,
         request: ExecutorRequest,
-    ) -> Result<ExecutionReceipt, String> {
+    ) -> Result<ExecutionReceipt, ExecutionError> {
         let error = match self.submit_supply_liquidation(&request).await {
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
         match &error {
             SupplySubmissionError::Rejected {
-                journal_error: Some(source),
-                ..
+                journal_error: Some(_), ..
             }
             | SupplySubmissionError::Ambiguous {
-                journal_error: Some(source),
-                ..
-            } => Err(format!("{error}; could not update liquidation journal: {source}")),
-            SupplySubmissionError::SaveIntent { .. } | SupplySubmissionError::AcceptedHandoffFailed { .. } => {
-                Err(error.to_string())
+                journal_error: Some(_), ..
             }
+            | SupplySubmissionError::SaveIntent { .. }
+            | SupplySubmissionError::AcceptedHandoffFailed(_) => Err(error.into()),
             SupplySubmissionError::Ambiguous {
                 journal_error: None, ..
             } => Ok(ExecutionReceipt {
@@ -150,12 +162,8 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         result.liquidation.supply_funding = Some(result.funding);
         let liquidation_id = result.liquidation.id.to_string();
         let receipt = ExecutionReceipt::from_result(request.clone(), result.liquidation);
-        if let Err(reason) = self
-            .persist_accepted_receipt(&intent_id, &liquidation_id, &receipt)
-            .await
-        {
-            return Err(SupplySubmissionError::AcceptedHandoffFailed { intent_id, reason });
-        }
+        self.persist_accepted_receipt(&intent_id, &liquidation_id, &receipt)
+            .await?;
         Ok(receipt)
     }
 

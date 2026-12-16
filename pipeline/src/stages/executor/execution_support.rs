@@ -5,7 +5,10 @@ use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, ProtocolError, TransferStatus};
 use tracing::{debug, info, warn};
 
-use super::{ExecutionReceipt, ExecutionStatus};
+use super::{
+    ExecutionReceipt, ExecutionStatus,
+    execution_error::{AcceptedHandoffError, ExecutionError},
+};
 use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
     liquidation::{
@@ -55,7 +58,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         request: ExecutorRequest,
         error: String,
         summary: &str,
-    ) -> Result<ExecutionReceipt, String> {
+    ) -> Result<ExecutionReceipt, ExecutionError> {
         warn!("Liquidation call failed {error}");
         // The lost reply held the liquidation id, so nothing can finalize the call.
         self.alert_unrecorded(
@@ -69,7 +72,10 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         self.intents
             .mark_ambiguous(intent_id, &error, None)
             .await
-            .map_err(|store_error| format!("failed to mark liquidation intent {intent_id} ambiguous: {store_error}"))?;
+            .map_err(|source| ExecutionError::RecordWalletAmbiguity {
+                intent_id: intent_id.to_owned(),
+                source,
+            })?;
         Ok(ExecutionReceipt {
             request,
             liquidation_result: None,
@@ -85,7 +91,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         request: ExecutorRequest,
         refusal: ProtocolError,
         summary: &str,
-    ) -> Result<ExecutionReceipt, String> {
+    ) -> Result<ExecutionReceipt, ExecutionError> {
         warn!("[executor] liquidate_with_slippage rejected by canister | {summary} | err={refusal:?}");
         let error = format!("{:?}", refusal);
         let share_receiver = request.liquidation.collateral_share_receiver;
@@ -104,7 +110,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         request: ExecutorRequest,
         liquidation: LiquidationResult,
         summary: &str,
-    ) -> Result<ExecutionReceipt, String> {
+    ) -> Result<ExecutionReceipt, ExecutionError> {
         let liquidation_id = liquidation.id.to_string();
         let share_receiver = request.liquidation.collateral_share_receiver;
         // A missing change must not stop the receipt: the WAL is the only handoff to the finalizer (audit L04).
@@ -184,8 +190,8 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         warn!("[executor] share profile check got no answer; share requests wait | {summary} | err={error}");
     }
 
-    /// Checks the share profile again after a check that got no answer.
-    /// A pass lets share requests go on, and a confirmed setup error stops share submissions until a restart.
+    /// Rechecks the wallet's link to the share profile after an unanswered lookup.
+    /// Clears the hold on a match and stops share submissions on a confirmed profile error.
     pub(super) async fn recheck_unverified_profile(&self, requests: &[ExecutorRequest]) {
         if self.share_submissions_stopped() || !self.share_profile_unverified() {
             return;
@@ -262,19 +268,25 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         liquidation_id: Option<String>,
         receipt: ExecutionReceipt,
         error: &str,
-    ) -> Result<ExecutionReceipt, String> {
+    ) -> Result<ExecutionReceipt, ExecutionError> {
         self.intents
             .mark_failed(intent_id, liquidation_id, Some(receipt.clone()), error)
             .await
-            .map_err(|store_error| format!("failed to mark liquidation intent {intent_id} failed: {store_error}"))?;
+            .map_err(|source| ExecutionError::RecordWalletFailure {
+                intent_id: intent_id.to_owned(),
+                source,
+            })?;
         Ok(receipt)
     }
 
     /// Logs a liquidation whose change or refund has not landed yet (audit L04).
     /// The pool retries a temporary failure for about nine hours, and only a
     /// pool admin can recover a payment that never lands, so the bot only reports it.
-    pub(super) async fn report_unpaid_change_or_refund(&self, liquidation: &LiquidationResult) {
-        if matches!(liquidation.change_tx.status, TransferStatus::Success) {
+    pub(super) async fn report_unpaid_change_or_refund(&self, receipt: &ExecutionReceipt) {
+        let Some(liquidation) = receipt.liquidation_result.as_ref() else {
+            return;
+        };
+        if wallet_change_settled(receipt.request.funding, &liquidation.change_tx.status) {
             return;
         }
         // The pool keeps this record until it owes nothing. A failed deposit
@@ -301,55 +313,67 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         intent_id: &str,
         liquidation_id: &str,
         receipt: &ExecutionReceipt,
-    ) -> Result<(), String> {
+    ) -> Result<(), AcceptedHandoffError> {
         // The chain has already moved funds. Retry only the atomic local write,
         // never the liquidation call. Keep retries bounded within the cycle timeout.
-        let mut last_error = String::new();
-        for attempt in 0..3 {
-            match self.intents.mark_accepted(intent_id, liquidation_id, receipt).await {
+        let mut remaining_retries = 2;
+        let source = loop {
+            let source = match self.intents.mark_accepted(intent_id, liquidation_id, receipt).await {
                 Ok(()) => return Ok(()),
-                Err(error) => last_error = error.to_string(),
+                Err(source) => source,
+            };
+            if remaining_retries == 0 {
+                break source;
             }
-            if attempt < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-        }
+            remaining_retries -= 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
 
-        let mut details = format!(
-            "liquidation {liquidation_id} succeeded on-chain but intent {intent_id} could not be accepted: {last_error}; operator reconciliation required; do not resubmit"
-        );
+        let mut error = AcceptedHandoffError {
+            intent_id: intent_id.to_owned(),
+            liquidation_id: liquidation_id.to_owned(),
+            source,
+            recovery_error: None,
+        };
         // Preserve the successful receipt separately from the failed execution-row
         // insert. Ambiguous intents are never picked up for automatic resubmission.
-        if let Err(error) = self
+        error.recovery_error = self
             .intents
-            .mark_ambiguous(intent_id, &details, Some(receipt.clone()))
+            .mark_ambiguous(intent_id, &error.to_string(), Some(receipt.clone()))
             .await
-        {
-            details.push_str(&format!("; could not persist ambiguous state: {error}"));
-        }
+            .err();
+        let details = error.to_string();
         tracing::error!(intent_id, liquidation_id, receipt = ?receipt, "{details}");
-        self.alert_unrecorded(intent_id, "persist-liquidation-result", details.clone())
+        self.alert_unrecorded(intent_id, "persist-liquidation-result", details)
             .await;
-        Err(details)
+        Err(error)
     }
 }
 
-pub(super) fn request_summary(request: &ExecutorRequest) -> String {
-    let liquidation = &request.liquidation;
-    format!(
-        "borrower={} | debt_pool={} | collateral_pool={} | debt={} | bad_debt={} | min_collateral_amount={} | collateral_payout={} | collateral_share_receiver={:?} | receiver_address={}",
-        liquidation.borrower.to_text(),
-        liquidation.debt_pool_id.to_text(),
-        liquidation.collateral_pool_id.to_text(),
-        liquidation.debt_amount,
-        liquidation.buy_bad_debt,
-        request.min_collateral_amount,
-        if liquidation.collateral_share_receiver.is_some() {
-            "shares"
-        } else {
-            "underlying"
-        },
-        liquidation.collateral_share_receiver,
-        liquidation.receiver_address,
-    )
+/// Returns the pools where the request burns or credits supply shares, in lock order.
+pub(super) fn affected_supply_pools(request: &ExecutorRequest) -> Vec<Principal> {
+    let mut pools = Vec::new();
+    if matches!(request.funding, SelectedFunding::Supply { .. }) {
+        pools.push(request.liquidation.debt_pool_id);
+    }
+    if request.liquidation.collateral_share_receiver.is_some() {
+        pools.push(request.liquidation.collateral_pool_id);
+    }
+    pools.sort_unstable();
+    pools.dedup();
+    pools
+}
+
+/// Returns the initial receipt display flag, including the default for failed liquidations.
+pub(super) fn initial_change_received(
+    funding: SelectedFunding,
+    status: &ExecutionStatus,
+    change_transfer: &TransferStatus,
+) -> bool {
+    matches!(status, ExecutionStatus::FailedLiquidation(_)) || wallet_change_settled(funding, change_transfer)
+}
+
+/// Returns true when supply funding needs no change transfer or wallet change has settled.
+pub(super) fn wallet_change_settled(funding: SelectedFunding, status: &TransferStatus) -> bool {
+    matches!(funding, SelectedFunding::Supply { .. }) || matches!(status, TransferStatus::Success)
 }
