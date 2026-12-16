@@ -1,14 +1,11 @@
 use async_trait::async_trait;
-use candid::Encode;
 
 use futures::{FutureExt, future::join_all};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, instrument};
 
 use self::execution_error::ExecutionError;
-use self::execution_support::{
-    SHARE_PROFILE_STOPPED_MESSAGE, affected_supply_pools, initial_change_received, wallet_change_settled,
-};
+use self::execution_support::{initial_change_received, wallet_change_settled};
 use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
     liquidation::{
@@ -17,16 +14,13 @@ use crate::{
         },
         funding_policy::SelectedFunding,
         share_profile_adapter::ShareProfileError,
-        supply_lock,
     },
-    persistance::{LiquidationIntentConflict, LiquidationIntentStore},
+    persistance::LiquidationIntentStore,
     stage::PipelineStage,
 };
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 
-use liquidium_pipeline_core::types::protocol_types::{
-    LiquidationResult, LiquidationStatus, ProtocolError, TransferStatus,
-};
+use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, LiquidationStatus, TransferStatus};
 
 #[path = "execution_error.rs"]
 mod execution_error;
@@ -39,6 +33,9 @@ mod supply_authorization;
 
 #[path = "supply_submission.rs"]
 mod supply_submission;
+
+#[path = "wallet_submission.rs"]
+mod wallet_submission;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExecutionStatus {
@@ -171,7 +168,7 @@ impl<'a, A: PipelineAgent, D: LiquidationIntentStore> PipelineStage<'a, Vec<Exec
 }
 
 impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
-    /// Dispatches to the selected funding path and coordinates wallet share payouts with supply operations.
+    /// Dispatches to the selected funding path.
     async fn execute_request(
         &self,
         request: ExecutorRequest,
@@ -179,82 +176,12 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
     ) -> Result<ExecutionReceipt, ExecutionError> {
         let summary = request.to_string();
         info!(funding = ?request.funding, "[executor] ⚡ liquidation req | {summary}");
-        if matches!(request.funding, SelectedFunding::Supply { .. }) {
-            return self.execute_supply_liquidation(request).await;
-        }
-        // Waits for the shared recheck if a wallet-funded share payout's profile was left unverified.
-        if request.liquidation.collateral_share_receiver.is_some() {
-            profile_recheck.await;
-        }
-        let pools = affected_supply_pools(&request);
-        let mut supply_guards = Vec::with_capacity(pools.len());
-        for &pool in &pools {
-            let guard = supply_lock::acquire(pool).await;
-            let manual_supply_busy = self
-                .intents
-                .manual_supply_busy(pool)
-                .await
-                .map_err(|source| ExecutionError::CheckManualSupply { pool, source })?;
-            if manual_supply_busy {
-                return Ok(Self::no_repayment_receipt(
-                    request,
-                    format!("pool {pool} has a manual supply operation in progress"),
-                ));
-            }
-            supply_guards.push(guard);
-        }
-        self.execute_wallet_liquidation(request, &summary).await
-    }
-
-    /// Saves the wallet intent, submits the wallet-funded update, and records the outcome.
-    async fn execute_wallet_liquidation(
-        &self,
-        request: ExecutorRequest,
-        summary: &str,
-    ) -> Result<ExecutionReceipt, ExecutionError> {
-        let args = Encode!(&request.liquidation, &request.min_collateral_amount)?;
-
-        // Holds share payouts before journaling if the profile is unverified or share submissions have stopped.
-        if let Some(reason) = self.share_request_hold(&request) {
-            return Ok(Self::no_repayment_receipt(request, reason));
-        }
-        let intent_id = uuid::Uuid::new_v4().to_string();
-        if let Err(source) = self.intents.create_submitting(&intent_id, &request).await {
-            if let Some(conflict) = source.downcast_ref::<LiquidationIntentConflict>() {
-                return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
-            }
-            if let Some(conflict) = source.downcast_ref::<crate::persistance::supply_reservations::SupplyJournalBlock>()
-            {
-                return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
-            }
-            return Err(ExecutionError::SaveWalletIntent { intent_id, source });
-        }
-        // Closes the saved intent if another request stopped share submissions during the journal write.
-        if request.liquidation.collateral_share_receiver.is_some() && self.share_submissions_stopped() {
-            let receipt = Self::no_repayment_receipt(request, SHARE_PROFILE_STOPPED_MESSAGE.to_string());
-            return self
-                .save_failed(&intent_id, None, receipt, SHARE_PROFILE_STOPPED_MESSAGE)
-                .await;
-        }
-
-        let reply = self
-            .agent
-            .call_update::<Result<LiquidationResult, ProtocolError>>(
-                &self.lending_canister,
-                "liquidate_with_slippage",
-                args,
-            )
-            .await;
-        match reply {
-            // No answer: the call may have run on chain.
-            Err(error) => self.on_unanswered_call(&intent_id, request, error, summary).await,
-            // The canister refused the call before it moved funds.
-            Ok(Err(refusal)) => self.on_refused_call(&intent_id, request, refusal, summary).await,
-            // The canister ran the call and returned its result.
-            Ok(Ok(liquidation)) => {
-                self.on_liquidation_result(&intent_id, request, liquidation, summary)
+        match request.funding {
+            SelectedFunding::Wallet => {
+                self.execute_wallet_liquidation(request, &summary, profile_recheck)
                     .await
             }
+            SelectedFunding::Supply { .. } => self.execute_supply_liquidation(request).await,
         }
     }
 }
