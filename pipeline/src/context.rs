@@ -508,7 +508,7 @@ mod tests {
         let evm_test_private_key = std::env::var("EVM_TEST_PRIVATE_KEY").unwrap_or_default();
 
         Arc::new(Config {
-            liquidation_funding: FundingConfig::parse(None, None, None).unwrap(),
+            liquidation_funding: FundingConfig::parse(None, None, None, None).unwrap(),
             icpswap_mnemonic: Arc::from(
                 "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             ),

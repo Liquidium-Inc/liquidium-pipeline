@@ -71,7 +71,7 @@ fn candidate() -> FundingCandidate {
 }
 
 fn config(preference: &str) -> FundingConfig {
-    FundingConfig::parse(Some(preference), None, None).unwrap()
+    FundingConfig::parse(Some(preference), None, None, None).unwrap()
 }
 
 fn supply(native: u32) -> SupplyEligibility {

@@ -5,6 +5,7 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Integer, Nullable, Text},
 };
+use ic_agent::agent::signed::SignedUpdate;
 
 use crate::{
     executors::executor::ExecutorRequest,
@@ -102,6 +103,21 @@ impl TryFrom<IntentSqlRow> for LiquidationIntentRecord {
     }
 }
 
+fn insert_submitting(conn: &mut SqliteConnection, intent_id: &str, request_json: &str) -> Result<()> {
+    let now = now_secs();
+    diesel::sql_query(
+        "INSERT INTO liquidation_intents \
+         (intent_id, status, request_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind::<Text, _>(intent_id)
+    .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+    .bind::<Text, _>(request_json)
+    .bind::<BigInt, _>(now)
+    .bind::<BigInt, _>(now)
+    .execute(conn)?;
+    Ok(())
+}
+
 #[async_trait]
 impl LiquidationIntentStore for SqliteWalStore {
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool> {
@@ -111,19 +127,46 @@ impl LiquidationIntentStore for SqliteWalStore {
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()> {
         self.ensure_writable()?;
         let request_json = serde_json::to_string(request).context("encode liquidation intent request")?;
-        let now = now_secs();
         let mut conn = self.get_conn()?;
-        diesel::sql_query(
-            "INSERT INTO liquidation_intents \
-             (intent_id, status, request_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind::<Text, _>(intent_id)
-        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
-        .bind::<Text, _>(request_json)
-        .bind::<BigInt, _>(now)
-        .bind::<BigInt, _>(now)
-        .execute(&mut conn)?;
-        Ok(())
+        insert_submitting(&mut conn, intent_id, &request_json)
+    }
+
+    async fn create_supply_submitting(
+        &self,
+        intent_id: &str,
+        request: &ExecutorRequest,
+        update: &SignedUpdate,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let request_json = serde_json::to_string(request).context("encode supply liquidation request")?;
+        let signed_update_json = serde_json::to_string(update).context("encode signed supply ingress")?;
+        let mut conn = self.get_conn()?;
+        conn.transaction::<_, anyhow::Error, _>(|conn| {
+            insert_submitting(conn, intent_id, &request_json)?;
+            diesel::sql_query(
+                "INSERT INTO liquidation_supply_ingress (intent_id, request_id, signed_update_json) VALUES (?, ?, ?)",
+            )
+            .bind::<Text, _>(intent_id)
+            .bind::<Text, _>(update.request_id.to_string())
+            .bind::<Text, _>(&signed_update_json)
+            .execute(conn)?;
+            Ok(())
+        })
+    }
+
+    async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>> {
+        #[derive(QueryableByName)]
+        struct IngressRow {
+            #[diesel(sql_type = Text)]
+            signed_update_json: String,
+        }
+        let mut conn = self.get_conn()?;
+        diesel::sql_query("SELECT signed_update_json FROM liquidation_supply_ingress WHERE intent_id = ?")
+            .bind::<Text, _>(intent_id)
+            .get_result::<IngressRow>(&mut conn)
+            .optional()?
+            .map(|row| serde_json::from_str(&row.signed_update_json).context("decode signed supply ingress"))
+            .transpose()
     }
 
     async fn mark_accepted(&self, intent_id: &str, liquidation_id: &str, receipt: &ExecutionReceipt) -> Result<()> {
@@ -323,6 +366,12 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
             updated_at BIGINT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_liquidation_intents_status ON liquidation_intents(status);
+
+        CREATE TABLE IF NOT EXISTS liquidation_supply_ingress (
+            intent_id TEXT PRIMARY KEY NOT NULL REFERENCES liquidation_intents(intent_id),
+            request_id TEXT UNIQUE NOT NULL,
+            signed_update_json TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS daemon_control_state (
             singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
