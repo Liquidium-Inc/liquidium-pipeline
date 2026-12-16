@@ -1,8 +1,8 @@
 use liquidium_pipeline_connectors::{
-    lending::{decode_supply_liquidation, sign_supply_liquidation},
+    lending::{accepted_supply_liquidation, decode_supply_liquidation, sign_supply_liquidation},
     pipeline_agent::PipelineAgent,
 };
-use liquidium_pipeline_core::types::{lending_bindings::ProtocolError, protocol_types::LiquidationStatus};
+use liquidium_pipeline_core::types::lending_bindings::ProtocolError;
 
 use super::{
     ExecutionReceipt, ExecutionStatus,
@@ -131,7 +131,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             Ok(reply) => reply,
             Err(error) => return Err(self.supply_outcome_unknown(intent_id, error).await),
         };
-        let mut result = match decode_supply_liquidation(&reply) {
+        let result = match decode_supply_liquidation(&reply) {
             Ok(Ok(result)) => result,
             Ok(Err(reason)) => {
                 return Err(self
@@ -144,24 +144,16 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                     .await);
             }
         };
-        if result.funding.funding_profile != authorization.data.funding_profile
-            || result.funding.burned_supply_shares == 0u8
-            || result.liquidation.amounts.debt_repaid == 0u8
-            || result.liquidation.amounts.debt_repaid > authorization.data.liquidation.debt_amount
-            || matches!(result.liquidation.status, LiquidationStatus::FailedLiquidation(_))
-            || result
-                .liquidation
-                .supply_funding
-                .as_ref()
-                .is_some_and(|funding| funding != &result.funding)
-        {
-            return Err(self
-                .supply_outcome_unknown(intent_id, "inconsistent supply liquidation reply".into())
-                .await);
-        }
-        result.liquidation.supply_funding = Some(result.funding);
-        let liquidation_id = result.liquidation.id.to_string();
-        let receipt = ExecutionReceipt::from_result(request.clone(), result.liquidation);
+        let liquidation = match accepted_supply_liquidation(
+            result,
+            authorization.data.funding_profile,
+            &authorization.data.liquidation.debt_amount,
+        ) {
+            Ok(liquidation) => liquidation,
+            Err(error) => return Err(self.supply_outcome_unknown(intent_id, error.to_string()).await),
+        };
+        let liquidation_id = liquidation.id.to_string();
+        let receipt = ExecutionReceipt::from_result(request.clone(), liquidation);
         self.persist_accepted_receipt(&intent_id, &liquidation_id, &receipt)
             .await?;
         Ok(receipt)

@@ -319,20 +319,25 @@ impl LiquidationIntentStore for SqliteWalStore {
         });
         let receipt_json = receipt.as_ref().map(serde_json::to_string).transpose()?;
         let mut conn = self.get_conn()?;
+        // Keeps a recovered receipt on an ambiguous intent only if it agrees with any saved liquidation ID.
         let updated = diesel::sql_query(
             "UPDATE liquidation_intents SET liquidation_id = ?, receipt_json = ?, status = ?, last_error = ?, updated_at = ? \
-             WHERE intent_id = ? AND status = ?",
+             WHERE intent_id = ? AND (status = ? OR (status = ? AND ? IS NOT NULL \
+             AND (liquidation_id IS NULL OR liquidation_id = ?)))",
         )
-        .bind::<Nullable<Text>, _>(liquidation_id)
+        .bind::<Nullable<Text>, _>(liquidation_id.as_deref())
         .bind::<Nullable<Text>, _>(receipt_json)
         .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
         .bind::<Text, _>(error)
         .bind::<BigInt, _>(now_secs())
         .bind::<Text, _>(intent_id)
         .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+        .bind::<Nullable<Text>, _>(liquidation_id.as_deref())
+        .bind::<Nullable<Text>, _>(liquidation_id.as_deref())
         .execute(&mut conn)?;
         if updated != 1 {
-            anyhow::bail!("intent {intent_id} is missing or no longer submitting");
+            anyhow::bail!("intent {intent_id} cannot be marked ambiguous with this receipt");
         }
         Ok(())
     }
@@ -356,6 +361,20 @@ impl LiquidationIntentStore for SqliteWalStore {
         diesel::sql_query(
             "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
              created_at, updated_at FROM liquidation_intents WHERE status = ? ORDER BY created_at ASC",
+        )
+        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+        .load::<IntentSqlRow>(&mut conn)?
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect()
+    }
+
+    async fn list_ambiguous_supply(&self) -> Result<Vec<LiquidationIntentRecord>> {
+        let mut conn = self.get_conn()?;
+        diesel::sql_query(
+            "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
+             created_at, updated_at FROM liquidation_intents \
+             JOIN liquidation_supply_ingress USING (intent_id) WHERE status = ? ORDER BY created_at ASC",
         )
         .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
         .load::<IntentSqlRow>(&mut conn)?
