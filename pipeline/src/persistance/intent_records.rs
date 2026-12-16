@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use ic_agent::agent::signed::SignedUpdate;
 
 use crate::executors::executor::ExecutorRequest;
+use crate::liquidation::{share_position_adapter::SharePosition, supply_reservations::SupplyPositionKey};
 use crate::stages::executor::ExecutionReceipt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,6 +60,9 @@ pub struct LiquidationIntentRecord {
 pub trait LiquidationIntentStore: Send + Sync {
     /// Returns true while a manual supply operation owns this pool.
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
+    async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool>;
+    /// Saves a consensus-backed position balance while the pool lock excludes new mutations.
+    async fn reconcile_supply_ceiling(&self, key: SupplyPositionKey, position: &SharePosition) -> Result<()>;
 
     /// Saves a wallet intent unless it would replace an unresolved supply liquidation.
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()>;
@@ -68,6 +72,13 @@ pub trait LiquidationIntentStore: Send + Sync {
         intent_id: &str,
         request: &ExecutorRequest,
         update: &SignedUpdate,
+    ) -> Result<()>;
+    async fn create_reserved_supply_submitting(
+        &self,
+        intent_id: &str,
+        request: &ExecutorRequest,
+        update: &SignedUpdate,
+        position: &SharePosition,
     ) -> Result<()>;
     /// Reads the original signed request and ingress request ID for reconciliation.
     async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>>;

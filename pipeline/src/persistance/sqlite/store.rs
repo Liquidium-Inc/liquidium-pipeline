@@ -94,7 +94,7 @@ impl SqliteWalStore {
             apply_read_only_pragmas(&mut conn, self.busy_timeout_ms)
                 .with_context(|| format!("apply sqlite pragmas (mode=ro path={})", self.db_path))?;
         } else {
-            apply_pragmas(&mut conn, self.busy_timeout_ms)
+            apply_connection_pragmas(&mut conn, self.busy_timeout_ms)
                 .with_context(|| format!("apply sqlite pragmas (mode=rw path={})", self.db_path))?;
         }
         Ok(conn)
@@ -544,17 +544,21 @@ fn restart_open_attempt_counts_once(conn: &mut SqliteConnection) -> Result<()> {
 }
 
 pub fn apply_pragmas(conn: &mut SqliteConnection, busy_timeout_ms: i64) -> Result<()> {
+    // Sets database-wide pragmas at open so competing checkouts can enter their transactions.
+    conn.batch_execute("PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=FULL;")?;
+    apply_connection_pragmas(conn, busy_timeout_ms)
+}
+
+fn apply_connection_pragmas(conn: &mut SqliteConnection, busy_timeout_ms: i64) -> Result<()> {
     conn.batch_execute(&format!(
         r#"
-        PRAGMA journal_mode=DELETE;
+        PRAGMA busy_timeout={};
         PRAGMA synchronous=FULL;
         PRAGMA fullfsync=ON;
         PRAGMA temp_store=FILE;
         PRAGMA cache_size=1000;
         PRAGMA mmap_size=0;
-        PRAGMA auto_vacuum=FULL;
         PRAGMA secure_delete=ON;
-        PRAGMA busy_timeout={};
     "#,
         busy_timeout_ms
     ))?;

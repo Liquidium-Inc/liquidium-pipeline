@@ -9,7 +9,11 @@ use ic_agent::agent::signed::SignedUpdate;
 
 use crate::{
     executors::executor::ExecutorRequest,
-    liquidation::funding_policy::SelectedFunding,
+    liquidation::{
+        funding_policy::SelectedFunding,
+        share_position_adapter::SharePosition,
+        supply_reservations::SupplyPositionKey,
+    },
     persistance::{
         LiqMetaWrapper, LiquidationIntentConflict, LiquidationIntentRecord, LiquidationIntentStatus,
         LiquidationIntentStore, ResultStatus, ShareHolding, WalProfitSnapshot, now_secs,
@@ -19,7 +23,10 @@ use crate::{
 
 use crate::liquidation::collateral_payout_utils::{CollateralPayout, classify_collateral_payout};
 
-use super::sqlite::SqliteWalStore;
+use super::{
+    sqlite::SqliteWalStore,
+    supply_reservations,
+};
 use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, TransferStatus};
 
 /// Names a payout result that needs reconciliation before collateral can be spent.
@@ -104,43 +111,77 @@ impl TryFrom<IntentSqlRow> for LiquidationIntentRecord {
     }
 }
 
-/// Checks unresolved intents inside the same write transaction that saves the new intent.
-fn check_intent_conflicts(conn: &mut SqliteConnection, request: &ExecutorRequest) -> Result<()> {
+pub(super) struct OpenIntent {
+    pub id: String,
+    pub request: ExecutorRequest,
+    pub has_reservation: bool,
+}
+
+pub(super) fn open_intents(conn: &mut SqliteConnection, include_wallet: bool) -> Result<Vec<OpenIntent>> {
     #[derive(QueryableByName)]
-    struct OpenIntent {
+    struct OpenRow {
         #[diesel(sql_type = Text)]
         intent_id: String,
         #[diesel(sql_type = Text)]
         request_json: String,
+        #[diesel(sql_type = Bool)]
+        has_reservation: bool,
     }
 
-    let uses_supply = matches!(request.funding, SelectedFunding::Supply { .. });
-    let unresolved = diesel::sql_query(
-        "SELECT saved.intent_id, saved.request_json FROM liquidation_intents AS saved \
+    diesel::sql_query(
+        "SELECT saved.intent_id, saved.request_json, reservation.intent_id IS NOT NULL AS has_reservation \
+         FROM liquidation_intents AS saved \
          LEFT JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = saved.intent_id \
+         LEFT JOIN liquidation_supply_reservations AS reservation ON reservation.intent_id = saved.intent_id \
          WHERE saved.status IN (?, ?) AND (? OR ingress.intent_id IS NOT NULL)",
     )
     .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
     .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
-    .bind::<Bool, _>(uses_supply)
-    .load::<OpenIntent>(conn)?;
-    for saved in unresolved {
-        let previous: ExecutorRequest = serde_json::from_str(&saved.request_json)
-            .with_context(|| format!("decode unresolved liquidation intent {}", saved.intent_id))?;
+    .bind::<Bool, _>(include_wallet)
+    .load::<OpenRow>(conn)?
+    .into_iter()
+    .map(|row| {
+        let request = serde_json::from_str(&row.request_json)
+            .with_context(|| format!("decode unresolved liquidation intent {}", row.intent_id))?;
+        Ok(OpenIntent {
+            id: row.intent_id,
+            request,
+            has_reservation: row.has_reservation,
+        })
+    })
+    .collect()
+}
+
+/// Checks unresolved intents inside the same write transaction that saves the new intent.
+fn check_intent_conflicts(
+    conn: &mut SqliteConnection,
+    request: &ExecutorRequest,
+    reservation_position: Option<SupplyPositionKey>,
+) -> Result<()> {
+    let uses_supply = matches!(request.funding, SelectedFunding::Supply { .. });
+    for saved in open_intents(conn, uses_supply)? {
+        let previous = saved.request;
         if previous.liquidation.borrower == request.liquidation.borrower
             && previous.liquidation.debt_pool_id == request.liquidation.debt_pool_id
         {
-            return Err(LiquidationIntentConflict::Position {
-                intent_id: saved.intent_id,
-            }
-            .into());
+            return Err(LiquidationIntentConflict::Position { intent_id: saved.id }.into());
         }
         if let SelectedFunding::Supply { profile } = request.funding
             && previous.funding == request.funding
+            && (reservation_position.is_none() || !saved.has_reservation)
         {
             return Err(LiquidationIntentConflict::FundingProfile {
-                intent_id: saved.intent_id,
+                intent_id: saved.id,
                 profile,
+            }
+            .into());
+        }
+        if let Some(key) = reservation_position
+            && supply_reservations::credits_position(&previous, key)
+        {
+            return Err(supply_reservations::SupplyJournalBlock::PendingShareChange {
+                position: key,
+                intent_id: saved.id,
             }
             .into());
         }
@@ -163,10 +204,61 @@ fn insert_submitting(conn: &mut SqliteConnection, intent_id: &str, request_json:
     Ok(())
 }
 
+impl SqliteWalStore {
+    /// Saves the amount claim with the exact signed update, or rolls both back.
+    pub(crate) fn create_supply_submitting_with_reservation(
+        &self,
+        intent_id: &str,
+        request: &ExecutorRequest,
+        update: &SignedUpdate,
+        position: &SharePosition,
+    ) -> Result<()> {
+        let key = supply_reservations::validate_request(request, update)?;
+        self.save_supply_submitting(intent_id, request, update, Some((key, position)))
+    }
+
+    fn save_supply_submitting(
+        &self,
+        intent_id: &str,
+        request: &ExecutorRequest,
+        update: &SignedUpdate,
+        reservation: Option<(SupplyPositionKey, &SharePosition)>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let request_json = serde_json::to_string(request).context("encode supply liquidation request")?;
+        let signed_update_json = serde_json::to_string(update).context("encode signed supply ingress")?;
+        let mut conn = self.get_conn()?;
+        conn.immediate_transaction(|conn| {
+            check_intent_conflicts(conn, request, reservation.map(|(key, _)| key))?;
+            insert_submitting(conn, intent_id, &request_json)?;
+            if let Some((key, position)) = reservation {
+                supply_reservations::insert_claim(conn, intent_id, key, position, &request.liquidation.debt_amount)?;
+            }
+            diesel::sql_query(
+                "INSERT INTO liquidation_supply_ingress (intent_id, request_id, signed_update_json) VALUES (?, ?, ?)",
+            )
+            .bind::<Text, _>(intent_id)
+            .bind::<Text, _>(update.request_id.to_string())
+            .bind::<Text, _>(&signed_update_json)
+            .execute(conn)?;
+            Ok(())
+        })
+    }
+}
+
 #[async_trait]
 impl LiquidationIntentStore for SqliteWalStore {
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool> {
         self.supply_pool_busy(pool)
+    }
+
+    async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool> {
+        let mut conn = self.get_conn()?;
+        supply_reservations::needs_reconciliation(&mut conn, key)
+    }
+
+    async fn reconcile_supply_ceiling(&self, key: SupplyPositionKey, position: &SharePosition) -> Result<()> {
+        self.save_reconciled_supply_ceiling(key, &position.shares, true)
     }
 
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()> {
@@ -174,7 +266,7 @@ impl LiquidationIntentStore for SqliteWalStore {
         let request_json = serde_json::to_string(request).context("encode liquidation intent request")?;
         let mut conn = self.get_conn()?;
         conn.immediate_transaction(|conn| {
-            check_intent_conflicts(conn, request)?;
+            check_intent_conflicts(conn, request, None)?;
             insert_submitting(conn, intent_id, &request_json)
         })
     }
@@ -185,22 +277,17 @@ impl LiquidationIntentStore for SqliteWalStore {
         request: &ExecutorRequest,
         update: &SignedUpdate,
     ) -> Result<()> {
-        self.ensure_writable()?;
-        let request_json = serde_json::to_string(request).context("encode supply liquidation request")?;
-        let signed_update_json = serde_json::to_string(update).context("encode signed supply ingress")?;
-        let mut conn = self.get_conn()?;
-        conn.immediate_transaction(|conn| {
-            check_intent_conflicts(conn, request)?;
-            insert_submitting(conn, intent_id, &request_json)?;
-            diesel::sql_query(
-                "INSERT INTO liquidation_supply_ingress (intent_id, request_id, signed_update_json) VALUES (?, ?, ?)",
-            )
-            .bind::<Text, _>(intent_id)
-            .bind::<Text, _>(update.request_id.to_string())
-            .bind::<Text, _>(&signed_update_json)
-            .execute(conn)?;
-            Ok(())
-        })
+        self.save_supply_submitting(intent_id, request, update, None)
+    }
+
+    async fn create_reserved_supply_submitting(
+        &self,
+        intent_id: &str,
+        request: &ExecutorRequest,
+        update: &SignedUpdate,
+        position: &SharePosition,
+    ) -> Result<()> {
+        self.create_supply_submitting_with_reservation(intent_id, request, update, position)
     }
 
     async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>> {
@@ -251,7 +338,8 @@ impl LiquidationIntentStore for SqliteWalStore {
         conn.transaction::<_, anyhow::Error, _>(|conn| {
             let updated = diesel::sql_query(
                 "UPDATE liquidation_intents SET liquidation_id = ?, status = ?, receipt_json = ?, \
-                 last_error = NULL, updated_at = ? WHERE intent_id = ? AND status IN (?, ?)",
+             last_error = NULL, updated_at = ? WHERE intent_id = ? AND status IN (?, ?) \
+             AND (liquidation_id IS NULL OR liquidation_id = ?)",
             )
             .bind::<Text, _>(liquidation_id)
             .bind::<Integer, _>(LiquidationIntentStatus::Accepted as i32)
@@ -260,10 +348,12 @@ impl LiquidationIntentStore for SqliteWalStore {
             .bind::<Text, _>(intent_id)
             .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
             .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+            .bind::<Text, _>(liquidation_id)
             .execute(conn)?;
             if updated != 1 {
                 anyhow::bail!("intent {intent_id} is missing or already closed");
             }
+            supply_reservations::apply_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
             diesel::sql_query(
                 "INSERT INTO liquidation_results (liq_id, status, created_at, updated_at, meta_json, last_error) \
                  SELECT ?, ?, created_at, ?, ?, ? FROM liquidation_intents WHERE intent_id = ?",
@@ -302,10 +392,14 @@ impl LiquidationIntentStore for SqliteWalStore {
             .map(serde_json::to_string)
             .transpose()
             .context("encode failed liquidation receipt")?;
+        let no_acceptance = liquidation_id.is_none() && receipt_json.is_none();
         let mut conn = self.get_conn()?;
         let updated = diesel::sql_query(
             "UPDATE liquidation_intents SET liquidation_id = ?, status = ?, receipt_json = ?, \
-             last_error = ?, updated_at = ? WHERE intent_id = ? AND status IN (?, ?)",
+             last_error = ?, updated_at = ? WHERE intent_id = ? AND status IN (?, ?) \
+             AND ((liquidation_id IS NULL AND receipt_json IS NULL AND ?) OR NOT EXISTS ( \
+                 SELECT 1 FROM liquidation_supply_reservations AS reservation \
+                 WHERE reservation.intent_id = liquidation_intents.intent_id))",
         )
         .bind::<Nullable<Text>, _>(liquidation_id)
         .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
@@ -315,6 +409,7 @@ impl LiquidationIntentStore for SqliteWalStore {
         .bind::<Text, _>(intent_id)
         .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
         .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+        .bind::<Bool, _>(no_acceptance)
         .execute(&mut conn)?;
         if updated != 1 {
             anyhow::bail!("intent {intent_id} is missing or already closed");
@@ -450,11 +545,16 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
         VALUES (1, 0, CAST(strftime('%s','now') AS INTEGER));
         "#,
     )?;
+    supply_reservations::initialize_schema(conn)?;
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+#[path = "liquidation_intake/tests/supply_reservations.rs"]
+mod reservation_tests;
+
+#[cfg(test)]
+pub(in crate::persistance) mod tests {
     use candid::{Nat, Principal};
     use liquidium_pipeline_core::{
         tokens::chain_token::ChainToken,
@@ -476,7 +576,7 @@ mod tests {
         Principal::from_text(text).expect("valid principal")
     }
 
-    fn request() -> ExecutorRequest {
+    pub(super) fn request() -> ExecutorRequest {
         let token = ChainToken::Icp {
             ledger: principal("ryjl3-tyaaa-aaaaa-aaaba-cai"),
             symbol: "ICP".to_string(),
@@ -506,7 +606,7 @@ mod tests {
         }
     }
 
-    fn receipt(id: u128) -> ExecutionReceipt {
+    pub(in crate::persistance) fn receipt(id: u128) -> ExecutionReceipt {
         ExecutionReceipt {
             request: request(),
             liquidation_result: Some(LiquidationResult {

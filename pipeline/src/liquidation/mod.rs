@@ -13,7 +13,6 @@ pub mod share_position_adapter;
 pub mod share_profile_adapter;
 pub mod supply_adapter;
 pub mod supply_lock;
-#[allow(dead_code, reason = "The reservation journal is introduced in the next PR.")]
 #[path = "supply_reservations/supply_reservations.rs"]
 pub(crate) mod supply_reservations;
 pub mod supply_service;
