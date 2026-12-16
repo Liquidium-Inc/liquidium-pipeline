@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use candid::Encode;
 use diesel::{Connection, SqliteConnection, connection::SimpleConnection, prelude::*, sql_types::Text};
 use ic_agent::agent::signed::SignedUpdate;

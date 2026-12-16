@@ -2,6 +2,8 @@ use super::*;
 
 use std::{sync::atomic::AtomicUsize, time::Duration};
 
+use crate::liquidation::share_profile_adapter::liquidation_profile_error;
+
 use candid::CandidType;
 use serde::de::DeserializeOwned;
 
