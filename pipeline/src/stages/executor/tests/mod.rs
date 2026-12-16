@@ -14,8 +14,8 @@ use liquidium_pipeline_core::types::protocol_types::{
 };
 
 use crate::{
-    approval_state::ApprovalState, persistance::MockLiquidationIntentStore, stage::PipelineStage,
-    swappers::model::SwapRequest,
+    approval_state::ApprovalState, liquidation::funding_policy::FundingConfig, persistance::MockLiquidationIntentStore,
+    stage::PipelineStage, swappers::model::SwapRequest,
 };
 
 fn p(text: &str) -> Principal {
@@ -109,6 +109,7 @@ fn test_executor<A: PipelineAgent>(
         lending_canister(),
         Arc::new(intents),
         Arc::new(ApprovalState::new()),
+        FundingConfig::parse(None, None, None, None).unwrap(),
     )
 }
 

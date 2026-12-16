@@ -17,8 +17,9 @@ use crate::{
         funding_policy::SelectedFunding,
         lending_queries::get_liquidation_inflow,
         share_profile_adapter::{ShareProfileError, liquidation_profile_error, verify_share_profile},
+        supply_lock,
     },
-    persistance::LiquidationIntentStore,
+    persistance::{LiquidationIntentConflict, LiquidationIntentStore},
     stage::PipelineStage,
     watchdog::WatchdogEvent,
 };
@@ -33,11 +34,9 @@ const SHARE_PROFILE_RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const SHARE_PROFILE_STOPPED_MESSAGE: &str =
     "not submitted: share liquidations stopped after a profile error; repair the profile setup and restart";
 
-#[allow(dead_code, reason = "The durable supply submission increment connects authorization to the executor.")]
 #[path = "supply_authorization.rs"]
 mod supply_authorization;
 
-#[allow(dead_code, reason = "The strategy handoff increment connects supply submission to execution.")]
 #[path = "supply_submission.rs"]
 mod supply_submission;
 
@@ -77,8 +76,8 @@ pub struct ExecutionReceipt {
     pub request: ExecutorRequest,
     pub liquidation_result: Option<LiquidationResult>,
     pub status: ExecutionStatus,
-    /// Whether the change transfer had settled at the last read of the
-    /// liquidation. For display only; no retry or recovery reads it.
+    /// True when no wallet change is due or the last read showed it had settled.
+    /// Used for display only.
     pub change_received: bool,
 }
 
@@ -102,7 +101,8 @@ impl ExecutionReceipt {
             }
         };
         // A failed liquidation keeps the default, as before. No retry reads this flag.
-        let change_received = matches!(status, ExecutionStatus::FailedLiquidation(_))
+        let change_received = matches!(request.funding, SelectedFunding::Supply { .. })
+            || matches!(status, ExecutionStatus::FailedLiquidation(_))
             || matches!(liquidation.change_tx.status, TransferStatus::Success);
         Self {
             request,
@@ -123,7 +123,8 @@ impl ExecutionReceipt {
             fresh.amounts.collateral_received = current.amounts.collateral_received.clone();
         }
         let collateral_landed = collateral_landed(self.request.liquidation.collateral_share_receiver, &fresh);
-        let change_received = matches!(fresh.change_tx.status, TransferStatus::Success);
+        let change_received = matches!(self.request.funding, SelectedFunding::Supply { .. })
+            || matches!(fresh.change_tx.status, TransferStatus::Success);
         let mut changed = false;
         if self.change_received != change_received {
             self.change_received = change_received;
@@ -147,7 +148,7 @@ impl<'a, A: PipelineAgent, D: LiquidationIntentStore> PipelineStage<'a, Vec<Exec
 {
     #[instrument(name = "executor.process", skip_all, err, fields(request_count = executor_requests.len()))]
     async fn process(&self, executor_requests: &'a Vec<ExecutorRequest>) -> Result<Vec<ExecutionReceipt>, String> {
-        // One profile recheck serves the whole batch, and only share requests wait for it.
+        // Shares paid from wallet-funded liquidations use one shared profile recheck.
         let profile_recheck = self.recheck_unverified_profile(executor_requests).shared();
         debug!("Executing request {:?}", executor_requests);
         // Every request runs at the same time as the others.
@@ -167,6 +168,7 @@ impl<'a, A: PipelineAgent, D: LiquidationIntentStore> PipelineStage<'a, Vec<Exec
         // The batch end reports change or refunds that the pool has not paid yet.
         for liquidation in liquidations
             .iter()
+            .filter(|receipt| matches!(receipt.request.funding, SelectedFunding::Wallet))
             .filter_map(|receipt| receipt.liquidation_result.as_ref())
         {
             self.report_unpaid_change_or_refund(liquidation).await;
@@ -177,53 +179,74 @@ impl<'a, A: PipelineAgent, D: LiquidationIntentStore> PipelineStage<'a, Vec<Exec
 }
 
 impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
-    /// Runs one liquidation request: holds or submits it, then saves the outcome on its intent.
-    /// Returns the receipt, or an error when the local journal cannot record what happened.
+    /// Locks the affected supply pools and dispatches to the selected funding path.
     async fn execute_request(
         &self,
         request: ExecutorRequest,
         profile_recheck: impl Future<Output = ()>,
     ) -> Result<ExecutionReceipt, String> {
-        // Holds supply requests until their submission path is connected.
-        if matches!(request.funding, SelectedFunding::Supply { .. }) {
-            return Ok(Self::not_submitted(
-                request,
-                "not submitted: supply funding is not connected yet".into(),
-            ));
-        }
-        // Only a share request depends on the profile, so only it waits for the recheck.
-        if request.liquidation.collateral_share_receiver.is_some() {
+        // Waits for the shared recheck if a wallet-funded share payout's profile was left unverified.
+        // Supply-funded requests verify their linked profile during authorization.
+        if matches!(request.funding, SelectedFunding::Wallet) && request.liquidation.collateral_share_receiver.is_some()
+        {
             profile_recheck.await;
         }
-        let _supply_guard = if request.liquidation.collateral_share_receiver.is_some() {
-            let guard = crate::liquidation::supply_lock::acquire(request.liquidation.collateral_pool_id).await;
-            if self
+        let mut pools = Vec::new();
+        if matches!(request.funding, SelectedFunding::Supply { .. }) {
+            pools.push(request.liquidation.debt_pool_id);
+        }
+        if request.liquidation.collateral_share_receiver.is_some() {
+            pools.push(request.liquidation.collateral_pool_id);
+        }
+        // Acquires each pool lock once in principal order.
+        pools.sort_unstable();
+        pools.dedup();
+        let mut supply_guards = Vec::with_capacity(pools.len());
+        for pool in pools {
+            let guard = supply_lock::acquire(pool).await;
+            let manual_supply_busy = self
                 .intents
-                .manual_supply_busy(request.liquidation.collateral_pool_id)
+                .manual_supply_busy(pool)
                 .await
-                .map_err(|e| e.to_string())?
-            {
-                return Ok(Self::not_submitted(
+                .map_err(|error| error.to_string())?;
+            if manual_supply_busy {
+                return Ok(Self::no_repayment_receipt(
                     request,
-                    "pool has a manual supply operation in progress".into(),
+                    format!("pool {pool} has a manual supply operation in progress"),
                 ));
             }
-            Some(guard)
-        } else {
-            None
-        };
-        let summary = request_summary(&request);
-        info!("[executor] ⚡ liquidation req | {summary}");
-        let args = Encode!(&request.liquidation, &request.min_collateral_amount).map_err(|e| e.to_string())?;
-
-        // A held share request makes no call, so it writes no intent and a long outage cannot fill the table.
-        if let Some(reason) = self.share_request_hold(&request) {
-            return Ok(Self::not_submitted(request, reason));
+            supply_guards.push(guard);
         }
-        let intent_id = self.open_intent(&request).await?;
-        // Another request of the batch can find a profile error while this intent is saved.
+        let summary = request_summary(&request);
+        info!(funding = ?request.funding, "[executor] ⚡ liquidation req | {summary}");
+        match request.funding {
+            SelectedFunding::Wallet => self.execute_wallet_liquidation(request, &summary).await,
+            SelectedFunding::Supply { .. } => self.execute_supply_liquidation(request).await,
+        }
+    }
+
+    /// Saves the wallet intent, submits the wallet-funded update, and records the outcome.
+    async fn execute_wallet_liquidation(
+        &self,
+        request: ExecutorRequest,
+        summary: &str,
+    ) -> Result<ExecutionReceipt, String> {
+        let args = Encode!(&request.liquidation, &request.min_collateral_amount).map_err(|error| error.to_string())?;
+
+        // Holds share payouts before journaling if the profile is unverified or share submissions have stopped.
+        if let Some(reason) = self.share_request_hold(&request) {
+            return Ok(Self::no_repayment_receipt(request, reason));
+        }
+        let intent_id = uuid::Uuid::new_v4().to_string();
+        if let Err(source) = self.intents.create_submitting(&intent_id, &request).await {
+            if let Some(conflict) = source.downcast_ref::<LiquidationIntentConflict>() {
+                return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
+            }
+            return Err(format!("failed to persist liquidation intent {intent_id}: {source}"));
+        }
+        // Closes the saved intent if another request stopped share submissions during the journal write.
         if request.liquidation.collateral_share_receiver.is_some() && self.share_submissions_stopped() {
-            let receipt = Self::not_submitted(request, SHARE_PROFILE_STOPPED_MESSAGE.to_string());
+            let receipt = Self::no_repayment_receipt(request, SHARE_PROFILE_STOPPED_MESSAGE.to_string());
             return self
                 .save_failed(&intent_id, None, receipt, SHARE_PROFILE_STOPPED_MESSAGE)
                 .await;
@@ -239,12 +262,12 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             .await;
         match reply {
             // No answer: the call may have run on chain.
-            Err(error) => self.on_unanswered_call(&intent_id, request, error, &summary).await,
+            Err(error) => self.on_unanswered_call(&intent_id, request, error, summary).await,
             // The canister refused the call before it moved funds.
-            Ok(Err(refusal)) => self.on_refused_call(&intent_id, request, refusal, &summary).await,
+            Ok(Err(refusal)) => self.on_refused_call(&intent_id, request, refusal, summary).await,
             // The canister ran the call and returned its result.
             Ok(Ok(liquidation)) => {
-                self.on_liquidation_result(&intent_id, request, liquidation, &summary)
+                self.on_liquidation_result(&intent_id, request, liquidation, summary)
                     .await
             }
         }
@@ -265,25 +288,14 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         None
     }
 
-    /// Returns the receipt of a request that made no canister call.
-    fn not_submitted(request: ExecutorRequest, reason: String) -> ExecutionReceipt {
+    /// Returns the receipt of a held or rejected request with no repayment.
+    fn no_repayment_receipt(request: ExecutorRequest, reason: String) -> ExecutionReceipt {
         ExecutionReceipt {
             request,
             liquidation_result: None,
             status: ExecutionStatus::FailedLiquidation(reason),
             change_received: true,
         }
-    }
-
-    /// Saves a new intent before the call, so a crash or a lost reply leaves a record of it.
-    async fn open_intent(&self, request: &ExecutorRequest) -> Result<String, String> {
-        // Every call gets a new intent, also for a borrower whose last call lost its answer (audit L02).
-        let intent_id = uuid::Uuid::new_v4().to_string();
-        self.intents
-            .create_submitting(&intent_id, request)
-            .await
-            .map_err(|error| format!("failed to persist liquidation intent {intent_id}: {error}"))?;
-        Ok(intent_id)
     }
 
     /// Records a call that got no answer as ambiguous, and alerts an operator.
@@ -327,7 +339,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         warn!("[executor] liquidate_with_slippage rejected by canister | {summary} | err={refusal:?}");
         let error = format!("{:?}", refusal);
         let share_receiver = request.liquidation.collateral_share_receiver;
-        let mut receipt = Self::not_submitted(request, error.clone());
+        let mut receipt = Self::no_repayment_receipt(request, error.clone());
         // The typed refusal says whether the profile setup is the cause.
         if let Some(profile_error) = liquidation_profile_error(share_receiver, &refusal) {
             self.stop_for_profile_error(&mut receipt, profile_error, summary).await;
