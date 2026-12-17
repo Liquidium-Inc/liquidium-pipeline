@@ -312,8 +312,8 @@ recovery after cancellation. A separate strategy case plans and executes all fou
 CI runs the default suite on pull requests targeting `main` and on pushes to `main`.
 Only pull requests targeting `main` run the parallel job for the 2,000-row backlog
 and 10,000-request tests with seed 117.
-The **Liquidation soak** workflow runs 100,000 requests nightly at 03:17 UTC. To replay a
-run, choose **Run workflow** in GitHub Actions and enter the seed printed in the log.
+The 100,000-request soak runs only on demand. In GitHub Actions, select **Liquidation soak**
+and choose **Run workflow**. To replay a previous run, enter the seed from its log.
 
 Run the larger workloads individually. Set `LIQ_STRESS_SEED` to replay the same requests,
 reply order and simulated failures. The local default is 117.
