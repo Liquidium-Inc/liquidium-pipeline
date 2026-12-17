@@ -178,13 +178,9 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             }) => self.check_payout(entry, outflow_id, amount, after_index, at).await,
             Some(OpenWithdraw::Submitting {
                 amount,
-                shares_before,
                 expiry_timestamp,
                 ..
-            }) => {
-                self.resolve_unknown_withdraw(entry, amount, shares_before, expiry_timestamp)
-                    .await
-            }
+            }) => self.review_unknown_withdraw(entry, amount, expiry_timestamp).await,
             None if pools.busy.contains(&pool) => Ok(()),
             None => {
                 // Leaves new withdrawals waiting while an unresolved liquidation can change the share count.

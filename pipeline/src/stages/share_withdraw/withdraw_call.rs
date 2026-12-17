@@ -149,7 +149,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 entry.holding.open = None;
                 self.park(entry, "withdraw", note).await
             }
-            // The saved intent stays, and the next tick reads the share count to decide.
+            // Keeps the saved intent until the withdrawal can be reconciled.
             AfterFailure::Unknown => {
                 warn!(liq_id = %entry.row.id, "[shares] withdraw outcome unknown: {failure:?}");
                 Ok(())
