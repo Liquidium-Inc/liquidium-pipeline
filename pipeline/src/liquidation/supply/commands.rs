@@ -126,6 +126,7 @@ impl SupplyOperations {
                     .deposit_subaccount(profile, operation.request.pool)
                     .await
                     .map_err(SupplyError::Unavailable)?;
+                operation.restart_review();
                 SupplyPhase::Crediting {
                     profile,
                     transfer: receipt,
