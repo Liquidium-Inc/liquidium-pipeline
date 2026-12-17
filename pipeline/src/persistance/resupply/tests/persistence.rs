@@ -17,7 +17,7 @@ use crate::{
     utils::now_ts,
 };
 
-use super::super::{DebtProceeds, SqliteWalStore};
+use super::{DebtProceeds, SqliteWalStore};
 
 fn store(file: &NamedTempFile) -> SqliteWalStore {
     SqliteWalStore::new(file.path().to_str().unwrap()).unwrap()

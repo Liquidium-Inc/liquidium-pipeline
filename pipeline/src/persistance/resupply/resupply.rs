@@ -16,7 +16,7 @@ use crate::liquidation::{
 use super::{LiqMetaWrapper, ResultStatus, now_secs, sqlite::SqliteWalStore, supply_records::supply_pool_is_owned};
 
 #[cfg(test)]
-#[path = "tests/mod.rs"]
+#[path = "tests/persistence.rs"]
 mod tests;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
