@@ -28,7 +28,7 @@ impl SupplyOperations {
         let position = self.positions.confirmed_position(profile, pool, ledger).await?;
         let capacity = self
             .wal
-            .withdrawal_capacity(key, &position)
+            .withdrawal_capacity(&before, &position)
             .map_err(|error| error.to_string())?;
         let index = position
             .normalized_lending_index()
@@ -55,7 +55,7 @@ impl SupplyOperations {
         pending.withdrawal_ingress = Some(update.request_id);
         pending.phase = SupplyPhase::Withdrawing {
             profile,
-            shares_before: position.shares,
+            shares_before: Some(position.shares),
             amount,
             expiry,
             after_index,
@@ -111,7 +111,7 @@ impl SupplyOperations {
                             },
                             destination: operation.owner,
                             amount: &amount,
-                            shares_before: &shares_before,
+                            shares_before: shares_before.as_ref(),
                             token: operation.token.as_ref(),
                             expiry: Some(expiry),
                         })

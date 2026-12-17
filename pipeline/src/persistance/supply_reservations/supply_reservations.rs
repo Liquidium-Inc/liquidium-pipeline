@@ -129,14 +129,15 @@ impl SqliteWalStore {
         })
     }
 
+    /// Retries a stale position read before deciding whether the requested amount fits.
     pub(crate) fn withdrawal_capacity(
         &self,
-        key: SupplyPositionKey,
+        before: &SupplyCheckpoint,
         position: &SharePosition,
     ) -> Result<SupplyCapacity> {
         self.get_conn()?.transaction(|conn| {
             let open = open_intents(conn)?;
-            capacity(conn, key, position, &open, None)
+            capacity(conn, before.key, position, &open, Some(before))
         })
     }
 
@@ -262,6 +263,7 @@ pub(super) fn reserve_withdrawal(
     let before = before.ok_or_else(invalid)?;
     let open = open_intents(conn)?;
     let reserved = reserved_shares(conn, key, &open, Some(before))?;
+    let shares_before = shares_before.as_ref().ok_or_else(invalid)?;
     anyhow::ensure!(reserved + amount.clone() <= *shares_before, invalid());
     let id = operation.withdrawal_ingress.ok_or_else(invalid)?;
     record_attempt(conn, id, key.profile, key.pool, operation.owner, *expiry)

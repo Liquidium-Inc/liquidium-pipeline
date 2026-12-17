@@ -126,10 +126,10 @@ async fn quote(
     let config = FundingConfig::from_env()?;
     let db_path = expand_tilde(&env::var("DB_PATH").unwrap_or_else(|_| format!("{}/wal.db", config_dir())));
     let wal = if db_path.exists() {
-        Some(SqliteWalStore::new_read_only_with_busy_timeout(
-            db_path.to_str().context("DB_PATH must be UTF-8")?,
-            5_000,
-        )?)
+        let wal =
+            SqliteWalStore::new_read_only_with_busy_timeout(db_path.to_str().context("DB_PATH must be UTF-8")?, 5_000)?;
+        wal.require_funding_schema()?;
+        Some(wal)
     } else {
         None
     };

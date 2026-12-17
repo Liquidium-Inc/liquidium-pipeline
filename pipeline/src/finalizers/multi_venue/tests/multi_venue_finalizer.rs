@@ -2862,6 +2862,27 @@ mod share_row_reconcile {
         (receipt, wal)
     }
 
+    #[tokio::test]
+    async fn show_keeps_the_reason_and_amount_after_closing_a_share_payout() {
+        let amount = Nat::from(40_000u64);
+        let (receipt, wal) = parked_holding(Some(OpenWithdraw::Accepted {
+            amount: amount.clone(),
+            outflow_id: "outflow-7".into(),
+            after_index: 5,
+            at: 1,
+        }));
+        let desk = one_venue_finalizer();
+        let close = ReconcileAction::ClosePayout("combined in block 42".into());
+        desk.reconcile(&wal, &request(&receipt, close)).await.unwrap();
+        let report = desk
+            .reconcile(&wal, &request(&receipt, ReconcileAction::Show))
+            .await
+            .unwrap();
+        let shown = ChainTokenAmount::from_raw(receipt.request.collateral_asset, amount).formatted();
+        assert!(report.contains(&format!("closed payout outflow-7 of {shown}")));
+        assert!(report.contains("combined in block 42"));
+    }
+
     /// A release would send a mismatch row to a swap that fails for good. The row stays parked for both kinds.
     #[tokio::test]
     async fn a_release_of_a_payout_mismatch_row_is_refused_and_the_row_stays_parked() {

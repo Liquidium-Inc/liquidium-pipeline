@@ -97,6 +97,15 @@ async fn recover(
     agent: MockPipelineAgent,
     expiry: u64,
 ) -> Option<Result<WithdrawAccepted, WithdrawFailure>> {
+    recover_with_baseline(wal, agent, expiry, Some(&100u8.into())).await
+}
+
+async fn recover_with_baseline(
+    wal: &SqliteWalStore,
+    agent: MockPipelineAgent,
+    expiry: u64,
+    shares_before: Option<&Nat>,
+) -> Option<Result<WithdrawAccepted, WithdrawFailure>> {
     let token = ChainToken::Icp {
         ledger: Principal::from_slice(&[5]),
         symbol: "ICP".into(),
@@ -108,7 +117,7 @@ async fn recover(
         key: key(),
         destination: destination(),
         amount: &30u8.into(),
-        shares_before: &100u8.into(),
+        shares_before,
         token: Some(&token),
         expiry: Some(expiry),
     }
@@ -121,7 +130,7 @@ async fn recover(
 fn an_expired_withdrawal_stays_unresolved_without_its_own_receipt() {
     let mut op = operation(SupplyPhase::Withdrawing {
         profile: pool(),
-        shares_before: 200u8.into(),
+        shares_before: Some(200u8.into()),
         amount: Nat::from(100u64),
         expiry: 1000,
         after_index: 42,
@@ -137,7 +146,7 @@ fn an_expired_withdrawal_stays_unresolved_without_its_own_receipt() {
 fn signed_withdrawals_retry_after_expiry_until_the_review_deadline() {
     let mut op = operation(SupplyPhase::Withdrawing {
         profile: key().profile,
-        shares_before: 100u8.into(),
+        shares_before: Some(100u8.into()),
         amount: 30u8.into(),
         expiry: 1000,
         after_index: 42,
@@ -161,7 +170,7 @@ async fn certified_withdrawal_outcomes_take_precedence_before_expiry() {
         arg: candid::encode_one(reply).unwrap(),
     }));
     assert_eq!(
-        recover(&wal, accepted, u64::MAX).await,
+        recover_with_baseline(&wal, accepted, u64::MAX, None).await,
         Some(Ok(WithdrawAccepted {
             outflow_id: "paid".into(),
             amount: 30u8.into(),
@@ -314,4 +323,36 @@ async fn an_outflow_must_belong_to_this_request_alone() {
             assert_eq!(result, None);
         }
     }
+}
+
+#[tokio::test]
+async fn missing_starting_shares_allow_status_recovery_but_cannot_prove_an_unchanged_balance() {
+    let (_file, wal) = journal();
+    let mut op = operation(SupplyPhase::Withdrawing {
+        profile: pool(),
+        shares_before: None,
+        amount: 30u8.into(),
+        expiry: 1000,
+        after_index: 42,
+    });
+    op.park("check withdrawal");
+    let saved = serde_json::to_value(&op).unwrap();
+    assert!(
+        saved
+            .pointer("/phase/NeedsReview/previous/Withdrawing/shares_before")
+            .is_none()
+    );
+    let restored: SupplyOperation = serde_json::from_value(saved).unwrap();
+    let SupplyPhase::Withdrawing {
+        shares_before, expiry, ..
+    } = restored.reviewed_phase().unwrap()
+    else {
+        panic!("expected a saved withdrawal");
+    };
+    assert!(shares_before.is_none());
+    let agent = agent_with_history(quiet_history());
+    assert_eq!(
+        recover_with_baseline(&wal, agent, *expiry, shares_before.as_ref()).await,
+        None
+    );
 }

@@ -504,10 +504,16 @@ async fn manual_withdrawals_can_only_use_shares_outside_active_and_parked_holdin
             profile: liquidator(),
             pool: pool(),
         };
-        let free = fixture.wal.withdrawal_capacity(key, &position(100, 100)).unwrap();
+        let free = fixture
+            .wal
+            .withdrawal_capacity(&fixture.wal.position_checkpoint(key).unwrap(), &position(100, 100))
+            .unwrap();
         assert_eq!(free.available_shares(), &70u8);
         with_accepted_withdraw(&fixture, 10).await;
-        let free = fixture.wal.withdrawal_capacity(key, &position(70, 70)).unwrap();
+        let free = fixture
+            .wal
+            .withdrawal_capacity(&fixture.wal.position_checkpoint(key).unwrap(), &position(70, 70))
+            .unwrap();
         assert_eq!(free.available_shares(), &70u8);
     }
 }
