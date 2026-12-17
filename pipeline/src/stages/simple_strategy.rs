@@ -1029,6 +1029,10 @@ where
         Ok(result)
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::swap_case;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,7 +1468,7 @@ mod tests {
     }
 
     /// A ckUSDC debt with ICP collateral, which needs a swap. The trader and the liquidator are different accounts.
-    fn swap_case() -> (
+    pub(crate) fn swap_case() -> (
         SimpleLiquidationStrategy<MockConfigTrait, MockTokenRegistryTrait, MockCollateralServiceTrait>,
         LiquidatebleUser,
     ) {
