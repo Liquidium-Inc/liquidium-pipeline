@@ -5,7 +5,7 @@ use crate::{
         supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
         withdrawal_payout::{PayoutQuery, sweep},
     },
-    persistance::main_transfers::MainWithdrawal,
+    persistance::{OpenWithdraw, main_transfers::MainWithdrawal},
     utils::now_ts,
 };
 use liquidium_pipeline_connectors::{
@@ -54,7 +54,7 @@ fn pending_withdrawal(fixture: &Fixture, id: u8) -> SupplyOperation {
     op.phase = SupplyPhase::Withdrawing {
         profile: funding_profile(),
         amount: CREDIT.into(),
-        shares_before: fixture.chain.balance(pool(0)).into(),
+        shares_before: Some(fixture.chain.balance(pool(0)).into()),
         expiry: now_ts() as u64 + 60,
         after_index: 1,
     };
@@ -102,6 +102,7 @@ fn watcher(fixture: &Fixture, calls: Arc<AtomicUsize>, liquid: bool) -> ShareWit
 
 fn entry(transfer: LedgerTransfer) -> AccountEntry {
     AccountEntry {
+        timestamp_nanos: transfer.timestamp_nanos,
         index: transfer.index,
         transfer: Some((transfer, Some(FEE.into()))),
         created_at: None,
@@ -254,6 +255,20 @@ async fn delayed_equal_payouts_settle_manual_and_watcher_withdrawals_exactly_onc
         .await;
     let owner = fixture.chain.owner();
     let query = PayoutQuery::for_withdrawal(token(0), pool(0), owner, manual.request.id.clone(), 1, &CREDIT.into());
+    let pending = fixture
+        .wal
+        .list_by_status(ResultStatus::HeldAsShares, count)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), count);
+    let mut expected = HashMap::new();
+    for row in pending {
+        let holding = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding.unwrap();
+        let Some(OpenWithdraw::Accepted { outflow_id, .. }) = holding.open else {
+            panic!("expected an accepted withdrawal for {}", row.id);
+        };
+        assert!(expected.insert(outflow_id, row.id).is_none());
+    }
     let settle = |bad: bool| {
         let mut names = vec![manual.request.id.clone()];
         for id in 0..count {
@@ -291,14 +306,26 @@ async fn delayed_equal_payouts_settle_manual_and_watcher_withdrawals_exactly_onc
     resumed.tick().await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), count);
     assert!(fixture.wal.active_supply_operations().unwrap().is_empty());
-    assert!(
-        fixture
-            .wal
-            .list_by_status(ResultStatus::HeldAsShares, 1)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let mut queued = fixture
+        .wal
+        .list_by_status(ResultStatus::Enqueued, count + 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            let receipt = decode_receipt_wrapper(&row).unwrap().unwrap().receipt;
+            (row.id, receipt.liquidation_result.unwrap().amounts.collateral_received)
+        })
+        .collect::<HashMap<_, _>>();
+    assert_eq!(queued.len(), count + 1);
+    // Charges one extra fee unit to the earliest equal inputs, starting with the manual payout.
+    let members = count as u64 + 1;
+    for id in 0..count {
+        let row = &expected[&format!("watch-{id}")];
+        let fee = FEE / members + u64::from((id as u64 + 1) < FEE % members);
+        assert_eq!(queued.remove(row), Some((CREDIT - FEE - fee).into()), "row {row}");
+    }
+    assert_eq!(queued.into_values().next(), Some(CREDIT.into()));
     assert_eq!(fixture.supply(0), START - 2 * CREDIT);
 }
 

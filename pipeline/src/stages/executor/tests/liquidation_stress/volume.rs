@@ -131,10 +131,10 @@ async fn workload(total: usize, width: usize, window: usize) {
             assert_eq!(fixture.chain.payments(), payments);
             let counts = fixture.wal.status_counts().unwrap();
             assert_eq!(counts.values().sum::<i64>(), payments as i64);
-            assert_eq!(
-                counts.get(&ResultStatus::HeldAsShares).copied().unwrap_or_default(),
-                (held.iter().sum::<u64>() / CREDIT) as i64
-            );
+            let share_rows = (held.iter().sum::<u64>() / CREDIT) as i64;
+            let rows = |status| counts.get(&status).copied().unwrap_or_default();
+            assert_eq!(rows(ResultStatus::HeldAsShares), share_rows);
+            assert_eq!(rows(ResultStatus::Enqueued), payments as i64 - share_rows);
             for i in 0..POOLS {
                 assert_eq!(fixture.chain.balance(ledger(i)), main[i]);
                 assert_eq!(fixture.main(i).available(), main[i]);
