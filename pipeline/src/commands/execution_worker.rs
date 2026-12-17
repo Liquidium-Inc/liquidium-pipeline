@@ -578,6 +578,37 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_stage_retries_while_another_stage_keeps_running() {
+        let interval = super::EXECUTION_WORKER_POLL_INTERVAL;
+        let budget = interval * 3;
+        let (attempt, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+        let slow = tokio::spawn(super::poll_stage("slow", budget, move || {
+            attempt.send(()).unwrap();
+            std::future::pending::<Result<(), String>>()
+        }));
+        let healthy = tokio::spawn(super::poll_stage("healthy", budget, move || {
+            tick.send(()).unwrap();
+            std::future::ready(Ok::<_, String>(()))
+        }));
+
+        attempts.recv().await.unwrap();
+        tokio::time::timeout(budget, async {
+            ticks.recv().await.unwrap();
+            ticks.recv().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(attempts.try_recv().is_err());
+        tokio::time::timeout(budget + interval, attempts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        slow.abort();
+        healthy.abort();
+    }
+
     #[test]
     fn execution_runtime_runs_on_the_named_os_thread() {
         let runtime = build_execution_runtime().expect("execution runtime");

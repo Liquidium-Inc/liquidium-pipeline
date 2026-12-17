@@ -175,6 +175,7 @@ async fn load_supply_eligibility<A: PipelineAgent>(
     expected_profile: Option<Principal>,
     debt_pools: &[Principal],
 ) -> Result<SupplyEligibility, SupplyBlock> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     if caller == Principal::anonymous() {
         return Err(SupplyBlock::AnonymousCaller);
     }
@@ -198,21 +199,40 @@ async fn load_supply_eligibility<A: PipelineAgent>(
     if stats.positions.iter().any(|position| position.debt_scaled != 0u8) {
         return Err(SupplyBlock::IndebtedProfile);
     }
+    let pools = read_pool_balances(debt_pools, deadline, |pool| {
+        read_pool_funding(&account, profile, positions, reservations, pool)
+    })
+    .await;
+    Ok(SupplyEligibility {
+        profile: Ok(profile),
+        pools,
+    })
+}
+
+/// Keeps completed position reads when another pool misses the shared deadline.
+pub(super) async fn read_pool_balances<F>(
+    pools: &[Principal],
+    deadline: tokio::time::Instant,
+    read: impl Fn(Principal) -> F,
+) -> HashMap<Principal, Result<SharePosition, SupplyBlock>>
+where
+    F: Future<Output = Result<SharePosition, SupplyBlock>>,
+{
     use futures::{stream, StreamExt};
-    let pools = debt_pools.iter().copied().collect::<HashSet<_>>();
-    let account = &account;
-    let balances = stream::iter(pools)
-        .map(|pool| async move {
-            let balance = read_pool_funding(account, profile, positions, reservations, pool).await;
-            (pool, balance)
+    let pools = pools.iter().copied().collect::<HashSet<_>>();
+    stream::iter(pools)
+        .map(|pool| {
+            let position = read(pool);
+            async move {
+                let balance = tokio::time::timeout_at(deadline, position)
+                    .await
+                    .unwrap_or_else(|_| Err(SupplyBlock::Unavailable("pool position read timed out".into())));
+                (pool, balance)
+            }
         })
         .buffer_unordered(8)
         .collect()
-        .await;
-    Ok(SupplyEligibility {
-        profile: Ok(profile),
-        pools: balances,
-    })
+        .await
 }
 
 /// Reads one pool's unreserved supply and validates the shares and index needed for funding.

@@ -133,3 +133,25 @@ async fn legacy_display_positions_without_an_index_cannot_fund_rounded_supply_de
     let snapshot = read_eligibility(agent, &Reservations::default(), None, &[pool()]).await;
     assert_eq!(snapshot.pools[&pool()], Err(SupplyBlock::MissingLendingIndex));
 }
+
+#[tokio::test(start_paused = true)]
+async fn one_stalled_pool_does_not_discard_another_pools_funding() {
+    use tokio::time::{Duration, Instant};
+
+    let slow = principal(90);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let balances = super::super::eligibility::read_pool_balances(&[slow, pool()], deadline, |id| async move {
+        if id == slow {
+            std::future::pending::<()>().await;
+        }
+        Ok(SharePosition {
+            ledger: ledger(),
+            shares: 100u8.into(),
+            native: 100u8.into(),
+            lending_index: Some(RAY.into()),
+        })
+    })
+    .await;
+    assert_eq!(balances[&pool()].as_ref().unwrap().shares, 100u8);
+    assert!(matches!(balances[&slow], Err(SupplyBlock::Unavailable(_))));
+}
