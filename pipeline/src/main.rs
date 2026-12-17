@@ -684,7 +684,7 @@ async fn main() -> ExitCode {
             report_operator_resolution(result, &block.to_string())
         }
         Commands::MainWithdrawalReconcile { id, action } => {
-            use persistance::main_wallet::MainWithdrawalResolution;
+            use persistance::main_transfers::MainWithdrawalResolution;
 
             let resolution = match action {
                 MainWithdrawalAction::Landed { block } => MainWithdrawalResolution::Landed { block },

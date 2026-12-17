@@ -1,6 +1,6 @@
 //! Stores manual supply operations separately from liquidation results.
 use super::{
-    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, main_wallet::capacity, sqlite::SqliteWalStore,
+    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, main_transfers, sqlite::SqliteWalStore,
     supply_reservations,
 };
 use crate::liquidation::{
@@ -25,7 +25,7 @@ pub(crate) use payout::SupplyPayoutConflict;
 
 const RECENT_HISTORY_LIMIT: i32 = 20;
 
-// Mirrors SupplyOperation::reserves_pool for the saved phase, including pre-upgrade rows.
+// Mirrors SupplyOperation::reserves_pool for the saved phase.
 const SUPPLY_POOL_RESERVATION: &str = "active = 1 AND CASE WHEN json_valid(state_json) THEN
     json_type(state_json, '$.withdrawal_claim') IS NOT 'array'
     AND json_type(state_json, '$.phase.AwaitingPayout') IS NOT 'object'
@@ -38,17 +38,10 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
         conn.batch_execute(&format!(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_exclusive_operation
              ON supply_operations(pool) WHERE {SUPPLY_POOL_RESERVATION};
-             DROP INDEX IF EXISTS idx_supply_active_pool;
-             DROP INDEX IF EXISTS idx_supply_pool_reservation;
              CREATE TABLE IF NOT EXISTS withdrawal_attempts(
                 request_id TEXT PRIMARY KEY NOT NULL, profile TEXT NOT NULL, pool TEXT NOT NULL,
                 destination TEXT NOT NULL, expiry BIGINT NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS liquidation_admission (
-                intent_id TEXT PRIMARY KEY NOT NULL, request_json TEXT NOT NULL
-             );
-             INSERT OR IGNORE INTO liquidation_admission SELECT intent_id, request_json FROM liquidation_intents
-             WHERE json_valid(request_json) AND json_type(request_json, '$.liquidation') = 'object';
              CREATE TABLE IF NOT EXISTS payout_members (
                 network TEXT NOT NULL, ledger TEXT NOT NULL, block TEXT NOT NULL,
                 pool TEXT NOT NULL, outflow TEXT NOT NULL, input TEXT NOT NULL,
@@ -229,22 +222,40 @@ impl SqliteWalStore {
         self.ensure_writable()?;
         self.get_conn()?.immediate_transaction(|conn| {
             payout::verify_payout_attribution(conn, operation)?;
-            capacity::deposit(conn, operation)?;
-            let changed =
-                diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
-                    .bind::<Integer, _>(i32::from(operation.active()))
-                    .bind::<Text, _>(serde_json::to_string(operation)?)
-                    .bind::<Text, _>(&operation.request.id)
-                    .execute(conn)?;
-            anyhow::ensure!(changed == 1, "supply operation is missing from the journal");
-            supply_reservations::apply_manual_change(conn, operation)?;
-            if let Some(deposit) = &operation.resupply
-                && !operation.active()
+            let saved = diesel::sql_query("SELECT state_json FROM supply_operations WHERE operation_id = ?")
+                .bind::<Text, _>(&operation.request.id)
+                .get_result::<JsonRow>(conn)?
+                .operation()?;
+            anyhow::ensure!(saved.request == operation.request, "saved supply request changed");
+            anyhow::ensure!(saved.resupply == operation.resupply, "saved refill changed");
+            if saved.resupply.is_some() && !saved.active() {
+                anyhow::ensure!(!operation.active(), "cannot reopen a finished refill");
+                return Ok(());
+            }
+            if let Some(ledger) = main_deposit_ledger(operation)
+                && operation.resupply.is_none()
+                && main_deposit_ledger(&saved).is_none()
             {
-                let fees = matches!(operation.phase, SupplyPhase::Completed { .. }).then(|| {
-                    operation.token.as_ref().unwrap_or(&deposit.proceeds.token).fee() * 2u8
-                });
-                super::resupply::finish_resupply(conn, deposit, &operation.request.id, fees)?;
+                let funds = operation
+                    .main_funds
+                    .as_ref()
+                    .ok_or(main_transfers::MainWalletHold::Unverified(ledger))?;
+                let required = main_transfers::deposit_debit(operation, ledger)?;
+                main_transfers::check(conn, funds, operation.owner, ledger, &required)?;
+            }
+            supply_reservations::apply_manual_change(conn, &saved, operation)?;
+            let mut stored = operation.clone();
+            stored.transfer_ingress = saved.transfer_ingress.or(operation.transfer_ingress);
+            diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
+                .bind::<Integer, _>(i32::from(operation.active()))
+                .bind::<Text, _>(serde_json::to_string(&stored)?)
+                .bind::<Text, _>(&operation.request.id)
+                .execute(conn)?;
+            if let Some(deposit) = &operation.resupply
+                && matches!(operation.phase, SupplyPhase::Completed { .. })
+            {
+                let fees = operation.token.as_ref().unwrap_or(&deposit.proceeds.token).fee() * 2u8;
+                super::resupply::finish_resupply(conn, deposit, fees)?;
             }
             Ok(())
         })
@@ -286,24 +297,25 @@ pub(super) fn main_deposit_ledger(operation: &SupplyOperation) -> Option<Princip
     operation.token.as_ref().and_then(|token| ledger_of(token).ok())
 }
 
-pub(super) fn legacy_deposit_in_funding(
+pub(super) fn pending_deposits(
     conn: &mut SqliteConnection,
     owner: Principal,
     ledger: Principal,
-) -> Result<bool> {
-    let active =
-        diesel::sql_query("SELECT state_json FROM supply_operations WHERE active = 1").load::<JsonRow>(conn)?;
-    for row in active {
-        let operation = row.operation()?;
-        if operation.owner == owner
-            && operation.resupply.is_none()
-            && operation.main_debit.is_none()
-            && main_deposit_ledger(&operation) == Some(ledger)
-        {
-            return Ok(true);
+) -> Result<Vec<SupplyOperation>> {
+    let rows = diesel::sql_query(
+        "SELECT state_json FROM supply_operations WHERE active = 1
+        AND CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.token.Icp.ledger') = ? ELSE 1 END",
+    )
+    .bind::<Text, _>(ledger.to_text())
+    .load::<JsonRow>(conn)?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let op = row.operation()?;
+        if op.owner == owner && op.resupply.is_none() && main_deposit_ledger(&op) == Some(ledger) {
+            pending.push(op);
         }
     }
-    Ok(false)
+    Ok(pending)
 }
 
 pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {

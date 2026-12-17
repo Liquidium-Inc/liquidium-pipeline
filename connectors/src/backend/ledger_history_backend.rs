@@ -36,6 +36,7 @@ pub struct LedgerTransfer {
 
 #[derive(Debug, Clone)]
 pub struct AccountEntry {
+    pub debit_only: bool,
     pub created_at: Option<u64>,
     pub index: u64,
     pub transfer: Option<(LedgerTransfer, Option<Nat>)>,
@@ -69,7 +70,11 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         }
     }
 
-    async fn index_of(&self, ledger: Principal) -> Result<Principal, String> {
+    /// Returns the index that supplies the account history for this ledger.
+    pub async fn index_of(&self, ledger: Principal) -> Result<Principal, String> {
+        if is_icp_ledger(ledger) {
+            return Ok(Principal::from_text(ICP_INDEX).expect("ICP index principal"));
+        }
         if let Some(index) = self.index_by_ledger.lock().expect("index cache").get(&ledger) {
             return Ok(*index);
         }
@@ -172,6 +177,10 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             return Ok(entries
                 .into_iter()
                 .map(|entry| {
+                    let debit_only = matches!(
+                        entry.transaction.operation,
+                        IcpOperation::Approve(_) | IcpOperation::Burn(_)
+                    );
                     let transfer = match entry.transaction.operation {
                         IcpOperation::Transfer { to, from, amount, fee } => Some((
                             LedgerTransfer {
@@ -187,6 +196,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                         _ => None,
                     };
                     AccountEntry {
+                        debit_only,
                         created_at: entry.transaction.created_at_time.map(|time| time.timestamp_nanos),
                         index: entry.id,
                         transfer,
@@ -214,6 +224,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                     )
                 });
                 AccountEntry {
+                    debit_only: tx.approve.is_some() || tx.burn.is_some(),
                     index,
                     transfer,
                     created_at,

@@ -348,30 +348,38 @@ where
     async fn funding_budget_for_users(&self, users: &[LiquidatebleUser]) -> Result<FundingBudget, String> {
         let preference = self.funding.preference();
 
-        // Reads wallet balances only when wallet funding is enabled.
-        let balances = if preference.contains(&FundingSource::Wallet) {
-            self.prefetch_balances_for_users(users).await?
-        } else {
-            HashMap::new()
-        };
-
-        let supply = match &self.supply_eligibility {
-            Some(reader) if preference.contains(&FundingSource::Supply) => {
-                // Collects each pool once across borrowers with outstanding debt in supported assets.
-                let pools = users
-                    .iter()
-                    .flat_map(|user| self.supported_debt_positions(user))
-                    .map(|position| position.pool_id)
-                    .unique()
-                    .collect::<Vec<_>>();
-                // Checks the bot's linked profile and its spendable supply in those pools.
-                reader.read(&pools).await
+        let wallet = async {
+            if preference.contains(&FundingSource::Wallet) {
+                self.prefetch_balances_for_users(users).await
+            } else {
+                Ok(HashMap::new())
             }
-            // Blocks supply funding for this cycle when it is disabled or has no reader.
-            _ => SupplyEligibility::blocked(SupplyBlock::ProfileMissing),
         };
-
-        Ok(FundingBudget::new(self.funding.clone(), balances, supply))
+        let supply = async {
+            match &self.supply_eligibility {
+                Some(reader) if preference.contains(&FundingSource::Supply) => {
+                    // Collects each pool once across borrowers with outstanding debt in supported assets.
+                    let pools = users
+                        .iter()
+                        .flat_map(|user| self.supported_debt_positions(user))
+                        .map(|position| position.pool_id)
+                        .unique()
+                        .collect::<Vec<_>>();
+                    // Checks the bot's linked profile and its spendable supply in those pools.
+                    tokio::time::timeout(std::time::Duration::from_secs(15), reader.read(&pools))
+                        .await
+                        .unwrap_or_else(|_| {
+                            SupplyEligibility::blocked(SupplyBlock::Unavailable(
+                                "funding profile read timed out".into(),
+                            ))
+                        })
+                }
+                // Blocks supply funding for this cycle when it is disabled or has no reader.
+                _ => SupplyEligibility::blocked(SupplyBlock::ProfileMissing),
+            }
+        };
+        let (balances, supply) = tokio::join!(wallet, supply);
+        Ok(FundingBudget::new(self.funding.clone(), balances?, supply))
     }
 
     // Helper: Prefetch balances for all debt assets we might need
@@ -382,37 +390,51 @@ where
             .filter_map(|position| resolve_token_for_position(self.registry.as_ref(), position))
             .collect::<HashSet<_>>();
 
+        use futures::{stream, StreamExt};
+        let reads = stream::iter(debt_assets)
+            .map(|asset| async move {
+                let ChainToken::Icp { ledger, .. } = asset else {
+                    return None;
+                };
+                let read = async {
+                    if let Some(reader) = &self.supply_eligibility
+                        && let Some(capacity) = reader.wallet_capacity(ledger).await
+                    {
+                        return capacity;
+                    }
+                    self.account_service
+                        .get_balance(&asset.asset_id())
+                        .await
+                        .map(|balance| balance.value)
+                        .map_err(|error| error.to_string())
+                };
+                let result = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+                    .await
+                    .unwrap_or_else(|_| Err("balance read timed out".into()));
+                Some((ledger, asset, result))
+            })
+            .buffer_unordered(8);
+        futures::pin_mut!(reads);
         let mut balances = HashMap::new();
-        for asset in debt_assets {
-            if let ChainToken::Icp { ledger, .. } = asset {
-                if let Some(eligibility) = &self.supply_eligibility
-                    && let Some(capacity) = eligibility.wallet_capacity(ledger).await
-                {
-                    match capacity {
-                        Ok(available) => {
-                            balances.insert(ledger, available);
-                        }
-                        Err(error) => warn!("wallet balance for {ledger} is unavailable: {error}"),
-                    }
-                    continue;
+        let mut missing = false;
+        while let Some(entry) = reads.next().await {
+            let Some((ledger, asset, result)) = entry else { continue };
+            match result {
+                Ok(available) => {
+                    balances.insert(ledger, available);
                 }
-                match self.account_service.get_balance(&asset.asset_id()).await {
-                    Ok(balance) => {
-                        balances.insert(ledger, balance.value);
-                    }
-                    Err(error) => {
-                        self.watchdog
-                            .notify(WatchdogEvent::BalanceMissing { asset: &asset.symbol() })
-                            .await;
-                        if !self.funding.preference().contains(&FundingSource::Supply) {
-                            return Err("Could not get balance".to_string());
-                        }
-                        warn!("wallet balance for {ledger} is unavailable: {error}");
-                    }
+                Err(error) => {
+                    missing = true;
+                    warn!("Wallet balance for {ledger} unavailable: {error}");
+                    self.watchdog
+                        .notify(WatchdogEvent::BalanceMissing { asset: &asset.symbol() })
+                        .await;
                 }
             }
         }
-
+        if missing && balances.is_empty() && !self.funding.preference().contains(&FundingSource::Supply) {
+            return Err("Could not get balance".into());
+        }
         Ok(balances)
     }
 

@@ -195,7 +195,9 @@ async fn quote(
             wallet_fee += debt_token.fee();
         }
         let available = match &reservations.0 {
-            Some(wal) => wal.main_preview(ledger, caller, &balance)?,
+            Some(wal) => {
+                crate::liquidation::funding_policy::MainFunds::preview(wal, caller, ledger, balance)?.available()
+            }
             None => balance,
         };
         wallet.insert(ledger, available);

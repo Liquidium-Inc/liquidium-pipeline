@@ -107,16 +107,19 @@ impl SupplyOperations {
             SupplyWallet::Recovery => &self.ctx.recovery_service,
             SupplyWallet::Bridge => &self.ctx.bridge_service,
         };
+        let mut main_funds = None;
         let spendable = if source == SupplyWallet::Main && operation.resupply.is_none() {
-            self.wal
-                .refresh_main(
-                    self.ctx.agent.as_ref(),
-                    &operation.ic_url,
-                    operation.owner,
-                    ledger_of(&token)?,
-                )
-                .await
-                .map_err(|error| error.to_string())?
+            let funds = crate::liquidation::funding_policy::read_main(
+                &self.wal,
+                &self.ctx.agent,
+                operation.owner,
+                ledger_of(&token)?,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let available = funds.available();
+            main_funds = Some(funds);
+            available
         } else {
             let balance = balance_service.get_balance(&token.asset_id()).await?;
             match &operation.resupply {
@@ -183,10 +186,8 @@ impl SupplyOperations {
             },
             fee.clone(),
         )?;
-        if source == SupplyWallet::Main && operation.resupply.is_none() {
-            operation.main_debit = Some(amount.clone() + fee.clone());
-        }
         operation.resupply_wallet_debit = operation.resupply.as_ref().map(|_| amount + fee);
+        operation.main_funds = main_funds;
         operation.phase = SupplyPhase::Funding {
             prepared,
             profile,
@@ -289,7 +290,12 @@ impl SupplyOperations {
         let id = id.to_owned();
         Ok(IcpSender::new(
             Arc::new(IcpBackendImpl::new(agent).with_ingress(Arc::new(move |update| {
-                wal.track_transfer(&id, update).map_err(|error| error.to_string())
+                wal.track_transfer(
+                    &id,
+                    update,
+                    crate::persistance::main_transfers::TransferJournal::Deposit,
+                )
+                .map_err(|error| error.to_string())
             }))),
             wallet.account(&self.ctx),
         ))

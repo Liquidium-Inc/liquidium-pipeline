@@ -239,7 +239,13 @@ For a timed-out supply submission, reconcile the original ingress request ID. Ke
 
 A manual withdrawal of `all` uses only free shares. Each held liquidation keeps its own shares. Once Lending accepts a withdrawal the bot tracks its payout separately. A direct payout must match its memo. A combined sweep must account for every input and the actual fee, including any balance carried over from a skipped sweep. The journal saves all members together. Closing an unresolved payout records a reason without reporting any tokens received.
 
-An unresolved swap into Main can prevent the bot from verifying a balance increase. The Balances view shows this condition and the open claims. To verify a separate operator top-up, send the transfer with memo `liquidium-topup` and run `liquidator main-topup <ledger> <block>`. The transfer must be newer than the last verified balance boundary. If the ledger cannot provide that boundary, the bot keeps the increase unavailable until proceeds settle.
+Main funding starts with a fresh ledger balance. The bot subtracts pending debits, fees, refill reservations and unverified incoming proceeds. A missing reply can temporarily reduce the amount available twice if the ledger has already applied the debit. For example, a balance of 70 with a pending 30 leaves 40 available until the outcome is confirmed.
+
+The existing `liquidation_intents` journal also records Main sends, approval fees and verified top-ups. Main entries use separate statuses so the liquidation worker skips them. If a send times out, use its original ID to check the outcome before submitting another transfer.
+
+For supply-funded liquidations, the intent holds the signed request and the shares reserved at signing. The liquidation result records confirmed proceeds and the refill ID. The supply operation with that ID tracks the deposit through completion.
+
+When a swap can return an unknown amount to Main, the bot checks up to 1,000 account entries since the earliest unresolved receipt, including a two-minute clock margin. If the index lags or the window cannot be verified, the bot defers spending on that ledger. The Balances view shows pending claims and when top-ups require verification. Send an independent top-up with memo `liquidium-topup` and run `liquidator main-topup <ledger> <block>` to identify it. The command records the block as evidence and never adds to the ledger balance.
 
 The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
 

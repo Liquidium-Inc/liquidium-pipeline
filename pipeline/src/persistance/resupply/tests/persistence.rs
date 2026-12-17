@@ -12,7 +12,7 @@ use crate::{
     persistance::{
         LiqMetaWrapper, LiqResultRecord, LiquidationIntentStore, ResultStatus, WalProfitSnapshot, WalStore,
         liquidation_intake::tests::receipt,
-        main_wallet::{MainWalletHold, MainWithdrawal, MainWithdrawalResolution},
+        main_transfers::{MainWalletHold, MainWithdrawal, MainWithdrawalResolution, tests::send},
     },
     utils::now_ts,
 };
@@ -83,7 +83,7 @@ async fn finalization_and_proceeds_commit_together() {
     let store = store(&file);
     let proceeds = ready(&store, 100_000).await;
     store.get_conn().unwrap().batch_execute(
-        "CREATE TRIGGER refuse_refill BEFORE INSERT ON liquidation_resupply BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        "CREATE TRIGGER refuse_refill BEFORE UPDATE OF resupply_json ON liquidation_results BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
     ).unwrap();
     assert!(store.finish_with_resupply("42", proceeds.clone()).await.is_err());
     assert_eq!(
@@ -210,7 +210,13 @@ async fn preserves_one_refill_and_applies_its_fees_once_after_credit() {
     next.save_supply_operation(&operation).unwrap();
     next.save_supply_operation(&operation).unwrap();
 
-    assert_eq!(reserved(&next), Nat::from(0u8));
+    let reopened = store(&file);
+    reopened.finish_with_resupply("42", proceeds.clone()).await.unwrap();
+    assert!(reopened.queued_resupply().unwrap().is_empty());
+    assert!(reopened.active_supply_operations().unwrap().is_empty());
+    operation.phase = SupplyPhase::Queued;
+    assert!(reopened.save_supply_operation(&operation).is_err());
+    assert_eq!(reserved(&reopened), Nat::from(0u8));
     let saved = next.get_result("42").await.unwrap().unwrap();
     let meta: LiqMetaWrapper = serde_json::from_str(&saved.meta_json).unwrap();
     assert_eq!(
@@ -249,32 +255,26 @@ async fn withdrawal_admission_protects_new_resupply_proceeds_and_persists_the_ex
         network: "https://icp0.io".into(),
         created_at: now_ts(),
         prepared: None,
+        approval: None,
+        transfer_ingress: None,
     };
-    store.begin_main_withdrawal(&withdrawal).unwrap();
     store.finish_with_resupply("42", proceeds).await.unwrap();
-    let revision = store
-        .begin_main_read(&withdrawal.network, withdrawal.owner, ledger)
-        .unwrap();
-    store
-        .finish_main_read(ledger, revision, &150_000u32.into(), None)
-        .unwrap();
-    withdrawal.prepared = Some(PreparedSend {
-        sender: "icp".into(),
-        identity: "transfer-id".into(),
-        payload: "fixed payload".into(),
-        replay_safe: true,
-    });
-    let error = store
-        .prepare_main_withdrawal(&withdrawal, &150_000u32.into(), &50_001u32.into())
-        .unwrap_err();
+    let funds = crate::liquidation::funding_policy::MainFunds::preview(
+        &store,
+        withdrawal.owner,
+        withdrawal.ledger,
+        150_000u32.into(),
+    )
+    .unwrap();
+    withdrawal.prepared = Some(send(ledger, 50_000));
+    let error = store.prepare_main_withdrawal(&withdrawal, &funds).unwrap_err();
     assert!(matches!(
         error.downcast_ref::<MainWalletHold>(),
         Some(MainWalletHold::Insufficient { .. })
     ));
     assert!(store.pending_main_withdrawals().unwrap().is_empty());
-    store
-        .prepare_main_withdrawal(&withdrawal, &150_000u32.into(), &50_000u32.into())
-        .unwrap();
+    withdrawal.prepared = Some(send(ledger, 49_999));
+    store.prepare_main_withdrawal(&withdrawal, &funds).unwrap();
 
     let reopened = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
     let queued = reopened.queued_resupply().unwrap().pop().unwrap();
@@ -351,34 +351,26 @@ fn operator_resolution_releases_main_and_keeps_the_saved_evidence() {
         network: "https://icp0.io".into(),
         created_at: now_ts(),
         prepared: None,
+        approval: None,
+        transfer_ingress: None,
     };
-    store.begin_main_withdrawal(&withdrawal).unwrap();
-    let revision = store
-        .begin_main_read(&withdrawal.network, withdrawal.owner, withdrawal.ledger)
-        .unwrap();
+    let funds = crate::liquidation::funding_policy::MainFunds::preview(
+        &store,
+        withdrawal.owner,
+        withdrawal.ledger,
+        100u32.into(),
+    )
+    .unwrap();
+    withdrawal.prepared = Some(send(withdrawal.ledger, 99));
+    store.prepare_main_withdrawal(&withdrawal, &funds).unwrap();
     store
-        .finish_main_read(withdrawal.ledger, revision, &100u32.into(), None)
-        .unwrap();
-    withdrawal.prepared = Some(PreparedSend {
-        sender: "icp".into(),
-        identity: "fixed".into(),
-        payload: "saved".into(),
-        replay_safe: true,
-    });
-    store
-        .prepare_main_withdrawal(&withdrawal, &100u32.into(), &100u32.into())
-        .unwrap();
-    store
-        .resolve_main_withdrawal(&withdrawal, MainWithdrawalResolution::Landed { block: 6 })
+        .resolve_main_withdrawal(&withdrawal.id, MainWithdrawalResolution::Landed { block: 6 })
         .unwrap();
     assert!(store.prepared_main_withdrawal("operator").unwrap().is_none());
     assert!(
         store
-            .resolve_main_withdrawal(&withdrawal, MainWithdrawalResolution::Landed { block: 7 })
+            .resolve_main_withdrawal(&withdrawal.id, MainWithdrawalResolution::Landed { block: 7 })
             .is_err()
     );
-    let mut next = withdrawal;
-    next.id = "next".into();
-    next.prepared = None;
-    store.begin_main_withdrawal(&next).unwrap();
+    assert!(store.pending_main_withdrawals().unwrap().is_empty());
 }

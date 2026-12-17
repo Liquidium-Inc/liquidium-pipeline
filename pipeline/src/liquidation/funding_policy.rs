@@ -6,6 +6,9 @@ mod budget;
 mod config;
 #[path = "funding_policy/eligibility.rs"]
 mod eligibility;
+#[path = "funding_policy/main_funds.rs"]
+mod main_funds;
+pub(crate) use main_funds::{MainFunds, read_main};
 
 pub use budget::{FundingBudget, FundingCandidate, SelectedFunding};
 pub use config::{FundingConfig, FundingSource};

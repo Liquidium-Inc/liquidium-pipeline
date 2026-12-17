@@ -158,7 +158,9 @@ pub struct SupplyOperation {
     #[serde(default)]
     pub(crate) deposit_credit: Option<(Principal, u64, Nat)>,
     #[serde(default)]
-    pub(crate) main_debit: Option<Nat>,
+    pub(crate) transfer_ingress: Option<ic_agent::RequestId>,
+    #[serde(skip)]
+    pub(crate) main_funds: Option<crate::liquidation::funding_policy::MainFunds>,
     /// Restores existing deposits as replays because their first send may have run.
     #[serde(default)]
     pub(super) funding_attempt: LedgerTransferAttempt,
@@ -187,7 +189,8 @@ impl SupplyOperation {
             withdrawal_ingress: None,
             withdrawal_claim: None,
             deposit_credit: None,
-            main_debit: None,
+            transfer_ingress: None,
+            main_funds: None,
             credit_event_cursor: None,
             deposit_sweep: None,
             funding_attempt: LedgerTransferAttempt::First,

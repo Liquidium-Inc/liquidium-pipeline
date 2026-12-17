@@ -66,10 +66,19 @@ pub(super) async fn fetch_balances_snapshot(
             asset: asset_id.clone(),
             main: main_cell,
             funding: wallet.as_ref().and_then(|store| {
-                store
-                    .wallet_details(candid::Principal::from_text(&asset_id.address).ok()?)
-                    .ok()
-                    .flatten()
+                let ledger = Principal::from_text(&asset_id.address).ok()?;
+                let journal = store.main_obligations(ctx.config.liquidator_principal, ledger).ok()?;
+                let mut details = format!("Main reserved for resupply {} raw", journal.reserved);
+                if matches!(
+                    journal.incoming,
+                    crate::persistance::resupply::PendingCredit::UnknownSince(_)
+                ) {
+                    details.push_str(" · top-ups require verification");
+                }
+                for (id, amount) in journal.debits {
+                    details.push_str(&format!(" · claimed {amount} by {id}"));
+                }
+                Some(details)
             }),
             trader: trader_cell,
             recovery: recovery_cell,

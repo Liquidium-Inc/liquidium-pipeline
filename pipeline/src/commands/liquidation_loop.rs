@@ -387,7 +387,6 @@ async fn init(
     let positions = share_positions(&ctx);
     let funding = config.get_liquidation_funding();
     let supply_eligibility = Arc::new(LiveSupplyEligibility {
-        network: config.ic_url.clone(),
         agent: agent.clone(),
         positions: positions.clone(),
         reservations: db.clone(),

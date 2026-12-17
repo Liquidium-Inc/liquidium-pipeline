@@ -93,7 +93,6 @@ pub trait SupplyEligibilityReader: Send + Sync {
 }
 
 pub struct LiveSupplyEligibility<A> {
-    pub network: String,
     pub agent: Arc<A>,
     pub positions: Arc<dyn SharePositions>,
     pub reservations: Arc<SqliteWalStore>,
@@ -123,9 +122,9 @@ impl<A: PipelineAgent> SupplyEligibilityReader for LiveSupplyEligibility<A> {
 
     async fn wallet_capacity(&self, ledger: Principal) -> Option<Result<Nat, String>> {
         Some(
-            self.reservations
-                .refresh_main(self.agent.as_ref(), &self.network, self.caller, ledger)
+            super::read_main(&self.reservations, &self.agent, self.caller, ledger)
                 .await
+                .map(|funds| funds.available())
                 .map_err(|error| error.to_string()),
         )
     }
@@ -199,11 +198,17 @@ async fn load_supply_eligibility<A: PipelineAgent>(
     if stats.positions.iter().any(|position| position.debt_scaled != 0u8) {
         return Err(SupplyBlock::IndebtedProfile);
     }
-    let mut balances = HashMap::new();
-    for pool in debt_pools.iter().copied().collect::<HashSet<_>>() {
-        let balance = read_pool_funding(&account, profile, positions, reservations, pool).await;
-        balances.insert(pool, balance);
-    }
+    use futures::{stream, StreamExt};
+    let pools = debt_pools.iter().copied().collect::<HashSet<_>>();
+    let account = &account;
+    let balances = stream::iter(pools)
+        .map(|pool| async move {
+            let balance = read_pool_funding(account, profile, positions, reservations, pool).await;
+            (pool, balance)
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
     Ok(SupplyEligibility {
         profile: Ok(profile),
         pools: balances,

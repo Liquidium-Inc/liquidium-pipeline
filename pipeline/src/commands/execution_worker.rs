@@ -3,7 +3,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::Arc,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures::{FutureExt, StreamExt, stream};
@@ -36,9 +36,7 @@ const SETTLEMENT_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const SHARE_WITHDRAW_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const SUPPLY_OPERATIONS_TIMEOUT: Duration = Duration::from_secs(90);
 const INTENT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
-/// The pause between two tries to recover interrupted liquidation calls. The first try runs at start.
-const INTENT_RECOVERY_INTERVAL: Duration = Duration::from_secs(3_600);
-const SUPPLY_INGRESS_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
+const INTENT_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const FINALIZER_STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 const EXPORT_STAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const LIQUIDATION_NOTIFY_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -144,19 +142,28 @@ async fn run_execution_worker(
     });
     // Checks ingress independently of venue settlement because replicas can discard the reply.
     tokio::spawn(poll_interrupted_supply_liquidations(intent_recovery.clone()));
-    let mut next_intent_recovery = Instant::now();
-    loop {
-        // A recovered row is ready before the steps below run, so they take it in the same cycle.
-        if Instant::now() >= next_intent_recovery {
-            next_intent_recovery = Instant::now() + INTENT_RECOVERY_INTERVAL;
+    tokio::spawn(async move {
+        loop {
             recover_interrupted_liquidations(intent_recovery.as_ref()).await;
+            sleep(INTENT_RECOVERY_INTERVAL).await;
         }
-
+    });
+    tokio::spawn(poll_stage("manual supply", SUPPLY_OPERATIONS_TIMEOUT, move || {
+        let service = supply_operations.clone();
+        async move { service.tick().await }
+    }));
+    tokio::spawn(poll_stage(
+        "share withdrawals",
+        SHARE_WITHDRAW_STAGE_TIMEOUT,
+        move || {
+            let service = share_withdrawals.clone();
+            async move { service.tick().await }
+        },
+    ));
+    loop {
         let cycle = run_execution_cycle(
             finalizer.as_ref(),
             settlement.as_ref(),
-            share_withdrawals.as_ref(),
-            supply_operations.as_ref(),
             exporter.as_ref(),
             slack_watchdog.as_ref(),
             ui_enabled,
@@ -184,7 +191,7 @@ async fn poll_interrupted_supply_liquidations(recovery: Arc<RuntimeIntentRecover
             Ok(_) => {}
             Err(error) => warn!("Recovery of interrupted supply liquidations failed: {error:#}"),
         }
-        sleep(SUPPLY_INGRESS_RECOVERY_INTERVAL).await;
+        sleep(INTENT_RECOVERY_INTERVAL).await;
     }
 }
 
@@ -203,11 +210,26 @@ async fn recover_interrupted_liquidations(recovery: &RuntimeIntentRecovery) {
     }
 }
 
+/// Runs one worker at a time and resumes from the journal after errors or timeouts.
+async fn poll_stage<F, E>(name: &'static str, budget: Duration, tick: impl Fn() -> F)
+where
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    loop {
+        match AssertUnwindSafe(timeout(budget, tick())).catch_unwind().await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => warn!(name, %error, "Worker step failed"),
+            Ok(Err(_)) => warn!(name, "Worker timed out with saved operations pending"),
+            Err(_) => error!(name, "Worker panicked and will reload saved operations"),
+        }
+        sleep(EXECUTION_WORKER_POLL_INTERVAL).await;
+    }
+}
+
 async fn run_execution_cycle(
     finalizer: &RuntimeFinalizer,
     settlement: &RuntimeSettlementWatcher,
-    share_withdrawals: &RuntimeShareWithdrawWatcher,
-    supply_operations: &SupplyOperations,
     exporter: &ExportStage,
     slack_watchdog: Option<&Arc<dyn Watchdog>>,
     ui_enabled: bool,
@@ -218,22 +240,6 @@ async fn run_execution_cycle(
         Err(_) => error!(
             timeout_ms = SETTLEMENT_STAGE_TIMEOUT.as_millis() as u64,
             "Execution worker settlement sweep timed out"
-        ),
-    }
-
-    match timeout(SUPPLY_OPERATIONS_TIMEOUT, supply_operations.tick()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!("Execution worker manual supply step failed: {error}"),
-        Err(_) => error!("Execution worker manual supply step timed out; saved operations remain pending"),
-    }
-
-    // This step runs before the finalizer. Thus a row whose tokens arrived can swap in the same cycle.
-    match timeout(SHARE_WITHDRAW_STAGE_TIMEOUT, share_withdrawals.tick()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!("Execution worker share withdraw step failed: {error}"),
-        Err(_) => error!(
-            timeout_ms = SHARE_WITHDRAW_STAGE_TIMEOUT.as_millis() as u64,
-            "Execution worker share withdraw step timed out"
         ),
     }
 

@@ -330,7 +330,7 @@ async fn an_accepted_payout_releases_the_pool_and_an_old_recheck_does_not_take_i
 }
 
 #[test]
-fn opening_a_legacy_journal_releases_accepted_payouts_and_keeps_them_visible() {
+fn accepted_payouts_remain_visible_without_reserving_the_pool_after_restart() {
     let (file, wal) = journal();
     let path = file.path().to_str().unwrap();
     for (pool, parked) in [(pool(), false), (Principal::from_slice(&[99]), true)] {
@@ -348,14 +348,6 @@ fn opening_a_legacy_journal_releases_accepted_payouts_and_keeps_them_visible() {
         wal.save_supply_operation(&operation).unwrap();
     }
     drop(wal);
-    let mut connection = diesel::SqliteConnection::establish(path).unwrap();
-    connection
-        .batch_execute(
-            "DROP INDEX idx_supply_exclusive_operation;
-         CREATE UNIQUE INDEX idx_supply_active_pool ON supply_operations(pool) WHERE active = 1;",
-        )
-        .unwrap();
-    drop(connection);
     let reopened = SqliteWalStore::new(path).unwrap();
     let operations = reopened.active_supply_operations().unwrap();
     assert_eq!(operations.len(), 2);
@@ -632,5 +624,52 @@ fn a_sweep_commits_all_outflows_once_or_none() {
         let saved = wal.supply_operation(id).unwrap().unwrap();
         assert!(!saved.active());
         wal.save_supply_operation(&saved).unwrap();
+    }
+}
+
+#[test]
+fn journal_transitions_apply_each_withdrawal_and_deposit_sweep_once() {
+    use crate::liquidation::{share_position_adapter::SharePosition, supply_reservations::SupplyPositionKey};
+    let (_file, wal) = journal();
+    let key = SupplyPositionKey {
+        profile: Principal::from_slice(&[1]),
+        pool: pool(),
+    };
+    wal.initialize_supply_ceiling(key, &100u8.into()).unwrap();
+    let position = SharePosition {
+        ledger: Principal::anonymous(),
+        native: 200u8.into(),
+        shares: 200u8.into(),
+        lending_index: Some(Nat::from(liquidium_pipeline_core::ray_math::RAY)),
+    };
+    let free = || wal.funding_position_snapshot(key, position.clone()).unwrap().shares;
+    let mut req = request();
+    req.action = SupplyAction::Withdraw;
+    let mut withdrawal = save_new(&wal, req);
+    withdrawal.withdrawal_claim = Some((key.profile, 30u8.into()));
+    withdrawal.phase = SupplyPhase::Withdrawing {
+        profile: key.profile,
+        amount: 30u8.into(),
+        expiry: 100,
+        after_index: 1,
+    };
+    for _ in 0..2 {
+        wal.save_supply_operation(&withdrawal).unwrap();
+        assert_eq!(free(), 70u8);
+    }
+    withdrawal.phase = SupplyPhase::Rejected {
+        reason: "refused".into(),
+    };
+    for _ in 0..2 {
+        wal.save_supply_operation(&withdrawal).unwrap();
+        assert_eq!(free(), 100u8);
+    }
+    for _ in 0..2 {
+        let mut op = save_new(&wal, request());
+        op.phase = SupplyPhase::Completed { receipt: "15".into() };
+        op.deposit_credit = Some((key.profile, 15, 20u8.into()));
+        wal.save_supply_operation(&op).unwrap();
+        wal.save_supply_operation(&op).unwrap();
+        assert_eq!(free(), 120u8);
     }
 }

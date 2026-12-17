@@ -8,7 +8,7 @@ use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerH
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -59,6 +59,7 @@ pub struct SupplyOperations {
     positions: LendingSharePositions<ic_agent::Agent>,
     history: Arc<IndexLedgerHistory<ic_agent::Agent>>,
     resupply_cursor: AtomicI64,
+    operation_cursor: AtomicUsize,
 }
 
 impl SupplyOperations {
@@ -76,6 +77,7 @@ impl SupplyOperations {
             positions,
             history,
             resupply_cursor: AtomicI64::new(0),
+            operation_cursor: AtomicUsize::new(0),
         })
     }
 
@@ -102,21 +104,43 @@ impl SupplyOperations {
     /// Advances pending operations within one execution-worker cycle.
     pub async fn tick(&self) -> anyhow::Result<()> {
         let started = Instant::now();
-        if let Err(error) = crate::outbound::main_wallet::recover(&self.ctx, &self.wal).await {
+        let (main, refills, pending) = tokio::join!(
+            crate::outbound::main_wallet::recover(&self.ctx, &self.wal),
+            self.start_queued_resupplies(),
+            self.step_pending(started),
+        );
+        if let Err(error) = main {
             tracing::warn!(%error, "Main withdrawal recovery failed");
         }
-        self.start_queued_resupplies().await?;
-        for saved in self.wal.active_supply_operations()? {
-            if !saved.can_advance() {
-                continue;
-            }
-            // Includes time spent waiting for the pool lock in this cycle's budget.
-            let remaining = TICK_BUDGET.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                break;
-            }
-            self.step(saved, remaining.min(OPERATION_STEP_TIMEOUT)).await?;
+        if let Err(error) = refills {
+            tracing::warn!(%error, "Refill queue failed");
         }
+        pending
+    }
+
+    /// Rotates the starting operation so repeated timeouts cannot starve the rest of the journal.
+    async fn step_pending(&self, started: Instant) -> anyhow::Result<()> {
+        use futures::{stream, StreamExt};
+        let mut operations = self.wal.active_supply_operations()?;
+        operations.retain(|op| op.can_advance());
+        if operations.is_empty() {
+            return Ok(());
+        }
+        let start = self.operation_cursor.load(Ordering::Relaxed) % operations.len();
+        operations.rotate_left(start);
+        stream::iter(operations)
+            .for_each_concurrent(4, |saved| async move {
+                let remaining = TICK_BUDGET.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return;
+                }
+                self.operation_cursor.fetch_add(1, Ordering::Relaxed);
+                let id = saved.request.id.clone();
+                if let Err(error) = self.step(saved, remaining.min(OPERATION_STEP_TIMEOUT)).await {
+                    tracing::warn!(operation_id = %id, %error, "Supply operation step failed");
+                }
+            })
+            .await;
         Ok(())
     }
 

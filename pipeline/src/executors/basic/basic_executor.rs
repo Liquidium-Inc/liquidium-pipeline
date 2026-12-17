@@ -166,11 +166,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 .agent
                 .call_update(ledger, "icrc1_fee", Encode!().map_err(|error| error.to_string())?)
                 .await?;
-            store
-                .refresh_main(self.agent.as_ref(), network, self.account_id.owner, *ledger)
-                .await
-                .map_err(|error| error.to_string())?;
-            approval = Some((store, format!("approval/{}", uuid::Uuid::new_v4()), fee));
+            approval = Some((store, network, fee));
         }
         let args = ApproveArgs {
             from_subaccount: None,
@@ -185,19 +181,44 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
 
         let args = Encode!(&args).map_err(|e| format!("Encode error: {}", e))?;
 
-        if let Some((store, id, fee)) = &approval {
-            store.reserve_fee(*ledger, id, fee).map_err(|error| error.to_string())?;
-        }
-        let result = self
-            .agent
-            .call_update::<Result<Nat, ApproveError>>(ledger, "icrc2_approve", args)
-            .await
-            .map_err(|e| format!("Approve call error: {}", e))?;
-        if let Some((store, id, _)) = approval {
-            store
-                .finish_fee(&id, result.is_ok())
+        let result = if let Some((store, network, fee)) = approval {
+            let owner = self.account_id.owner;
+            let funds = crate::liquidation::funding_policy::read_main(store, &self.agent, owner, *ledger)
+                .await
                 .map_err(|error| error.to_string())?;
-        }
+            let update = self
+                .agent
+                .agent()
+                .update(ledger, "icrc2_approve")
+                .with_arg(args)
+                .sign()
+                .map_err(|error| error.to_string())?;
+            let operation = crate::persistance::main_transfers::MainWithdrawal {
+                id: format!("approval/{}", uuid::Uuid::new_v4()),
+                owner,
+                ledger: *ledger,
+                network: network.clone(),
+                lending: self.lending_canister,
+                created_at: crate::utils::now_ts(),
+                prepared: None,
+                approval: Some((update.request_id, fee)),
+                transfer_ingress: None,
+            };
+            store
+                .prepare_main_withdrawal(&operation, &funds)
+                .map_err(|error| error.to_string())?;
+            let bytes = self.agent.call_signed_update(&update).await?;
+            let reply = candid::decode_one::<Result<Nat, ApproveError>>(&bytes).map_err(|error| error.to_string())?;
+            store
+                .finish_main_withdrawal(&operation.id)
+                .map_err(|error| error.to_string())?;
+            reply
+        } else {
+            self.agent
+                .call_update::<Result<Nat, ApproveError>>(ledger, "icrc2_approve", args)
+                .await
+                .map_err(|error| format!("Approve call error: {error}"))?
+        };
         result.map_err(|error| format!("Approve call canister error: {error}"))
     }
 

@@ -188,9 +188,9 @@ async fn persists_the_exact_ingress_before_sending_and_keeps_repayment_when_payo
             assert!(supply_lock::acquire(collateral_pool).now_or_never().is_some());
             let mut reader = SqliteConnection::establish(&path).unwrap();
             let saved = diesel::sql_query(
-                "SELECT signed_update_json, request_json FROM liquidation_supply_ingress \
-                 JOIN liquidation_intents USING (intent_id) JOIN liquidation_supply_reservations USING (intent_id) \
-                 WHERE request_id = ? AND status = 0",
+                "SELECT json_extract(scope_json, '$.supply_ingress') AS signed_update_json, request_json
+                 FROM liquidation_intents WHERE json_extract(scope_json, '$.supply_ingress.request_id') = ?
+                 AND json_type(scope_json, '$.supply_claim') = 'object' AND status = 0",
             )
             .bind::<Text, _>(update.request_id.to_string())
             .get_result::<SavedIngress>(&mut reader)

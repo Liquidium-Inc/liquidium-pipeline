@@ -1,8 +1,7 @@
 pub mod finalizer_meta_v2;
 mod intent_records;
 pub mod liquidation_intake;
-#[path = "main_wallet/main_wallet.rs"]
-pub(crate) mod main_wallet;
+pub(crate) use liquidation_intake::main_transfers;
 #[path = "resupply/resupply.rs"]
 pub(crate) mod resupply;
 mod share_holding_records;

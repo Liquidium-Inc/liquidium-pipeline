@@ -529,7 +529,6 @@ pub fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
     super::super::liquidation_intake::initialize_schema(conn)?;
     super::super::supply_records::initialize_supply_records(conn)?;
     super::super::resupply::initialize_schema(conn)?;
-    super::super::main_wallet::initialize_schema(conn)?;
     super::super::supply_records::initialize_holding_index(conn)?;
     Ok(())
 }

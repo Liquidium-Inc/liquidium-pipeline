@@ -16,7 +16,7 @@ use crate::{
         share_profile_adapter::{ShareProfileError, liquidation_profile_error, verify_share_profile},
     },
     persistance::{
-        LiquidationIntentConflict, LiquidationIntentStore, main_wallet::MainWalletHold,
+        LiquidationIntentConflict, LiquidationIntentStore, main_transfers::MainWalletHold,
         supply_reservations::SupplyJournalBlock,
     },
     watchdog::WatchdogEvent,
@@ -82,7 +82,14 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                     intent_id: intent_id.clone(),
                     source: source.into(),
                 })?;
-            let result = store.admit_wallet(&intent_id, &request, &update, &fee);
+            let funds =
+                crate::liquidation::funding_policy::read_main(store, &self.agent, self.account_id.owner, ledger)
+                    .await
+                    .map_err(|source| ExecutionError::SaveWalletIntent {
+                        intent_id: intent_id.clone(),
+                        source,
+                    })?;
+            let result = store.admit_wallet(&intent_id, &request, &update, &fee, &funds);
             signed = Some(update);
             result
         } else {

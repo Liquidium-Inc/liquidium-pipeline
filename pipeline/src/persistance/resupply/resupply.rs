@@ -8,12 +8,9 @@ use diesel::{
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    liquidation::{
-        share_position_adapter::ledger_of,
-        supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
-    },
-    utils::nat_saturating_sub,
+use crate::liquidation::{
+    share_position_adapter::ledger_of,
+    supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
 };
 
 use super::{LiqMetaWrapper, ResultStatus, now_secs, sqlite::SqliteWalStore, supply_records::supply_pool_is_owned};
@@ -31,56 +28,61 @@ pub struct DebtProceeds {
     pub received: Nat,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ResupplyDeposit {
     pub liquidation_id: String,
     pub proceeds: DebtProceeds,
 }
 
-#[derive(QueryableByName)]
-struct ProceedsRow {
-    #[diesel(sql_type = Text)]
-    liq_id: String,
-    #[diesel(sql_type = Text)]
-    operation_id: String,
-    #[diesel(sql_type = Text)]
-    proceeds_json: String,
+#[derive(Serialize, Deserialize)]
+struct Refill {
+    operation_id: Option<String>,
+    proceeds: DebtProceeds,
 }
 
 #[derive(QueryableByName)]
-struct QueuedResupply {
-    #[diesel(sql_type = BigInt)]
-    cursor: i64,
-    #[diesel(embed)]
-    proceeds: ProceedsRow,
+struct SavedRefill {
+    #[diesel(sql_type = Text)]
+    resupply_json: String,
+}
+
+fn saved_refill(conn: &mut SqliteConnection, liq_id: &str) -> Result<Option<Refill>> {
+    diesel::sql_query("SELECT resupply_json FROM liquidation_results WHERE liq_id = ? AND resupply_json IS NOT NULL")
+        .bind::<Text, _>(liq_id)
+        .get_result::<SavedRefill>(conn)
+        .optional()?
+        .map(|row| serde_json::from_str(&row.resupply_json).map_err(Into::into))
+        .transpose()
 }
 
 impl SqliteWalStore {
+    /// Saves the confirmed proceeds and the refill ID with the successful result.
     pub(super) fn finish_and_enqueue_resupply(&self, liq_id: &str, proceeds: DebtProceeds) -> Result<()> {
         self.ensure_writable()?;
-        let ledger = ledger_of(&proceeds.token).map_err(anyhow::Error::msg)?;
-        let amount = nat_saturating_sub(&proceeds.received, &proceeds.token.fee());
-        let active = amount > proceeds.token.fee();
+        ledger_of(&proceeds.token).map_err(anyhow::Error::msg)?;
         self.get_conn()?.immediate_transaction(|conn| {
-            let record = diesel::sql_query("SELECT liq_id, operation_id, proceeds_json FROM liquidation_resupply WHERE liq_id = ?")
-                .bind::<Text, _>(liq_id)
-                .get_result::<ProceedsRow>(conn).optional()?;
-            if let Some(record) = record {
-                let saved: DebtProceeds = serde_json::from_str(&record.proceeds_json)?;
-                ensure!(saved == proceeds, "resupply proceeds changed for liquidation {liq_id}");
+            if let Some(record) = saved_refill(conn, liq_id)? {
+                ensure!(
+                    record.proceeds == proceeds,
+                    "resupply proceeds changed for liquidation {liq_id}"
+                );
                 return Ok(());
             }
+            let covers_fees = proceeds.received > proceeds.token.fee() * 2u8;
+            let refill = Refill {
+                operation_id: covers_fees.then(|| uuid::Uuid::new_v4().to_string()),
+                proceeds,
+            };
             let changed = diesel::sql_query(
-                "UPDATE liquidation_results SET status = ?, error_count = 0, last_error = NULL, updated_at = ? WHERE liq_id = ?",
-            ).bind::<Integer, _>(ResultStatus::Succeeded as i32)
-                .bind::<BigInt, _>(now_secs()).bind::<Text, _>(liq_id).execute(conn)?;
+                "UPDATE liquidation_results SET status = ?, error_count = 0, last_error = NULL,
+                 updated_at = ?, resupply_json = ? WHERE liq_id = ?",
+            )
+            .bind::<Integer, _>(ResultStatus::Succeeded as i32)
+            .bind::<BigInt, _>(now_secs())
+            .bind::<Text, _>(serde_json::to_string(&refill)?)
+            .bind::<Text, _>(liq_id)
+            .execute(conn)?;
             ensure!(changed == 1, "liquidation {liq_id} is missing");
-            super::main_wallet::capacity::changed(conn, ledger)?;
-            diesel::sql_query(
-                "INSERT INTO liquidation_resupply (liq_id, operation_id, ledger, active, proceeds_json) VALUES (?, ?, ?, ?, ?)",
-            ).bind::<Text, _>(liq_id).bind::<Text, _>(uuid::Uuid::new_v4().to_string())
-                .bind::<Text, _>(ledger.to_text()).bind::<Integer, _>(i32::from(active))
-                .bind::<Text, _>(serde_json::to_string(&proceeds)?).execute(conn)?;
             Ok(())
         })
     }
@@ -97,15 +99,29 @@ impl SqliteWalStore {
 
     /// Reads one page so a blocked refill cannot hide later work on other pools.
     pub(crate) fn queued_resupply_after(&self, cursor: i64) -> Result<Vec<(i64, ResupplyDeposit)>> {
-        let mut conn = self.get_conn()?;
+        #[derive(QueryableByName)]
+        struct Queued {
+            #[diesel(sql_type = BigInt)]
+            cursor: i64,
+            #[diesel(sql_type = Text)]
+            liq_id: String,
+            #[diesel(sql_type = Text)]
+            resupply_json: String,
+        }
         diesel::sql_query(
-            "SELECT resupply.rowid AS cursor, resupply.liq_id, resupply.operation_id, resupply.proceeds_json FROM liquidation_resupply AS resupply \
-             LEFT JOIN supply_operations AS operation USING (operation_id) WHERE resupply.active = 1 \
-             AND operation.operation_id IS NULL AND resupply.rowid > ? ORDER BY resupply.rowid LIMIT 100",
-        ).bind::<BigInt, _>(cursor).load::<QueuedResupply>(&mut conn)?.into_iter().map(|row| Ok((row.cursor, ResupplyDeposit {
-            liquidation_id: row.proceeds.liq_id,
-            proceeds: serde_json::from_str(&row.proceeds.proceeds_json)?,
-        }))).collect()
+            "SELECT rowid AS cursor, liq_id, resupply_json FROM liquidation_results
+             WHERE rowid > ? AND resupply_json IS NOT NULL AND json_extract(resupply_json, '$.operation_id') IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM supply_operations WHERE operation_id = json_extract(resupply_json, '$.operation_id'))
+             ORDER BY rowid LIMIT 100",
+        )
+        .bind::<BigInt, _>(cursor)
+        .load::<Queued>(&mut self.get_conn()?)?
+        .into_iter()
+        .map(|row| {
+            let refill: Refill = serde_json::from_str(&row.resupply_json)?;
+            Ok((row.cursor, ResupplyDeposit { liquidation_id: row.liq_id, proceeds: refill.proceeds }))
+        })
+        .collect()
     }
 
     /// Creates the fixed supply operation once its pool is available.
@@ -115,22 +131,19 @@ impl SqliteWalStore {
             if supply_pool_is_owned(conn, deposit.proceeds.pool)? {
                 return Ok(());
             }
-            let row = diesel::sql_query(
-                "SELECT liq_id, operation_id, proceeds_json FROM liquidation_resupply WHERE liq_id = ? AND active = 1",
-            )
-            .bind::<Text, _>(&deposit.liquidation_id)
-            .get_result::<ProceedsRow>(conn)
-            .optional()?;
-            let Some(row) = row else {
+            let Some(Refill {
+                operation_id: Some(id),
+                proceeds,
+            }) = saved_refill(conn, &deposit.liquidation_id)?
+            else {
                 return Ok(());
             };
-            let proceeds: DebtProceeds = serde_json::from_str(&row.proceeds_json)?;
             ensure!(
                 deposit.proceeds == proceeds,
                 "resupply proceeds changed before scheduling"
             );
             let request = SupplyRequest {
-                id: row.operation_id,
+                id,
                 pool: proceeds.pool,
                 action: SupplyAction::Deposit {
                     source: SupplyWallet::Main,
@@ -155,15 +168,6 @@ impl SqliteWalStore {
         })
     }
 
-    pub(crate) fn wallet_funding_is_held(&self, ledger: Principal) -> Result<bool> {
-        self.get_conn()?.transaction(|conn| {
-            let withdrawal = table_exists(conn, "main_wallet_withdrawals")?
-                && super::main_wallet::main_withdrawal_pending(conn, ledger)?;
-            let resupply = table_exists(conn, "liquidation_resupply")? && wallet_has_reserved_proceeds(conn, ledger)?;
-            Ok(withdrawal || resupply)
-        })
-    }
-
     pub(crate) fn reserved_resupply_proceeds(
         &self,
         ledger: Principal,
@@ -171,28 +175,25 @@ impl SqliteWalStore {
         except_operation: Option<&str>,
     ) -> Result<Nat> {
         let mut conn = self.get_conn()?;
-        if !table_exists(&mut conn, "liquidation_resupply")? {
+        if !has_refill_column(&mut conn)? {
             return Ok(Nat::from(0u8));
         }
         reserved_proceeds(&mut conn, ledger, owner, except_operation)
     }
 }
 
-/// Checks which reservations exist in an older read-only journal.
-fn table_exists(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
+/// Supports read-only access before a writable startup upgrades the journal.
+fn has_refill_column(conn: &mut SqliteConnection) -> Result<bool> {
     #[derive(QueryableByName)]
-    struct Table {
-        #[diesel(sql_type = Text)]
-        name: String,
+    struct Column {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        present: bool,
     }
-
-    Ok(
-        diesel::sql_query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-            .bind::<Text, _>(name)
-            .get_result::<Table>(conn)
-            .optional()?
-            .is_some_and(|table| table.name == name),
+    Ok(diesel::sql_query(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('liquidation_results') WHERE name = 'resupply_json') AS present",
     )
+    .get_result::<Column>(conn)?
+    .present)
 }
 
 pub(super) fn wallet_has_reserved_proceeds(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
@@ -201,13 +202,23 @@ pub(super) fn wallet_has_reserved_proceeds(conn: &mut SqliteConnection, ledger: 
 
 /// Protects debt tokens that can arrive in Main before a refill is queued.
 pub(super) fn wallet_receipt_pending(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    Ok(wallet_receipt_bound(conn, ledger)?.is_none_or(|amount| amount != 0u8))
+    Ok(wallet_receipt_bound(conn, ledger)? != PendingCredit::Bounded(Nat::default()))
 }
 
-/// Returns the most a pending liquidation can pay into Main, or None for unknown proceeds.
-pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principal) -> Result<Option<Nat>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingCredit {
+    Bounded(Nat),
+    UnknownSince(i64),
+}
+
+/// Returns the credit limit or the start of the earliest outstanding receipt.
+pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principal) -> Result<PendingCredit> {
     #[derive(QueryableByName)]
     struct PendingReceipt {
+        #[diesel(sql_type = Nullable<Text>)]
+        scope_json: Option<String>,
+        #[diesel(sql_type = BigInt)]
+        created_at: i64,
         #[diesel(sql_type = Text)]
         request_json: String,
         #[diesel(sql_type = Nullable<Text>)]
@@ -215,12 +226,12 @@ pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principa
     }
 
     let mut limit = Nat::default();
+    let mut earliest = i64::MAX;
     let rows = diesel::sql_query(
-        "SELECT COALESCE(admission.request_json, intent.request_json) AS request_json, intent.receipt_json FROM liquidation_intents AS intent
-         JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = intent.intent_id
-         LEFT JOIN liquidation_admission AS admission ON admission.intent_id = intent.intent_id
+        "SELECT intent.scope_json, intent.request_json, intent.receipt_json, intent.created_at FROM liquidation_intents AS intent
          LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
-         WHERE intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ?)",
+         WHERE json_type(intent.scope_json, '$.supply_ingress') = 'object'
+         AND (intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ?)) ORDER BY intent.created_at",
     )
     .bind::<Integer, _>(super::LiquidationIntentStatus::Submitting as i32)
     .bind::<Integer, _>(super::LiquidationIntentStatus::Ambiguous as i32)
@@ -228,22 +239,19 @@ pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principa
     .bind::<Integer, _>(ResultStatus::Succeeded as i32)
     .load::<PendingReceipt>(conn)?;
     for row in rows {
-        let request: crate::executors::executor::ExecutorRequest = serde_json::from_str(&row.request_json)?;
-        let debt = request.debt_asset.asset_id();
-        let pays_main = match &request.swap_args {
-            Some(swap) => swap.receive_asset == debt && swap.receive_address.is_some(),
-            None => request.collateral_asset.asset_id() == debt,
-        };
-        if pays_main && ledger_of(&request.debt_asset).ok() == Some(ledger) {
-            if request.swap_args.is_some() {
-                return Ok(None);
+        use super::liquidation_intake::{IntentScope, MainProceeds};
+        let scope = IntentScope::decode(row.scope_json.as_deref(), &row.request_json)?;
+        if !matches!(scope.proceeds, MainProceeds::None) && scope.ledger == Some(ledger) {
+            earliest = earliest.min(row.created_at);
+            if matches!(scope.proceeds, MainProceeds::Swap) {
+                return Ok(PendingCredit::UnknownSince(earliest));
             }
             let Some(receipt) = row.receipt_json else {
-                return Ok(None);
+                return Ok(PendingCredit::UnknownSince(earliest));
             };
             let receipt: crate::stages::executor::ExecutionReceipt = serde_json::from_str(&receipt)?;
             let Some(result) = receipt.liquidation_result else {
-                return Ok(None);
+                return Ok(PendingCredit::UnknownSince(earliest));
             };
             let amounts = result.amounts;
             let upper = amounts
@@ -251,12 +259,12 @@ pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principa
                 .unwrap_or_default()
                 .max(amounts.collateral_received);
             if upper == 0u8 {
-                return Ok(None);
+                return Ok(PendingCredit::UnknownSince(earliest));
             }
             limit += upper;
         }
     }
-    Ok(Some(limit))
+    Ok(PendingCredit::Bounded(limit))
 }
 
 pub(super) fn reserved_proceeds(
@@ -277,25 +285,24 @@ fn wallet_proceeds(
     #[derive(QueryableByName)]
     struct WalletReservation {
         #[diesel(sql_type = Text)]
-        operation_id: String,
-        #[diesel(sql_type = Text)]
-        proceeds_json: String,
+        resupply_json: String,
         #[diesel(sql_type = Nullable<Text>)]
         state_json: Option<String>,
     }
     let rows = diesel::sql_query(
-        "SELECT resupply.operation_id, resupply.proceeds_json, operation.state_json \
-        FROM liquidation_resupply AS resupply LEFT JOIN supply_operations AS operation USING (operation_id) \
-        WHERE resupply.ledger = ? AND resupply.active = 1",
+        "SELECT resupply_json, operation.state_json FROM liquidation_results
+         LEFT JOIN supply_operations operation ON operation.operation_id = json_extract(resupply_json, '$.operation_id')
+         WHERE resupply_json IS NOT NULL AND json_extract(resupply_json, '$.operation_id') IS NOT NULL
+         AND json_extract(resupply_json, '$.proceeds.token.Icp.ledger') = ? AND operation.active IS NOT 0",
     )
     .bind::<Text, _>(ledger.to_text())
     .load::<WalletReservation>(conn)?;
     let mut reserved = Nat::from(0u8);
     for row in rows {
-        if except_operation == Some(row.operation_id.as_str()) {
+        let Refill { operation_id, proceeds } = serde_json::from_str(&row.resupply_json)?;
+        if except_operation == operation_id.as_deref() {
             continue;
         }
-        let proceeds: DebtProceeds = serde_json::from_str(&row.proceeds_json)?;
         if owner.is_some_and(|owner| owner != proceeds.owner) {
             continue;
         }
@@ -319,24 +326,7 @@ fn wallet_proceeds(
     Ok(reserved)
 }
 
-pub(super) fn finish_resupply(
-    conn: &mut SqliteConnection,
-    deposit: &ResupplyDeposit,
-    operation_id: &str,
-    fees: Option<Nat>,
-) -> Result<()> {
-    let changed = diesel::sql_query(
-        "UPDATE liquidation_resupply SET active = 0 WHERE liq_id = ? AND operation_id = ? AND active = 1",
-    )
-    .bind::<Text, _>(&deposit.liquidation_id)
-    .bind::<Text, _>(operation_id)
-    .execute(conn)?;
-    if changed == 0 {
-        return Ok(());
-    }
-    let Some(fees) = fees else {
-        return Ok(());
-    };
+pub(super) fn finish_resupply(conn: &mut SqliteConnection, deposit: &ResupplyDeposit, fees: Nat) -> Result<()> {
     #[derive(QueryableByName)]
     struct Metadata {
         #[diesel(sql_type = Text)]
@@ -362,11 +352,12 @@ pub(super) fn finish_resupply(
 }
 
 pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
+    if !has_refill_column(conn)? {
+        conn.batch_execute("ALTER TABLE liquidation_results ADD COLUMN resupply_json TEXT")?;
+    }
     conn.batch_execute(
-        "CREATE TABLE IF NOT EXISTS liquidation_resupply ( \
-         liq_id TEXT PRIMARY KEY NOT NULL REFERENCES liquidation_results(liq_id), operation_id TEXT UNIQUE NOT NULL, \
-         ledger TEXT NOT NULL, active INTEGER NOT NULL CHECK (active IN (0, 1)), proceeds_json TEXT NOT NULL); \
-         CREATE INDEX IF NOT EXISTS idx_liquidation_resupply_ledger ON liquidation_resupply (ledger) WHERE active = 1;",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_refill_operation
+         ON liquidation_results(json_extract(resupply_json, '$.operation_id')) WHERE resupply_json IS NOT NULL;",
     )?;
     Ok(())
 }

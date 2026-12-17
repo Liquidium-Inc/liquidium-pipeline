@@ -256,7 +256,7 @@ async fn pool_and_profile_are_independent_but_the_same_borrower_and_debt_pool_co
 async fn ingress_constraint_failure_rolls_back_both_intent_and_claim() {
     let journal = Journal::seeded();
     journal.store.get_conn().unwrap().batch_execute(
-        "CREATE TRIGGER refuse_ingress BEFORE INSERT ON liquidation_supply_ingress BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        "CREATE TRIGGER refuse_ingress BEFORE INSERT ON liquidation_intents WHEN json_type(NEW.scope_json, '$.supply_ingress') = 'object' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
     ).unwrap();
     assert!(journal.offer("fails", 4, 100).is_err());
     assert!(journal.store.get_intent("fails").await.unwrap().is_none());
@@ -268,38 +268,6 @@ async fn ingress_constraint_failure_rolls_back_both_intent_and_claim() {
         .batch_execute("DROP TRIGGER refuse_ingress")
         .unwrap();
     journal.offer("replacement", 5, 100).unwrap();
-}
-
-#[tokio::test]
-async fn keeps_legacy_intents_conservative_after_migration_and_restart() {
-    let journal = Journal::new();
-    let other_pool = position_key(1, 7);
-    let request = supply_request(journal.key, 4, 50u8);
-    journal
-        .store
-        .create_supply_submitting("legacy", &request, &signed_update(&request))
-        .await
-        .unwrap();
-    journal
-        .store
-        .get_conn()
-        .unwrap()
-        .batch_execute("DROP TABLE liquidation_supply_reservations; DROP TABLE liquidation_supply_positions;")
-        .unwrap();
-
-    let store = journal.reopen();
-    store.recover_submitting_as_ambiguous("restarted").await.unwrap();
-    store.initialize_supply_ceiling(other_pool, &100u8.into()).unwrap();
-    let other = supply_request(other_pool, 5, 50u8);
-    let create =
-        || store.create_supply_submitting_with_reservation("next", &other, &signed_update(&other), &observation(100u8));
-    create().unwrap();
-    assert!(store.get_intent("next").await.unwrap().is_some());
-
-    store
-        .mark_failed("legacy", None, None, "confirmed Lending refusal")
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -316,6 +284,10 @@ async fn timeout_preserves_the_claim_and_original_ingress_until_refusal() {
         .recover_submitting_as_ambiguous("restarted during ingress")
         .await
         .unwrap();
+    assert_eq!(
+        store.supply_read_checkpoint("timeout").await.unwrap(),
+        Some((100u8.into(), 1))
+    );
     let saved = store.get_supply_ingress("timeout").await.unwrap().unwrap();
     assert_eq!(saved.request_id, update.request_id);
     assert_eq!(saved.signed_update, update.signed_update);
@@ -563,31 +535,15 @@ async fn stale_submitting_ingress_is_visible_without_restarting() {
 #[tokio::test]
 async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refill() {
     use crate::liquidation::share_position_adapter::ledger_of;
-    use crate::persistance::main_wallet::MainWithdrawal;
 
     let journal = Journal::seeded();
     let mut supply = supply_request(journal.key, 4, 10u8);
     supply.swap_args = None;
     supply.collateral_asset = supply.debt_asset.clone();
     let ledger = ledger_of(&supply.debt_asset).unwrap();
-    let withdrawal = MainWithdrawal {
-        id: "operator".into(),
-        owner: supply.liquidation.receiver_address,
-        ledger,
-        lending: principal(8),
-        network: "https://icp0.io".into(),
-        created_at: 1,
-        prepared: None,
-    };
-    journal.store.begin_main_withdrawal(&withdrawal).unwrap();
     journal.claim("incoming", &supply, 200).unwrap();
-    assert!(journal.store.wallet_funding_is_held(ledger).unwrap());
     assert!(!journal.store.main_approval_allowed(ledger).await.unwrap());
     assert!(journal.store.main_approval_allowed(principal(77)).await.unwrap());
-    journal.store.finish_main_withdrawal(&withdrawal.id).unwrap();
-
-    journal.store.begin_main_withdrawal(&withdrawal).unwrap();
-    journal.store.finish_main_withdrawal(&withdrawal.id).unwrap();
     let wallet = tests::request();
     let error = journal.store.create_submitting("wallet", &wallet).await.unwrap_err();
     assert!(matches!(

@@ -322,10 +322,16 @@ async fn lost_wallet_reply_settles_only_its_original_claim_once() {
             .with_arg(candid::encode_args((&request.liquidation, &request.min_collateral_amount)).unwrap())
             .sign()
             .unwrap();
-        let revision = db.begin_main_read("test", owner, debt_ledger()).unwrap();
+        use crate::liquidation::funding_policy::MainFunds;
         let raw = Nat::from(OFFER + 10);
-        db.finish_main_read(debt_ledger(), revision, &raw, None).unwrap();
-        db.admit_wallet("lost", &request, &update, &1u8.into()).unwrap();
+        let funds = MainFunds::preview(&db, owner, debt_ledger(), raw.clone()).unwrap();
+        db.admit_wallet("lost", &request, &update, &1u8.into(), &funds).unwrap();
+        assert_eq!(
+            MainFunds::preview(&db, owner, debt_ledger(), raw.clone())
+                .unwrap()
+                .available(),
+            9u8
+        );
         db.mark_ambiguous("lost", "timeout", None).await.unwrap();
         let mut agent = MockPipelineAgent::new();
         agent.expect_read_ingress_status().once().returning(move |_, id| {
@@ -356,8 +362,12 @@ async fn lost_wallet_reply_settles_only_its_original_claim_once() {
             (usize::from(accepted), usize::from(!accepted))
         );
         assert_eq!(recovery.resolve_ambiguous().await.unwrap(), RecoverySummary::default());
-        let free = db.main_preview(debt_ledger(), owner, &raw).unwrap();
-        assert_eq!(free, if accepted { Nat::from(9u8) } else { raw });
+        let current = if accepted { Nat::from(9u8) } else { raw };
+        let free = MainFunds::preview(&db, owner, debt_ledger(), current.clone())
+            .unwrap()
+            .available();
+        assert_eq!(free, current);
+        assert!(db.main_obligations(owner, debt_ledger()).unwrap().debits.is_empty());
     }
 }
 
@@ -572,7 +582,7 @@ async fn recovery_holds_a_saved_ingress_with_a_mismatched_request_id() {
     let mut update = fixture.update.clone();
     update.arg.push(0);
     let mut conn = SqliteConnection::establish(fixture.file.path().to_str().unwrap()).unwrap();
-    diesel::sql_query("UPDATE liquidation_supply_ingress SET signed_update_json = ? WHERE intent_id = ?")
+    diesel::sql_query("UPDATE liquidation_intents SET scope_json = json_set(scope_json, '$.supply_ingress', json(?)) WHERE intent_id = ?")
         .bind::<Text, _>(serde_json::to_string(&update).unwrap())
         .bind::<Text, _>(INTENT_ID)
         .execute(&mut conn)
