@@ -685,7 +685,7 @@ async fn a_failed_collateral_delivery_only_guards_main_once_the_swap_can_start()
     use crate::{liquidation::share_position_adapter::ledger_of, persistance::resupply::PendingCredit};
     use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let mut offer = supply_request(journal.key, 4, 10u8);
     let owner = offer.liquidation.receiver_address;
     let ledger = ledger_of(&offer.debt_asset).unwrap();
