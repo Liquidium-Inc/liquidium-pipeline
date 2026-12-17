@@ -631,6 +631,25 @@ async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refi
     }
 }
 
+#[test]
+fn read_only_quotes_use_chain_shares_only_when_the_reservation_schema_is_absent() {
+    let journal = Journal::new();
+    let mut conn = journal.store.get_conn().unwrap();
+    let reader = SqliteWalStore::new_read_only_with_busy_timeout(journal.file.path().to_str().unwrap(), 500).unwrap();
+    let quote = || reader.funding_position_snapshot(journal.key, observation(37u8));
+    conn.batch_execute("DROP TABLE liquidation_supply_positions").unwrap();
+    assert!(quote().is_err());
+    conn.batch_execute("DROP TABLE liquidation_supply_reservations; DROP TABLE liquidation_supply_ingress")
+        .unwrap();
+    assert_eq!(quote().unwrap().shares, Nat::from(37u8));
+    assert!(
+        journal
+            .store
+            .funding_position_snapshot(journal.key, observation(37u8))
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn operator_absence_cannot_release_an_intent_with_a_saved_acceptance() {
     let journal = Journal::seeded();
