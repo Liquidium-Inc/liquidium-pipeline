@@ -152,6 +152,40 @@ async fn overlapping_swaps_earmark_each_block_once_before_and_after_a_refill() {
 }
 
 #[tokio::test]
+async fn a_shared_sweep_releases_only_the_members_with_saved_refills() {
+    let file = NamedTempFile::new().unwrap();
+    let db = store(&file);
+    let proceeds = ready(&db, 100_000).await;
+    let ledger = ledger_of(&proceeds.token).unwrap();
+    let mut row = db.get_result("42").await.unwrap().unwrap();
+    let mut meta: LiqMetaWrapper = serde_json::from_str(&row.meta_json).unwrap();
+    let mut holding = crate::persistance::ShareHolding::new(proceeds.profile, proceeds.pool, 100_000u64.into(), 0);
+    holding.arrived = 100_000u64.into();
+    holding.withdrawn = holding.seized.clone();
+    holding.released_at = Some(1);
+    meta.share_holding = Some(holding);
+    db.get_conn()
+        .unwrap()
+        .batch_execute(&format!(
+            "INSERT INTO payout_members(network, ledger, block, pool, outflow, input, owner_id, net)
+         VALUES ('test', '{ledger}', '500', '{pool}', 'a', '401', '42', '100000'),
+                ('test', '{ledger}', '500', '{pool}', 'b', '402', '43', '100000')",
+            pool = proceeds.pool
+        ))
+        .unwrap();
+    for (id, remaining) in [(42u128, 100_000u64), (43, 0)] {
+        row.id = id.to_string();
+        meta.receipt.liquidation_result.as_mut().unwrap().id = id;
+        row.meta_json = serde_json::to_string(&meta).unwrap();
+        db.upsert_result(row.clone()).await.unwrap();
+        db.finish_with_resupply(&row.id, proceeds.clone()).await.unwrap();
+        let matched = db.refill_credits_since(proceeds.owner, ledger, 0).unwrap();
+        assert_eq!(matched.unmatched(500, 200_000u64.into()), remaining);
+        assert_eq!(matched.unmatched(501, 200_000u64.into()), 200_000u64);
+    }
+}
+
+#[tokio::test]
 async fn a_funding_receipt_restarts_the_credit_window_after_a_long_wait() {
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
