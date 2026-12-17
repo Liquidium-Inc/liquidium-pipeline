@@ -61,5 +61,15 @@ fn frozen_pools_leave_old_refills_queued_and_reject_manual_requests() {
     SupplyOperations::finish_preparation(&mut op, frozen()).unwrap();
     assert!(matches!(op.phase, SupplyPhase::Queued));
     assert!(op.can_advance());
+    assert!(!op.review_due());
+    op.phase = funding();
+    op.review_started_at = Some(0);
+    SupplyOperations::finish_preparation(&mut op, Ok(())).unwrap();
+    assert!(!op.review_due());
+    op.resupply_wallet_debit = Some(99u8.into());
+    SupplyOperations::finish_preparation(&mut op, frozen()).unwrap();
+    assert!(matches!(op.phase, SupplyPhase::Queued));
+    assert!(op.resupply_wallet_debit.is_none());
+    assert_eq!(op.created_at, 0);
     assert!(SupplyOperations::finish_preparation(&mut op, Err(PreparationError::Pending("offline".into()))).is_err());
 }

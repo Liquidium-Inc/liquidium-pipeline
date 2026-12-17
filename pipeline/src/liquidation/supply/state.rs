@@ -149,6 +149,8 @@ pub struct SupplyOperation {
     pub phase: SupplyPhase,
     pub token: Option<ChainToken>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) review_started_at: Option<i64>,
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) withdrawal_payout: Option<WithdrawalPayout>,
@@ -175,6 +177,7 @@ impl SupplyOperation {
             phase: SupplyPhase::Queued,
             token: None,
             created_at: now_ts(),
+            review_started_at: None,
             note: None,
             withdrawal_payout: None,
             credit_event_cursor: None,
@@ -218,9 +221,14 @@ impl SupplyOperation {
         self.active() && !matches!(self.phase, SupplyPhase::NeedsReview { .. })
     }
 
-    /// Returns true after an unresolved operation has waited more than one hour.
+    /// Starts a fresh review window without changing the audit timestamp.
+    pub(super) fn restart_review(&mut self) {
+        self.review_started_at = Some(now_ts());
+    }
+
+    /// Returns true after an unresolved phase has waited more than one hour.
     pub(super) fn review_due(&self) -> bool {
-        now_ts() - self.created_at > OPERATION_REVIEW_SECS
+        now_ts().saturating_sub(self.review_started_at.unwrap_or(self.created_at)) > OPERATION_REVIEW_SECS
     }
 
     pub fn status(&self) -> &'static str {
@@ -252,6 +260,7 @@ impl SupplyOperation {
     pub(super) fn recheck(&mut self) {
         if let SupplyPhase::NeedsReview { previous, .. } = &self.phase {
             self.phase = *previous.clone();
+            self.restart_review();
         }
     }
 

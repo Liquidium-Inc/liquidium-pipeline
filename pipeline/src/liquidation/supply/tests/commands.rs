@@ -2,6 +2,19 @@ use super::*;
 use crate::liquidation::supply_service::commands::validate_absence;
 
 #[test]
+fn rechecking_an_old_credit_preserves_the_cursor_and_restarts_the_review_window() {
+    let mut op = operation(crediting());
+    op.created_at = 0;
+    op.credit_event_cursor = Some(25);
+    op.park("check the credit");
+    op.recheck();
+    let saved: SupplyOperation = serde_json::from_slice(&serde_json::to_vec(&op).unwrap()).unwrap();
+    assert_eq!(saved.created_at, 0);
+    assert_eq!(saved.credit_event_cursor, Some(25));
+    assert!(!saved.review_due());
+}
+
+#[test]
 fn an_operator_block_receipt_must_be_numeric() {
     assert_eq!(super::super::ledger_block("12_345").unwrap(), 12_345);
     assert!(matches!(
