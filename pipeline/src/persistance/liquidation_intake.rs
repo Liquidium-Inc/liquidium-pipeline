@@ -569,7 +569,7 @@ impl LiquidationIntentStore for SqliteWalStore {
                         profile,
                     }
                 });
-            super::supply_records::record_holding_scope(conn, liquidation_id, scope)?;
+            super::supply_records::record_holding_scope(conn, liquidation_id, scope, None)?;
             Ok(())
         })
     }

@@ -54,12 +54,10 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
                 liq_id TEXT PRIMARY KEY NOT NULL,
                 pool TEXT,
                 profile TEXT,
-                CHECK ((pool IS NULL) = (profile IS NULL))
-             );
-             CREATE TABLE IF NOT EXISTS liquidation_holding_scope_evidence (
-                liq_id TEXT PRIMARY KEY NOT NULL,
-                evidence TEXT NOT NULL,
-                recorded_at BIGINT NOT NULL
+                evidence TEXT,
+                recorded_at BIGINT,
+                CHECK ((pool IS NULL) = (profile IS NULL)),
+                CHECK ((evidence IS NULL) = (recorded_at IS NULL))
              );"
         ))?;
         Ok(())
@@ -366,18 +364,25 @@ pub(crate) enum HoldingScope {
     Shares { pool: Principal, profile: Principal },
 }
 
-pub(super) fn record_holding_scope(conn: &mut SqliteConnection, id: &str, scope: HoldingScope) -> Result<()> {
+pub(super) fn record_holding_scope(
+    conn: &mut SqliteConnection,
+    id: &str,
+    scope: HoldingScope,
+    evidence: Option<&str>,
+) -> Result<()> {
     let (pool, profile) = match scope {
         HoldingScope::NoShares => (None, None),
         HoldingScope::Shares { pool, profile } => (Some(pool.to_text()), Some(profile.to_text())),
     };
     diesel::sql_query(
-        "INSERT INTO liquidation_holding_scope (liq_id, pool, profile) VALUES (?, ?, ?)
+        "INSERT INTO liquidation_holding_scope (liq_id, pool, profile, evidence, recorded_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(liq_id) DO NOTHING",
     )
     .bind::<Text, _>(id)
     .bind::<Nullable<Text>, _>(pool)
     .bind::<Nullable<Text>, _>(profile)
+    .bind::<Nullable<Text>, _>(evidence)
+    .bind::<Nullable<BigInt>, _>(evidence.map(|_| crate::utils::now_ts()))
     .execute(conn)?;
     Ok(())
 }
@@ -443,22 +448,14 @@ impl SqliteWalStore {
                 find_unscoped_holding(conn, 0, Some(id))?.is_some(),
                 "liquidation has no unscoped holding"
             );
-            record_holding_scope(conn, id, scope)?;
-            diesel::sql_query(
-                "INSERT INTO liquidation_holding_scope_evidence (liq_id, evidence, recorded_at) VALUES (?, ?, ?)",
-            )
-            .bind::<Text, _>(id)
-            .bind::<Text, _>(evidence)
-            .bind::<BigInt, _>(crate::utils::now_ts())
-            .execute(conn)?;
-            Ok(())
+            record_holding_scope(conn, id, scope, Some(evidence))
         })
     }
 
     pub(crate) fn record_holding_scope(&self, id: &str, scope: HoldingScope) -> Result<()> {
         self.ensure_writable()?;
         let mut conn = self.get_conn()?;
-        record_holding_scope(&mut conn, id, scope)
+        record_holding_scope(&mut conn, id, scope, None)
     }
 }
 
