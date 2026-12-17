@@ -249,15 +249,12 @@ impl SupplyOperations {
         .map_err(|e| e.to_string())?;
         let subaccount = self.deposit_subaccount(profile, pool).await?;
         let sender = self.sender(source, &operation.request.id).await?;
-=======
-        let sender = self.sender(source).await?;
         if operation.resupply.is_some()
             && operation.funding_attempt == LedgerTransferAttempt::First
             && self.refill_pool(pool).await?.frozen
         {
             return Self::finish_preparation(operation, Err(PreparationError::Frozen));
         }
->>>>>>> feat/independent-collateral
         send_deposit_funding(&self.wal, operation, &sender, subaccount).await
     }
 
