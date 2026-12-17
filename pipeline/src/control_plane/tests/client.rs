@@ -57,13 +57,23 @@ async fn supply_route_prefers_the_socket_to_an_unowned_local_journal() {
         writer.write_all(&reply).await.expect("write");
     });
 
-    let reply = run_supply_command(&path, SupplyCommand::Status { id: "saved".into() }, async {
+    let reply = run_supply_command(&path, None, SupplyCommand::Status { id: "saved".into() }, async {
         panic!("daemon commands must not load local credentials")
     })
     .await;
     assert!(matches!(reply, Err(SupplyError::NotFound)));
     assert!(!db_dir.exists());
     server.await.unwrap();
+
+    let retry = run_supply_command(
+        &path,
+        Some(SupplyBackend::Daemon),
+        SupplyCommand::Status { id: "saved".into() },
+        async { panic!("a lost daemon must never open a second journal") },
+    )
+    .await;
+    assert!(matches!(retry, Err(SupplyError::Unavailable(_))));
+    assert!(!db_dir.exists());
 
     assert!(matches!(
         supply_route(&path, &db_path).await.unwrap(),

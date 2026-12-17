@@ -484,7 +484,7 @@ async fn parked_liquidation_shares_remain_reserved_for_manual_withdrawals() {
 }
 
 #[tokio::test]
-async fn a_manual_supply_operation_keeps_the_automatic_withdrawal_waiting() {
+async fn a_queued_main_deposit_does_not_prevent_withdrawing_held_shares() {
     use crate::liquidation::supply_service::{SupplyAction, SupplyRequest, SupplyWallet};
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
     fixture
@@ -503,7 +503,13 @@ async fn a_manual_supply_operation_keeps_the_automatic_withdrawal_waiting() {
             "http://localhost:8000".into(),
         )
         .unwrap();
-    fixture.tick(MockSharePositions::new()).await;
-    assert!(fixture.holding("7").await.open.is_none());
+    assert!(fixture.wal.supply_pool_busy(pool()).unwrap());
+    let mut positions = liquid_pool(1_000_000, SEIZED + 50);
+    accept(&mut positions, SEIZED, SEIZED, "withdraw_1");
+    fixture.tick(positions).await;
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Accepted { .. })
+    ));
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
 }
