@@ -219,12 +219,13 @@ pub(super) fn wallet_receipt_pending(conn: &mut SqliteConnection, ledger: Princi
         "SELECT intent.request_json FROM liquidation_intents AS intent
          JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = intent.intent_id
          LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
-         WHERE intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ?)",
+         WHERE intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?)",
     )
     .bind::<Integer, _>(super::LiquidationIntentStatus::Submitting as i32)
     .bind::<Integer, _>(super::LiquidationIntentStatus::Ambiguous as i32)
     .bind::<Integer, _>(super::LiquidationIntentStatus::Accepted as i32)
     .bind::<Integer, _>(ResultStatus::Succeeded as i32)
+    .bind::<Integer, _>(ResultStatus::FailedPermanent as i32)
     .load::<PendingReceipt>(conn)?;
     for row in rows {
         let request: crate::executors::executor::ExecutorRequest = serde_json::from_str(&row.request_json)?;

@@ -613,13 +613,22 @@ async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refi
     let receipt = accepted(&supply, 10, 10, TransferStatus::Success);
     journal.store.mark_accepted("incoming", "42", &receipt).await.unwrap();
     assert!(!journal.store.main_approval_allowed(ledger).await.unwrap());
-    journal
-        .store
-        .get_conn()
-        .unwrap()
-        .batch_execute("UPDATE liquidation_results SET status = 2 WHERE liq_id = '42'")
-        .unwrap();
-    assert!(journal.store.main_approval_allowed(ledger).await.unwrap());
+    for (status, released) in [
+        (ResultStatus::OperatorRequired, false),
+        (ResultStatus::FailedPermanent, true),
+        (ResultStatus::Succeeded, true),
+    ] {
+        journal
+            .store
+            .get_conn()
+            .unwrap()
+            .batch_execute(&format!(
+                "UPDATE liquidation_results SET status = {} WHERE liq_id = '42'",
+                status as i32
+            ))
+            .unwrap();
+        assert_eq!(journal.store.main_approval_allowed(ledger).await.unwrap(), released);
+    }
 }
 
 #[tokio::test]

@@ -167,6 +167,10 @@ impl SupplyOperations {
             operation = reload_timed_out_operation(&self.wal, &saved.request.id)?;
         }
         if let Err(error) = self.wal.save_supply_operation(&operation) {
+            if error.is::<crate::persistance::main_wallet::MainWalletHold>() {
+                tracing::debug!(operation_id = %saved.request.id, %error, "Deferring supply funding");
+                return Ok(());
+            }
             let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() else {
                 return Err(error);
             };
