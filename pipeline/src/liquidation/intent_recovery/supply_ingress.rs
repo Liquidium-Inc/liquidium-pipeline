@@ -113,7 +113,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                         && original.buy_bad_debt == expected.buy_bad_debt,
                     "Lending event does not match the saved supply ingress"
                 );
-                let liquidation_id = result.id.to_string().parse::<u128>()?;
+                let liquidation_id = u128::try_from(&result.id.0)?;
                 let result = crate::liquidation::lending_queries::get_supply_funded_liquidation(
                     self.agent.as_ref(),
                     &self.lending_canister,
