@@ -242,6 +242,8 @@ fn settled(conn: &mut SqliteConnection, ledger: Principal) -> Result<i64> {
         total: i64,
     }
     Ok(diesel::sql_query("SELECT
+        (SELECT COUNT(*) FROM liquidation_results WHERE resupply_json IS NOT NULL AND
+            json_extract(resupply_json, '$.proceeds.token.Icp.ledger') = ?) +
         (SELECT COUNT(*) FROM liquidation_intents WHERE status IN (?,?) AND
             CASE WHEN scope_json IS NOT NULL THEN json_extract(scope_json,'$.ledger')
             WHEN json_valid(request_json) THEN json_extract(request_json,'$.debt_asset.Icp.ledger') END = ?) +
@@ -251,6 +253,7 @@ fn settled(conn: &mut SqliteConnection, ledger: Principal) -> Result<i64> {
             json_extract(state_json,'$.token.Icp.ledger') = ? AND json_extract(state_json,'$.request.action.Deposit.source') = 'Main'
             AND (active = 0 OR json_type(state_json,'$.phase.Crediting') = 'object'
                 OR json_type(state_json,'$.phase.NeedsReview.previous.Crediting') = 'object') END) AS total")
+        .bind::<Text, _>(ledger.to_text())
         .bind::<Integer, _>(Status::Accepted as i32)
         .bind::<Integer, _>(Status::Failed as i32)
         .bind::<Text, _>(ledger.to_text())

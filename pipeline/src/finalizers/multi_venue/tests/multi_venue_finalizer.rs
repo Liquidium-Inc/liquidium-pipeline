@@ -2863,6 +2863,46 @@ mod share_row_reconcile {
     }
 
     #[tokio::test]
+    async fn closing_a_missing_payout_retires_only_dust_without_confirmed_proceeds() {
+        let limit = share_request_receipt().request.collateral_asset.fee() * 10u8;
+        let desk = one_venue_finalizer();
+        for (rest, arrived, retire) in [
+            (Nat::default(), 0u8, true),
+            (limit.clone() - 1u8, 0, true),
+            (limit.clone(), 0, true),
+            (limit.clone() + 1u8, 0, false),
+            (limit, 5, false),
+        ] {
+            let (receipt, wal) = parked_holding(Some(OpenWithdraw::Accepted {
+                amount: 40_000u64.into(),
+                outflow_id: "outflow-7".into(),
+                after_index: 5,
+                at: 1,
+            }));
+            let mut wrapper = wal.wrapper();
+            let holding = wrapper.share_holding.as_mut().unwrap();
+            holding.withdrawn = 40_000u64.into();
+            holding.seized = holding.withdrawn.clone() + rest.clone();
+            holding.arrived = arrived.into();
+            wal.replace_wrapper(&wrapper);
+            let close = ReconcileAction::ClosePayout("combined in block 42".into());
+            desk.reconcile(&wal, &request(&receipt, close)).await.unwrap();
+            let holding = wal.wrapper().share_holding.unwrap();
+            assert!(holding.open.is_none());
+            assert_eq!(holding.unresolved_payouts.len(), 1);
+            if retire {
+                assert_eq!(status(&wal), ResultStatus::Unresumable);
+                assert_eq!(holding.remaining(), 0u8);
+                assert_eq!(holding.written_off, rest);
+            } else {
+                assert_eq!(status(&wal), ResultStatus::HeldAsShares);
+                assert_eq!(holding.remaining(), rest);
+                assert_eq!(holding.next_try_at, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn show_keeps_the_reason_and_amount_after_closing_a_share_payout() {
         let amount = Nat::from(40_000u64);
         let (receipt, wal) = parked_holding(Some(OpenWithdraw::Accepted {

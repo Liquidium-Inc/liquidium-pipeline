@@ -105,6 +105,43 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         Ok(index)
     }
 
+    /// Reads a bounded, contiguous window including mints and transfers with their ledger indices.
+    pub async fn verified_entries_since(
+        &self,
+        ledger: Principal,
+        account: Account,
+        since_nanos: u64,
+    ) -> Result<Vec<AccountEntry>, String> {
+        let index = self.ensure_synced(ledger).await?;
+        let mut entries = Vec::new();
+        let mut before = None;
+        let mut previous_time = u64::MAX;
+        for _ in 0..10 {
+            let page = self
+                .account_page(index, account, before, 100, IndexRead::Replicated)
+                .await?;
+            if page.is_empty() {
+                return Ok(entries);
+            }
+            for entry in page {
+                if before.is_some_and(|cursor| entry.index >= cursor) {
+                    return Err("account history did not advance".into());
+                }
+                before = Some(entry.index);
+                let at = entry.timestamp_nanos.ok_or("missing block time")?;
+                if at == 0 || at > previous_time {
+                    return Err("account history is out of order".into());
+                }
+                if at < since_nanos {
+                    return Ok(entries);
+                }
+                previous_time = at;
+                entries.push(entry);
+            }
+        }
+        Err("account history exceeds the verification window".into())
+    }
+
     /// Checks that the account index covers the ledger tip observed after a balance read.
     async fn ensure_synced(&self, ledger: Principal) -> Result<Principal, String> {
         #[derive(CandidType)]
@@ -391,37 +428,17 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
         account: Account,
         since_nanos: u64,
     ) -> Result<Vec<LedgerTransfer>, String> {
-        let index = self.ensure_synced(ledger).await?;
-        let mut transfers = Vec::new();
-        let mut before = None;
-        let mut previous_time = u64::MAX;
-        for _ in 0..10 {
-            let page = self
-                .account_page(index, account, before, 100, IndexRead::Replicated)
-                .await?;
-            if page.is_empty() {
-                return Ok(transfers);
-            }
-            for entry in page {
-                if before.is_some_and(|cursor| entry.index >= cursor) {
-                    return Err("account history did not advance".into());
-                }
-                before = Some(entry.index);
-                let at = entry.timestamp_nanos.ok_or("missing block time")?;
-                if at == 0 || at > previous_time {
-                    return Err("account history is out of order".into());
-                }
-                if at < since_nanos {
-                    return Ok(transfers);
-                }
-                previous_time = at;
-                if !entry.debit_only() {
-                    let (transfer, _) = entry.transfer.ok_or("unidentified account movement")?;
-                    transfers.push(transfer);
-                }
-            }
-        }
-        Err("account history exceeds the verification window".into())
+        self.verified_entries_since(ledger, account, since_nanos)
+            .await?
+            .into_iter()
+            .filter(|entry| !entry.debit_only())
+            .map(|entry| {
+                entry
+                    .transfer
+                    .map(|(tx, _)| tx)
+                    .ok_or_else(|| "unidentified account movement".into())
+            })
+            .collect()
     }
 
     async fn newest_index(&self, ledger: Principal, account: Account) -> Result<u64, String> {

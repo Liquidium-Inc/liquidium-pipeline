@@ -981,6 +981,32 @@ pub(in crate::persistance) mod tests {
     }
 
     #[tokio::test]
+    async fn pending_debts_use_saved_scope_and_read_released_wallet_requests() {
+        use diesel::connection::SimpleConnection;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
+        let offer = request();
+        let debt = (offer.liquidation.borrower, offer.liquidation.debt_pool_id);
+        store.create_submitting("old", &offer).await.unwrap();
+        store.get_conn().unwrap().batch_execute(
+            "UPDATE liquidation_intents SET scope_json = NULL, request_json = json_remove(request_json, '$.funding')"
+        ).unwrap();
+        assert!(store.pending_debts().unwrap().contains(&debt));
+        let mut other = offer.clone();
+        other.liquidation.borrower = Principal::self_authenticating(b"other");
+        store.create_submitting("new", &other).await.unwrap();
+        store
+            .get_conn()
+            .unwrap()
+            .batch_execute("UPDATE liquidation_intents SET request_json = '{}' WHERE intent_id = 'new'")
+            .unwrap();
+        assert_eq!(store.pending_debts().unwrap().len(), 2);
+        assert!(store.create_submitting("duplicate", &other).await.is_err());
+        other.liquidation.borrower = Principal::self_authenticating(b"unrelated");
+        store.create_submitting("different", &other).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn verified_wallet_absence_releases_only_an_old_unanswered_offer() {
         use diesel::RunQueryDsl;
 
@@ -1003,7 +1029,18 @@ pub(in crate::persistance) mod tests {
         assert!(reconcile("saved").is_err());
         assert!(store.record_wallet_absence("lost", "", "blocks").is_err());
         assert!(store.record_wallet_absence("lost", "events", " ").is_err());
+        let owner = offer.liquidation.receiver_address;
+        let ledger = crate::liquidation::share_position_adapter::ledger_of(&offer.debt_asset).unwrap();
+        let available = || {
+            crate::liquidation::funding_policy::MainFunds::preview(&store, owner, ledger, 300_000u64.into())
+                .unwrap()
+                .available()
+        };
+        assert_eq!(available(), 80_000u64);
+        store.record_topup(ledger, 42, &50_000u64.into()).unwrap();
         reconcile("lost").unwrap();
+        assert_eq!(available(), 190_000u64);
+        assert!(store.verified_topup(ledger, 42, &50_000u64.into()).unwrap());
         assert!(reconcile("lost").is_err());
         assert!(!store.pending_debts().unwrap().contains(&debt));
         let saved = store.get_intent("lost").await.unwrap().unwrap();

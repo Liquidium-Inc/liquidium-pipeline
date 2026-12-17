@@ -252,6 +252,19 @@ enum Commands {
         action: Option<SupplyReconcileAction>,
     },
 
+    /// Closes a failed supply payout only after verifying that retries ended and no payment landed.
+    SupplyCollateralAbsent {
+        id: u128,
+        #[arg(long)]
+        db_path: PathBuf,
+        /// Identifies the terminal Lending outflow with no remaining retries.
+        #[arg(long)]
+        lending_evidence: String,
+        /// Identifies the ledger history checked for the missing payout.
+        #[arg(long)]
+        ledger_evidence: String,
+    },
+
     /// Records an operator's verified absence of a wallet liquidation while the daemon is stopped.
     WalletIntentAbsent {
         id: String,
@@ -653,6 +666,36 @@ async fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("Reconcile failed: {}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::SupplyCollateralAbsent {
+            id,
+            db_path,
+            lending_evidence,
+            ledger_evidence,
+        } => {
+            let result: anyhow::Result<()> = async {
+                anyhow::ensure!(db_path.is_file(), "execution journal does not exist");
+                let Some(_lease) = control_plane::try_acquire_db_lock(&db_path)? else {
+                    anyhow::bail!("stop the daemon before closing a collateral payout");
+                };
+                let path = db_path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid journal path"))?;
+                let db = persistance::sqlite::SqliteWalStore::new(path)?;
+                stages::settlement_watcher::record_collateral_absence(&db, id, &lending_evidence, &ledger_evidence)
+                    .await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    println!("Recorded terminal collateral failure for liquidation {id}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Collateral reconciliation failed: {error:#}");
                     ExitCode::FAILURE
                 }
             }

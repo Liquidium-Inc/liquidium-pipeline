@@ -8,6 +8,8 @@ mod config;
 mod eligibility;
 #[path = "funding_policy/main_funds.rs"]
 mod main_funds;
+#[cfg(test)]
+pub(crate) use main_funds::unverified_amount;
 pub(crate) use main_funds::{MainFunds, read_main};
 
 pub use budget::{FundingBudget, FundingCandidate, SelectedFunding};

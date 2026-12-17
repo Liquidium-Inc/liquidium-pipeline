@@ -128,6 +128,7 @@ pub(super) fn refresh_withdraw_deposit_address(app: &mut App, ui_tx: &mpsc::Unbo
 
 /// Opens the transfer form without requesting an exchange deposit address.
 pub(super) fn open_withdraw_panel(app: &mut App) {
+    app.address_scroll.set(0);
     if let Some(balances) = &app.balances
         && let Some(selected) = balances.rows.get(app.balances_selected)
         && let Some(idx) = app.withdraw_assets.iter().position(|a| a == &selected.asset)
