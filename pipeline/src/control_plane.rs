@@ -11,8 +11,9 @@
 //!   `/run` or `/tmp`.
 //!
 //! Protocol:
-//! - Client sends one line: `pause`, `resume`, or `reconcile <json>`.
-//! - Pause/resume/reconcile return text ending in `ok\n` or `err:<reason>\n`.
+//! - Client sends one newline-terminated request (`pause\n`, `resume\n`, or `reconcile <json>\n`).
+//! - Successful replies end with `ok\n`. Reconcile sends its report lines before `ok\n`.
+//! - Failed requests return `err:<reason>\n`.
 //! - Connection is closed after the reply.
 
 use std::io::ErrorKind;
