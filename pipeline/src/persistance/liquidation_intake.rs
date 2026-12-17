@@ -50,6 +50,34 @@ fn first_status(receipt: &ExecutionReceipt, liquidation: &LiquidationResult) -> 
 }
 
 impl SqliteWalStore {
+    /// Counts journaled share claims, credits and outcomes for one position.
+    pub(crate) fn supply_revision(&self, key: SupplyPositionKey) -> Result<i64> {
+        #[derive(QueryableByName)]
+        struct Revision {
+            #[diesel(sql_type = BigInt)]
+            revision: i64,
+        }
+        let row = diesel::sql_query(
+            "SELECT
+             (SELECT COUNT(*) FROM withdrawal_attempts WHERE pool = ?1 AND profile = ?2) +
+             (SELECT COALESCE(SUM(2 - active), 0) FROM supply_operations WHERE pool = ?1
+              AND COALESCE(json_extract(state_json,'$.withdrawal_claim[0]'),
+                           json_extract(state_json,'$.deposit_credit[0]')) = ?2) +
+             (SELECT COALESCE(SUM(1 + (status IN (?3, ?4))), 0) FROM liquidation_intents
+              WHERE (json_extract(scope_json,'$.debt_pool') = ?1
+                     AND json_extract(scope_json,'$.funding.Supply.profile') = ?2
+                     AND json_type(scope_json,'$.supply_claim') = 'object')
+                 OR (json_extract(scope_json,'$.collateral_pool') = ?1
+                     AND json_extract(scope_json,'$.receiver') = ?2)) AS revision",
+        )
+        .bind::<Text, _>(key.pool.to_text())
+        .bind::<Text, _>(key.profile.to_text())
+        .bind::<Integer, _>(LiquidationIntentStatus::Accepted as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
+        .get_result::<Revision>(&mut self.get_conn()?)?;
+        Ok(row.revision)
+    }
+
     pub(crate) fn pending_debts(&self) -> Result<std::collections::HashSet<(Principal, Principal)>> {
         Ok(open_intents(&mut *self.get_conn()?)?
             .into_iter()
@@ -460,36 +488,30 @@ impl LiquidationIntentStore for SqliteWalStore {
         struct Baseline {
             #[diesel(sql_type = Text)]
             observed: String,
-            #[diesel(sql_type = BigInt)]
-            revision: i64,
+            #[diesel(sql_type = Text)]
+            profile: String,
+            #[diesel(sql_type = Text)]
+            pool: String,
         }
         let row = diesel::sql_query(
-            "WITH saved AS (
-                SELECT json_extract(scope_json,'$.supply_before') AS observed,
-                       json_extract(scope_json,'$.debt_pool') AS pool,
-                       json_extract(scope_json,'$.funding.Supply.profile') AS profile
-                FROM liquidation_intents WHERE intent_id = ?
-                AND json_type(scope_json,'$.supply_before') = 'text'
-                AND json_type(scope_json,'$.supply_claim') = 'object'
-            )
-            SELECT observed,
-            (SELECT COALESCE(SUM(1 + (1 - m.active)), 0) FROM supply_operations m WHERE m.pool=saved.pool
-                AND CASE WHEN json_valid(m.state_json) THEN
-                COALESCE(json_extract(m.state_json,'$.withdrawal_claim[0]'),
-                         json_extract(m.state_json,'$.deposit_credit[0]'))=saved.profile END) +
-            (SELECT SUM(1 + CASE WHEN status IN (?, ?) THEN 1 ELSE 0 END)
-             FROM liquidation_intents WHERE json_type(scope_json,'$.supply_claim') = 'object'
-             AND json_extract(scope_json,'$.debt_pool') = saved.pool
-             AND json_extract(scope_json,'$.funding.Supply.profile') = saved.profile) AS revision
-            FROM saved",
+            "SELECT json_extract(scope_json,'$.supply_before') AS observed,
+                    json_extract(scope_json,'$.debt_pool') AS pool,
+                    json_extract(scope_json,'$.funding.Supply.profile') AS profile
+             FROM liquidation_intents WHERE intent_id = ?
+             AND json_type(scope_json,'$.supply_before') = 'text'
+             AND json_type(scope_json,'$.supply_claim') = 'object'",
         )
         .bind::<Text, _>(intent_id)
-        .bind::<Integer, _>(LiquidationIntentStatus::Accepted as i32)
-        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
         .get_result::<Baseline>(&mut self.get_conn()?)
         .optional()?;
-        row.map(|row| Ok((candid::Nat::parse(row.observed.as_bytes())?, row.revision)))
-            .transpose()
+        row.map(|row| {
+            let key = SupplyPositionKey {
+                pool: Principal::from_text(row.pool)?,
+                profile: Principal::from_text(row.profile)?,
+            };
+            Ok((candid::Nat::parse(row.observed.as_bytes())?, self.supply_revision(key)?))
+        })
+        .transpose()
     }
 
     async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>> {

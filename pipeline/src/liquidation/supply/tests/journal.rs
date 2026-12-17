@@ -139,6 +139,7 @@ fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
     wal.initialize_supply_ceiling(key(pool()), &200u8.into()).unwrap();
     op.phase = SupplyPhase::Withdrawing {
         profile: key(pool()).profile,
+        shares_before: 200u8.into(),
         amount: Nat::from(100u64),
         expiry: 123456,
         after_index: 42,
@@ -654,6 +655,7 @@ fn journal_transitions_apply_each_withdrawal_and_deposit_sweep_once() {
     withdrawal.withdrawal_claim = Some((key.profile, 30u8.into()));
     withdrawal.phase = SupplyPhase::Withdrawing {
         profile: key.profile,
+        shares_before: 200u8.into(),
         amount: 30u8.into(),
         expiry: 100,
         after_index: 1,

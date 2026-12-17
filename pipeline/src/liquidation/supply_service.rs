@@ -24,6 +24,7 @@ pub(crate) use deposit_credit::first_event_at_or_after;
 mod holding_recovery;
 #[path = "supply/ingress.rs"]
 mod ingress;
+pub(crate) use ingress::WithdrawalAttempt;
 #[path = "supply/payout.rs"]
 mod payout;
 #[path = "supply/prepare.rs"]
@@ -42,7 +43,7 @@ const OPERATION_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const TICK_BUDGET: Duration = Duration::from_secs(60);
 const RESUPPLY_START_BUDGET: Duration = Duration::from_secs(10);
 const OPERATION_REVIEW_SECS: i64 = 3_600;
-const CLOCK_MARGIN_SECS: i64 = 120;
+pub(crate) const CLOCK_MARGIN_SECS: i64 = 120;
 const LEDGER_WINDOW_SECS: i64 = 86_400;
 
 fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {

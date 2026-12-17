@@ -53,6 +53,7 @@ impl SupplyOperations {
         pending.withdrawal_ingress = Some(update.request_id);
         pending.phase = SupplyPhase::Withdrawing {
             profile,
+            shares_before: position.shares,
             amount,
             expiry,
             after_index,
@@ -93,25 +94,27 @@ impl SupplyOperations {
         match operation.phase.clone() {
             SupplyPhase::Withdrawing {
                 profile,
+                shares_before,
                 amount,
                 expiry,
                 after_index,
             } => {
                 if let Some(id) = &operation.withdrawal_ingress {
-                    let result = match self.withdrawal_status(id).await {
-                        Some(result) => Some(result),
-                        None => {
-                            self.expired_withdrawal(
+                    let result = self
+                        .recover_withdrawal(super::WithdrawalAttempt {
+                            id,
+                            key: crate::liquidation::supply_reservations::SupplyPositionKey {
                                 profile,
-                                operation.request.pool,
-                                operation.owner,
-                                &amount,
-                                operation.created_at,
-                                expiry,
-                            )
-                            .await?
-                        }
-                    };
+                                pool: operation.request.pool,
+                            },
+                            destination: operation.owner,
+                            amount: &amount,
+                            shares_before: &shares_before,
+                            token: operation.token.as_ref(),
+                            at: operation.created_at,
+                            expiry: Some(expiry),
+                        })
+                        .await?;
                     if let Some(result) = result {
                         Self::apply_withdrawal(operation, after_index, result);
                     }

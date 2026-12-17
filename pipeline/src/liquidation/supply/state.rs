@@ -101,6 +101,7 @@ pub enum SupplyPhase {
     /// Stores a withdrawal intent whose acceptance is still uncertain.
     Withdrawing {
         profile: Principal,
+        shares_before: Nat,
         amount: Nat,
         expiry: u64,
         after_index: u64,
@@ -281,10 +282,11 @@ impl SupplyOperation {
         Ok(())
     }
 
-    /// Parks an expired withdrawal when its signed call may have executed.
+    /// Retries signed withdrawals until the review deadline and parks calls without a request ID at expiry.
     pub(super) fn review_expired_withdrawal(&mut self, now: i64) {
         if let SupplyPhase::Withdrawing { expiry, .. } = self.phase
             && now > expiry as i64 + CLOCK_MARGIN_SECS
+            && (self.withdrawal_ingress.is_none() || now - self.created_at > OPERATION_REVIEW_SECS)
         {
             self.park("withdrawal outcome unknown; inspect Lending events for its outflow id");
         }

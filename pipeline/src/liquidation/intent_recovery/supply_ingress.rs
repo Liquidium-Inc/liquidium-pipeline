@@ -247,8 +247,9 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         let pool = expected.debt_pool_id;
         let start = entry.created_at.saturating_sub(120).max(0) as u64;
         let end = expiry.saturating_add(120);
-        let read_window = || history(self.agent.as_ref(), self.lending_canister, start, end);
-        let window = read_window().await.map_err(anyhow::Error::msg)?;
+        let window = history(self.agent.as_ref(), self.lending_canister, start, end)
+            .await
+            .map_err(anyhow::Error::msg)?;
         let mut matches = window.records.iter().filter(|event| {
             event.timestamp <= end
                 && matches!(&event.event_type,ProtocolEventType::LiquidationExecuted {request,..}
@@ -279,9 +280,10 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         if position.shares != checkpoint.0 {
             return Ok(Resolution::Open);
         }
-        let after = read_window().await.map_err(anyhow::Error::msg)?;
-        if after.could_mask(profile, pool)
-            || after.records != window.records
+        if !window
+            .unchanged_tip(self.agent.as_ref(), self.lending_canister)
+            .await
+            .map_err(anyhow::Error::msg)?
             || self.store.supply_read_checkpoint(id).await?.as_ref() != Some(&checkpoint)
         {
             return Ok(Resolution::Open);

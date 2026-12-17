@@ -1,9 +1,128 @@
+use super::super::WithdrawalAttempt;
 use super::*;
+use crate::liquidation::{
+    share_position_adapter::{WithdrawAccepted, WithdrawFailure},
+    supply_reservations::SupplyPositionKey,
+};
+use ic_agent::{
+    RequestId,
+    agent::{RejectCode, RejectResponse, ReplyResponse, RequestStatusResponse},
+};
+use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
+use liquidium_pipeline_core::{
+    tokens::chain_token::ChainToken,
+    types::{
+        lending_bindings::{AccountType, OutflowDetails, OutflowType, ProtocolEvent, ProtocolEventType},
+        protocol_types::{LendingOutflow, LendingPositionView, ProtocolError},
+    },
+};
+
+fn key() -> SupplyPositionKey {
+    SupplyPositionKey {
+        profile: Principal::from_slice(&[1]),
+        pool: pool(),
+    }
+}
+
+fn destination() -> Principal {
+    Principal::from_slice(&[2])
+}
+
+fn event(id: u8, timestamp: u64, event_type: ProtocolEventType) -> ProtocolEvent {
+    ProtocolEvent {
+        id: id.into(),
+        timestamp,
+        user: key().profile,
+        event_type,
+    }
+}
+
+fn quiet_history() -> Vec<ProtocolEvent> {
+    vec![event(0, 700, ProtocolEventType::EmergencyPauseUpdated(false))]
+}
+
+fn credit() -> ProtocolEvent {
+    event(
+        1,
+        960,
+        ProtocolEventType::LiquidationSharesCredited {
+            pool: pool(),
+            liquidation_id: 8u8.into(),
+            supply_shares: 30u8.into(),
+            value_native: 30u8.into(),
+        },
+    )
+}
+
+fn agent_with_status(status: RequestStatusResponse) -> MockPipelineAgent {
+    let mut agent = MockPipelineAgent::new();
+    agent.expect_read_ingress_status().once().return_once(move |_, id| {
+        assert_eq!(*id, RequestId::new(&[1; 32]));
+        Ok(status)
+    });
+    agent
+}
+
+fn agent_with_history(events: Vec<ProtocolEvent>) -> MockPipelineAgent {
+    let mut agent = agent_with_status(RequestStatusResponse::Unknown);
+    let page = move |args: Vec<u8>| {
+        let (start, limit): (Nat, u64) = candid::decode_args(&args).unwrap();
+        Ok(events
+            .iter()
+            .filter(|e| e.id >= start)
+            .take(limit as usize)
+            .map(|e| (e.id.clone(), e.clone()))
+            .collect::<Vec<_>>())
+    };
+    let query = page.clone();
+    agent
+        .expect_call_query::<Vec<(Nat, ProtocolEvent)>>()
+        .returning(move |_, _, args| query(args));
+    agent
+        .expect_call_update::<Vec<(Nat, ProtocolEvent)>>()
+        .returning(move |_, _, args| page(args));
+    agent
+}
+
+fn position(shares: u8) -> LendingPositionView {
+    LendingPositionView {
+        deposited_native_now: shares.into(),
+        deposit_scaled: shares.into(),
+        lending_index_now: None,
+    }
+}
+
+async fn recover(
+    wal: &SqliteWalStore,
+    agent: MockPipelineAgent,
+    expiry: u64,
+) -> Option<Result<WithdrawAccepted, WithdrawFailure>> {
+    let token = ChainToken::Icp {
+        ledger: Principal::from_slice(&[5]),
+        symbol: "ICP".into(),
+        decimals: 8,
+        fee: 1u8.into(),
+    };
+    WithdrawalAttempt {
+        id: &RequestId::new(&[1; 32]),
+        key: key(),
+        destination: destination(),
+        amount: &30u8.into(),
+        shares_before: &100u8.into(),
+        token: Some(&token),
+        at: 940,
+        expiry: Some(expiry),
+    }
+    .recover(&agent, Principal::from_slice(&[3]), wal)
+    .await
+    .unwrap()
+}
 
 #[test]
 fn an_expired_withdrawal_stays_unresolved_without_its_own_receipt() {
     let mut op = operation(SupplyPhase::Withdrawing {
         profile: pool(),
+        shares_before: 200u8.into(),
         amount: Nat::from(100u64),
         expiry: 1000,
         after_index: 42,
@@ -13,4 +132,187 @@ fn an_expired_withdrawal_stays_unresolved_without_its_own_receipt() {
     op.review_expired_withdrawal(1121);
     assert!(matches!(op.phase, SupplyPhase::NeedsReview { .. }));
     assert!(op.active());
+}
+
+#[test]
+fn signed_withdrawals_retry_after_expiry_until_the_review_deadline() {
+    let mut op = operation(SupplyPhase::Withdrawing {
+        profile: key().profile,
+        shares_before: 100u8.into(),
+        amount: 30u8.into(),
+        expiry: 1000,
+        after_index: 42,
+    });
+    op.created_at = 940;
+    op.withdrawal_ingress = Some(RequestId::new(&[1; 32]));
+    op.review_expired_withdrawal(1121);
+    assert!(op.can_advance());
+    op.review_expired_withdrawal(op.created_at + super::super::OPERATION_REVIEW_SECS + 1);
+    assert!(matches!(op.phase, SupplyPhase::NeedsReview { .. }));
+}
+
+#[tokio::test]
+async fn certified_withdrawal_outcomes_take_precedence_before_expiry() {
+    let (_file, wal) = journal();
+    let reply: Result<LendingOutflow, ProtocolError> = Ok(LendingOutflow {
+        id: "paid".into(),
+        amount: 30u8.into(),
+    });
+    let accepted = agent_with_status(RequestStatusResponse::Replied(ReplyResponse {
+        arg: candid::encode_one(reply).unwrap(),
+    }));
+    assert_eq!(
+        recover(&wal, accepted, u64::MAX).await,
+        Some(Ok(WithdrawAccepted {
+            outflow_id: "paid".into(),
+            amount: 30u8.into(),
+        }))
+    );
+    let rejected = agent_with_status(RequestStatusResponse::Rejected(RejectResponse {
+        reject_code: RejectCode::DestinationInvalid,
+        reject_message: String::new(),
+        error_code: None,
+    }));
+    assert!(matches!(
+        recover(&wal, rejected, u64::MAX).await,
+        Some(Err(WithdrawFailure::NotExecuted(_)))
+    ));
+    assert_eq!(
+        recover(&wal, agent_with_status(RequestStatusResponse::Unknown), u64::MAX).await,
+        None
+    );
+    assert_eq!(
+        recover(&wal, agent_with_status(RequestStatusResponse::Processing), 1000).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn quiet_history_releases_only_an_unchanged_position() {
+    let (_file, wal) = journal();
+    for shares in [100, 70] {
+        let mut agent = agent_with_history(quiet_history());
+        agent
+            .expect_call_update::<Option<LendingPositionView>>()
+            .once()
+            .return_once(move |_, _, _| Ok(Some(position(shares))));
+        let result = recover(&wal, agent, 1000).await;
+        if shares == 100 {
+            assert!(matches!(result, Some(Err(WithdrawFailure::NotExecuted(_)))));
+        } else {
+            assert_eq!(result, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_or_masked_history_cannot_release_an_expired_withdrawal() {
+    let (_file, wal) = journal();
+    for extra in [credit(), event(2, 960, ProtocolEventType::EmergencyPauseUpdated(false))] {
+        let mut events = quiet_history();
+        events.push(extra);
+        assert_eq!(recover(&wal, agent_with_history(events), 1000).await, None);
+    }
+    assert_eq!(recover(&wal, agent_with_history(vec![]), 1000).await, None);
+}
+
+#[tokio::test]
+async fn a_credit_during_the_position_read_keeps_the_claim() {
+    let (_file, wal) = journal();
+    let mut agent = agent_with_status(RequestStatusResponse::Unknown);
+    let anchor = quiet_history().pop().unwrap();
+    let query_anchor = anchor.clone();
+    agent
+        .expect_call_query::<Vec<(Nat, ProtocolEvent)>>()
+        .returning(move |_, _, args| {
+            let (start, _): (Nat, u64) = candid::decode_args(&args).unwrap();
+            Ok(if start == 0u8 {
+                vec![(start, query_anchor.clone())]
+            } else {
+                vec![]
+            })
+        });
+    let mut sequence = mockall::Sequence::new();
+    for page in [vec![(0u8.into(), anchor)], vec![]] {
+        agent
+            .expect_call_update::<Vec<(Nat, ProtocolEvent)>>()
+            .once()
+            .in_sequence(&mut sequence)
+            .return_once(move |_, _, _| Ok(page));
+    }
+    agent
+        .expect_call_update::<Option<LendingPositionView>>()
+        .once()
+        .in_sequence(&mut sequence)
+        .return_once(|_, _, _| Ok(Some(position(100))));
+    agent
+        .expect_call_update::<Vec<(Nat, ProtocolEvent)>>()
+        .once()
+        .in_sequence(&mut sequence)
+        .return_once(|_, _, args| {
+            assert_eq!(candid::decode_args::<(Nat, u64)>(&args).unwrap(), (1u8.into(), 1));
+            Ok(vec![(1u8.into(), credit())])
+        });
+    assert_eq!(recover(&wal, agent, 1000).await, None);
+}
+
+#[tokio::test]
+async fn a_concurrent_position_claim_invalidates_the_balance_read() {
+    let (file, wal) = journal();
+    let other = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+    let mut agent = agent_with_history(quiet_history());
+    agent
+        .expect_call_update::<Option<LendingPositionView>>()
+        .once()
+        .return_once(move |_, _, _| {
+            other
+                .track_withdrawal(RequestId::new(&[9; 32]), key().profile, pool(), destination(), 2000)
+                .unwrap();
+            Ok(Some(position(100)))
+        });
+    assert_eq!(recover(&wal, agent, 1000).await, None);
+}
+
+#[tokio::test]
+async fn a_complete_empty_call_window_releases_without_a_balance_read() {
+    let (_file, wal) = journal();
+    let mut events = quiet_history();
+    events.push(event(1, 1200, ProtocolEventType::EmergencyPauseUpdated(false)));
+    assert!(matches!(
+        recover(&wal, agent_with_history(events), 1000).await,
+        Some(Err(WithdrawFailure::NotExecuted(_)))
+    ));
+}
+
+#[tokio::test]
+async fn an_outflow_must_belong_to_this_request_alone() {
+    let mut events = quiet_history();
+    events.push(event(
+        1,
+        970,
+        ProtocolEventType::WithdrawalConfirmed {
+            pool: pool(),
+            details: OutflowDetails {
+                id: "outflow".into(),
+                txid: None,
+                outflow_type: OutflowType::Withdraw,
+                outflow_ref: None,
+                amount: 30u8.into(),
+                receiver: AccountType::Native(destination()),
+            },
+        },
+    ));
+    for ids in [vec![1], vec![2], vec![1, 2]] {
+        let (_file, wal) = journal();
+        for id in &ids {
+            wal.track_withdrawal(RequestId::new(&[*id; 32]), key().profile, pool(), destination(), 1000)
+                .unwrap();
+        }
+        let result = recover(&wal, agent_with_history(events.clone()), 1000).await;
+        if ids == [1] {
+            assert_eq!(result.unwrap().unwrap().outflow_id, "outflow");
+        } else {
+            assert_eq!(result, None);
+        }
+    }
 }

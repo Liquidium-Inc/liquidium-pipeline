@@ -154,6 +154,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub(super) async fn recover_withdrawal(&self, entry: &mut HeldRow) -> Result<bool, String> {
         let Some(OpenWithdraw::Submitting {
             amount,
+            shares_before,
             expiry_timestamp,
             after_index,
             at,
@@ -166,27 +167,23 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         let Some(id) = &entry.holding.withdrawal_ingress else {
             return Ok(false);
         };
-        let result = match service.withdrawal_status(id).await {
-            Some(result) => result,
-            None => {
-                let Some(expiry) = expiry_timestamp else {
-                    return Ok(false);
-                };
-                let Some(result) = service
-                    .expired_withdrawal(
-                        entry.holding.profile,
-                        entry.holding.pool,
-                        self.destination(entry),
-                        &amount,
-                        at,
-                        expiry,
-                    )
-                    .await?
-                else {
-                    return Ok(false);
-                };
-                result
-            }
+        let Some(result) = service
+            .recover_withdrawal(crate::liquidation::supply_service::WithdrawalAttempt {
+                id,
+                key: crate::liquidation::supply_reservations::SupplyPositionKey {
+                    profile: entry.holding.profile,
+                    pool: entry.holding.pool,
+                },
+                destination: self.destination(entry),
+                amount: &amount,
+                shares_before: &shares_before,
+                token: Some(&entry.wrapper.receipt.request.collateral_asset),
+                at,
+                expiry: expiry_timestamp,
+            })
+            .await?
+        else {
+            return Ok(false);
         };
         let intent = SavedIntent {
             amount,

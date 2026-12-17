@@ -1,9 +1,22 @@
 //! Sends a withdrawal once and recovers its certified reply by request ID.
-use super::SupplyOperations;
-use crate::liquidation::share_position_adapter::{WithdrawAccepted, WithdrawFailure, decode_withdrawal, withdrawal_args};
+use super::{CLOCK_MARGIN_SECS, SupplyOperations};
+use crate::{
+    liquidation::{
+        lending_history::history,
+        share_position_adapter::{
+            WithdrawAccepted, WithdrawFailure, decode_withdrawal, ledger_of, read_share_position, withdrawal_args,
+        },
+        supply_reservations::SupplyPositionKey,
+    },
+    persistance::sqlite::SqliteWalStore,
+};
 use candid::{Nat, Principal};
 use ic_agent::agent::{RequestStatusResponse, signed::SignedUpdate};
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
+use liquidium_pipeline_core::{
+    tokens::chain_token::ChainToken,
+    types::lending_bindings::{AccountType, OutflowType, ProtocolEventType},
+};
 
 impl SupplyOperations {
     pub(crate) fn sign_withdrawal(
@@ -40,82 +53,110 @@ impl SupplyOperations {
         decode_withdrawal(&reply)
     }
 
-    /// Checks the synchronous withdrawal record after the signed expiry.
-    pub(crate) async fn expired_withdrawal(
+    pub(crate) async fn recover_withdrawal(
         &self,
-        profile: Principal,
-        pool: Principal,
-        destination: Principal,
-        amount: &Nat,
-        at: i64,
-        expiry: u64,
+        attempt: WithdrawalAttempt<'_>,
     ) -> Result<Option<Result<WithdrawAccepted, WithdrawFailure>>, String> {
-        use liquidium_pipeline_core::types::lending_bindings::{AccountType, OutflowType, ProtocolEventType};
-        let end = expiry.saturating_add(super::CLOCK_MARGIN_SECS as u64);
+        attempt
+            .recover(self.ctx.agent.as_ref(), self.ctx.config.lending_canister, &self.wal)
+            .await
+    }
+}
+
+pub(crate) struct WithdrawalAttempt<'a> {
+    pub id: &'a ic_agent::RequestId,
+    pub key: SupplyPositionKey,
+    pub destination: Principal,
+    pub amount: &'a Nat,
+    pub shares_before: &'a Nat,
+    pub token: Option<&'a ChainToken>,
+    pub at: i64,
+    pub expiry: Option<u64>,
+}
+
+impl WithdrawalAttempt<'_> {
+    /// Recovers a signed withdrawal without ever sending it again.
+    pub(super) async fn recover<A: PipelineAgent>(
+        &self,
+        agent: &A,
+        lending: Principal,
+        wal: &SqliteWalStore,
+    ) -> Result<Option<Result<WithdrawAccepted, WithdrawFailure>>, String> {
+        match agent.read_ingress_status(lending, self.id).await {
+            Ok(RequestStatusResponse::Replied(reply)) => match decode_withdrawal(&reply.arg) {
+                Err(WithdrawFailure::Ambiguous(_)) => {}
+                result => return Ok(Some(result)),
+            },
+            Ok(RequestStatusResponse::Processing | RequestStatusResponse::Received) => return Ok(None),
+            Ok(RequestStatusResponse::Rejected(rejection)) => {
+                return Ok(Some(Err(WithdrawFailure::NotExecuted(rejection.reject_message))));
+            }
+            _ => {}
+        }
+        let Some(expiry) = self.expiry else { return Ok(None) };
+        let end = expiry.saturating_add(CLOCK_MARGIN_SECS as u64);
         if crate::utils::now_ts() as u64 <= end {
             return Ok(None);
         }
-        let start = at.saturating_sub(super::CLOCK_MARGIN_SECS).max(0) as u64;
-        let window = crate::liquidation::lending_history::history(
-            self.ctx.agent.as_ref(),
-            self.ctx.config.lending_canister,
-            start,
-            end,
-        )
-        .await?;
-        if !window.complete {
+
+        let start = self.at.saturating_sub(CLOCK_MARGIN_SECS).max(0) as u64;
+        let window = history(agent, lending, start, end).await?;
+        if !window.covers_withdrawal() {
             return Ok(None);
         }
+        let SupplyPositionKey { profile, pool } = self.key;
         let mut matched = None;
-        for event in window.records {
+        for event in &window.records {
             if event.user != profile || event.timestamp > end {
                 continue;
             }
-            let ProtocolEventType::WithdrawalConfirmed { pool: target, details } = event.event_type else {
+            let ProtocolEventType::WithdrawalConfirmed { pool: target, details } = &event.event_type else {
                 continue;
             };
-            if target != pool
+            if *target != pool
                 || details.outflow_type != OutflowType::Withdraw
-                || details.receiver != AccountType::Native(destination)
+                || details.receiver != AccountType::Native(self.destination)
             {
                 continue;
             }
-            if details.amount != *amount
+            if details.amount != *self.amount
                 || matched.is_some()
-                || !self
-                    .wal
-                    .unique_withdrawal(profile, pool, destination, event.timestamp)
+                || !wal
+                    .unique_withdrawal(self.id, self.key, self.destination, event.timestamp)
                     .map_err(|e| e.to_string())?
             {
                 return Ok(None);
             }
             matched = Some(WithdrawAccepted {
-                amount: details.amount,
-                outflow_id: details.id,
+                amount: details.amount.clone(),
+                outflow_id: details.id.clone(),
             });
         }
-        Ok(Some(matched.ok_or_else(|| {
-            WithdrawFailure::NotExecuted("complete Lending window contains no withdrawal".into())
-        })))
-    }
-
-    pub(crate) async fn withdrawal_status(
-        &self,
-        id: &ic_agent::RequestId,
-    ) -> Option<Result<WithdrawAccepted, WithdrawFailure>> {
-        let status = self
-            .ctx
-            .agent
-            .read_ingress_status(self.ctx.config.lending_canister, id)
-            .await
-            .ok()?;
-        match status {
-            RequestStatusResponse::Replied(reply) => Some(decode_withdrawal(&reply.arg)),
-            // Lending withdraw commits its debit and outflow synchronously.
-            RequestStatusResponse::Rejected(rejection) => {
-                Some(Err(WithdrawFailure::NotExecuted(rejection.reject_message)))
-            }
-            _ => None,
+        if let Some(accepted) = matched {
+            return Ok(Some(Ok(accepted)));
         }
+        if window.complete {
+            return Ok(Some(Err(WithdrawFailure::NotExecuted(
+                "complete Lending window contains no withdrawal".into(),
+            ))));
+        }
+        if window.could_mask(profile, pool) {
+            return Ok(None);
+        }
+
+        // Releases a quiet position only when its journal and Lending history stayed unchanged.
+        let Some(token) = self.token else { return Ok(None) };
+        let revision = || wal.supply_revision(self.key).map_err(|e| e.to_string());
+        let before = revision()?;
+        let position = read_share_position(agent, lending, profile, pool, ledger_of(token)?, true).await?;
+        if position.shares != *self.shares_before
+            || !window.unchanged_tip(agent, lending).await?
+            || revision()? != before
+        {
+            return Ok(None);
+        }
+        Ok(Some(Err(WithdrawFailure::NotExecuted(
+            "expired withdrawal with unchanged shares and no incoming credit".into(),
+        ))))
     }
 }

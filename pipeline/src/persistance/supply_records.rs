@@ -103,21 +103,25 @@ impl SqliteWalStore {
     /// Rejects event attribution when another request could have produced the same outflow.
     pub(crate) fn unique_withdrawal(
         &self,
-        profile: Principal,
-        pool: Principal,
+        id: &ic_agent::RequestId,
+        key: SupplyPositionKey,
         destination: Principal,
         at: u64,
     ) -> Result<bool> {
         let at = i64::try_from(at)?;
         let rows = diesel::sql_query(
-            "SELECT COUNT(*) AS count FROM withdrawal_attempts
+            "SELECT (COUNT(*) = 1 AND MIN(request_id) = ?) AS count FROM withdrawal_attempts
             WHERE profile = ? AND pool = ? AND destination = ? AND expiry BETWEEN ? AND ?",
         )
-        .bind::<Text, _>(profile.to_text())
-        .bind::<Text, _>(pool.to_text())
+        .bind::<Text, _>(id.to_string())
+        .bind::<Text, _>(key.profile.to_text())
+        .bind::<Text, _>(key.pool.to_text())
         .bind::<Text, _>(destination.to_text())
-        .bind::<BigInt, _>(at.saturating_sub(120))
-        .bind::<BigInt, _>(at.saturating_add(180))
+        .bind::<BigInt, _>(at.saturating_sub(crate::liquidation::supply_service::CLOCK_MARGIN_SECS))
+        .bind::<BigInt, _>(at.saturating_add(
+            crate::liquidation::supply_service::CLOCK_MARGIN_SECS
+                + crate::liquidation::share_position_adapter::WITHDRAW_EXPIRY_SECS,
+        ))
         .get_result::<CountRow>(&mut self.get_conn()?)?;
         Ok(rows.count == 1)
     }

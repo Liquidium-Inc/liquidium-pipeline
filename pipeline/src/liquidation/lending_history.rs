@@ -8,12 +8,27 @@ use super::supply_service::first_event_at_or_after;
 pub(super) struct Window {
     pub records: Vec<ProtocolEvent>,
     pub complete: bool,
+    /// Stores the next event ID only after reading an unbroken history through the replicated tip.
+    tip: Option<u128>,
 }
 
 impl Window {
+    /// Returns true when history reaches past expiry or ends at a verified quiet tip.
+    pub fn covers_withdrawal(&self) -> bool {
+        self.complete || self.tip.is_some()
+    }
+
+    /// Checks that no event landed between reading a quiet history and reading the position.
+    pub async fn unchanged_tip<A: PipelineAgent>(&self, agent: &A, lending: Principal) -> Result<bool, String> {
+        let Some(next) = self.tip else { return Ok(false) };
+        let args = Encode!(&Nat::from(next), &1u64).map_err(|e| e.to_string())?;
+        let entries: Vec<(Nat, ProtocolEvent)> = agent.call_update(&lending, "list_events", args).await?;
+        Ok(entries.is_empty())
+    }
+
     /// Returns true if an incoming credit could hide a debit to this position.
     pub fn could_mask(&self, profile: Principal, pool: Principal) -> bool {
-        !self.complete
+        self.tip.is_none()
             || self.records.iter().any(|event| match &event.event_type {
                 ProtocolEventType::DepositConfirmed { pool: target, details } => {
                     *target == pool && details.receiver == profile
@@ -50,11 +65,12 @@ pub(super) async fn history<A: PipelineAgent>(
         if entries.is_empty() {
             return Ok(Window {
                 complete: contiguous && previous > end && !records.is_empty(),
+                tip: (contiguous && previous != 0).then_some(cursor),
                 records,
             });
         }
         for (id, event) in entries {
-            if id != event.id || event.timestamp < previous {
+            if id != event.id || event.timestamp == 0 || event.timestamp < previous {
                 return Err("inconsistent Lending history".into());
             }
             contiguous &= id == Nat::from(cursor) && (previous != 0 || event.timestamp < start);
@@ -70,6 +86,7 @@ pub(super) async fn history<A: PipelineAgent>(
     }
     Ok(Window {
         records,
-        complete: false,
+        complete: contiguous && previous > end,
+        tip: None,
     })
 }

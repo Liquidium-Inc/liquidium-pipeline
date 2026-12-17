@@ -178,6 +178,7 @@ fn an_unresolved_manual_withdrawal_leaves_the_remaining_shares_for_liquidation()
     withdrawal.withdrawal_claim = Some((journal.key.profile, 30u8.into()));
     withdrawal.phase = SupplyPhase::Withdrawing {
         profile: journal.key.profile,
+        shares_before: 100u8.into(),
         amount: 30u8.into(),
         expiry: 100,
         after_index: 41,
