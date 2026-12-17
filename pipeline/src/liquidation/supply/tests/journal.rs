@@ -650,3 +650,64 @@ fn a_sweep_commits_all_outflows_once_or_none() {
         );
     }
 }
+
+#[test]
+fn an_earlier_withdrawal_cannot_prove_a_later_attempt() {
+    use crate::liquidation::supply_reservations::SupplyPositionKey;
+    let (_file, wal) = journal();
+    let key = SupplyPositionKey {
+        profile: pool(),
+        pool: pool(),
+    };
+    let first = ic_agent::RequestId::new(&[1; 32]);
+    let second = ic_agent::RequestId::new(&[2; 32]);
+    let owner = Principal::anonymous();
+    wal.track_withdrawal(first, key.profile, key.pool, owner, 1_000)
+        .unwrap();
+    wal.track_withdrawal(second, key.profile, key.pool, owner, 2_000)
+        .unwrap();
+    assert!(wal.unique_withdrawal(&first, key, owner, 999).unwrap());
+    assert!(!wal.unique_withdrawal(&second, key, owner, 999).unwrap());
+    assert!(wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());
+    wal.track_withdrawal(ic_agent::RequestId::new(&[3; 32]), key.profile, key.pool, owner, 2_001)
+        .unwrap();
+    assert!(!wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());
+}
+
+#[test]
+fn rebuilding_a_dirty_ceiling_waits_for_a_claimed_withdrawal() {
+    use crate::liquidation::supply_reservations::SupplyPositionKey;
+    let (file, wal) = journal();
+    let key = SupplyPositionKey {
+        profile: pool(),
+        pool: pool(),
+    };
+    wal.initialize_supply_ceiling(key, &100u8.into()).unwrap();
+    let mut op = save_new(
+        &wal,
+        SupplyRequest {
+            action: SupplyAction::Withdraw,
+            ..request()
+        },
+    );
+    op.phase = SupplyPhase::Withdrawing {
+        profile: key.profile,
+        amount: 40u8.into(),
+        expiry: 1_000,
+        after_index: 42,
+    };
+    op.withdrawal_claim = Some((key.profile, 40u8.into()));
+    wal.save_supply_operation(&op).unwrap();
+    diesel::SqliteConnection::establish(file.path().to_str().unwrap())
+        .unwrap()
+        .batch_execute("UPDATE liquidation_supply_positions SET needs_reconciliation = 1")
+        .unwrap();
+    assert!(wal.initialize_supply_ceiling(key, &100u8.into()).is_err());
+    op.phase = SupplyPhase::AwaitingPayout {
+        amount: 40u8.into(),
+        outflow_id: "paid".into(),
+        after_index: 42,
+    };
+    wal.save_supply_operation(&op).unwrap();
+    wal.initialize_supply_ceiling(key, &60u8.into()).unwrap();
+}

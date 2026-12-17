@@ -115,21 +115,25 @@ impl SqliteWalStore {
     /// Rejects event attribution when another request could have produced the same outflow.
     pub(crate) fn unique_withdrawal(
         &self,
-        profile: Principal,
-        pool: Principal,
+        id: &ic_agent::RequestId,
+        key: SupplyPositionKey,
         destination: Principal,
         at: u64,
     ) -> Result<bool> {
         let at = i64::try_from(at)?;
         let rows = diesel::sql_query(
-            "SELECT COUNT(*) AS count FROM withdrawal_attempts
+            "SELECT (COUNT(*) = 1 AND MIN(request_id) = ?) AS count FROM withdrawal_attempts
             WHERE profile = ? AND pool = ? AND destination = ? AND expiry BETWEEN ? AND ?",
         )
-        .bind::<Text, _>(profile.to_text())
-        .bind::<Text, _>(pool.to_text())
+        .bind::<Text, _>(id.to_string())
+        .bind::<Text, _>(key.profile.to_text())
+        .bind::<Text, _>(key.pool.to_text())
         .bind::<Text, _>(destination.to_text())
-        .bind::<BigInt, _>(at.saturating_sub(120))
-        .bind::<BigInt, _>(at.saturating_add(180))
+        .bind::<BigInt, _>(at.saturating_sub(crate::liquidation::supply_service::CLOCK_MARGIN_SECS))
+        .bind::<BigInt, _>(at.saturating_add(
+            crate::liquidation::supply_service::CLOCK_MARGIN_SECS
+                + crate::liquidation::share_position_adapter::WITHDRAW_EXPIRY_SECS,
+        ))
         .get_result::<CountRow>(&mut self.get_conn()?)?;
         Ok(rows.count == 1)
     }
@@ -328,14 +332,20 @@ pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal)
     Ok(active.count != 0)
 }
 
-/// Prevents a fresh ceiling from counting a deposit twice while its sweep is pending.
-pub(super) fn deposit_pending(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {
+/// Blocks a ceiling rebuild while a deposit can credit shares or a withdrawal can still burn them.
+pub(super) fn manual_change_pending(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<bool> {
     for row in diesel::sql_query("SELECT state_json FROM supply_operations WHERE pool = ? AND active = 1")
-        .bind::<Text, _>(pool.to_text())
+        .bind::<Text, _>(key.pool.to_text())
         .load::<JsonRow>(conn)?
     {
         let op = row.operation()?;
-        if matches!(op.request.action, SupplyAction::Deposit { .. }) && !matches!(op.phase, SupplyPhase::Queued) {
+        let phase = match &op.phase {
+            SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
+            phase => phase,
+        };
+        if matches!(phase, SupplyPhase::Withdrawing { profile, .. } if *profile == key.profile)
+            || (matches!(op.request.action, SupplyAction::Deposit { .. }) && !matches!(phase, SupplyPhase::Queued))
+        {
             return Ok(true);
         }
     }

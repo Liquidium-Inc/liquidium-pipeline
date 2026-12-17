@@ -186,7 +186,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                         entry.holding.pool,
                         self.destination(entry),
                         &amount,
-                        at,
+                        id,
                         expiry,
                     )
                     .await?

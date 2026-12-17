@@ -47,7 +47,7 @@ impl SupplyOperations {
         pool: Principal,
         destination: Principal,
         amount: &Nat,
-        at: i64,
+        id: &ic_agent::RequestId,
         expiry: u64,
     ) -> Result<Option<Result<WithdrawAccepted, WithdrawFailure>>, String> {
         use liquidium_pipeline_core::types::lending_bindings::{AccountType, OutflowType, ProtocolEventType};
@@ -55,7 +55,10 @@ impl SupplyOperations {
         if crate::utils::now_ts() as u64 <= end {
             return Ok(None);
         }
-        let start = at.saturating_sub(super::CLOCK_MARGIN_SECS).max(0) as u64;
+        let key = crate::liquidation::supply_reservations::SupplyPositionKey { profile, pool };
+        let start = expiry.saturating_sub(
+            (crate::liquidation::share_position_adapter::WITHDRAW_EXPIRY_SECS + super::CLOCK_MARGIN_SECS) as u64,
+        );
         let window = crate::liquidation::lending_history::history(
             self.ctx.agent.as_ref(),
             self.ctx.config.lending_canister,
@@ -68,7 +71,7 @@ impl SupplyOperations {
         }
         let mut matched = None;
         for event in window.records {
-            if event.user != profile || event.timestamp > end {
+            if event.user != profile || !(start..=end).contains(&event.timestamp) {
                 continue;
             }
             let ProtocolEventType::WithdrawalConfirmed { pool: target, details } = event.event_type else {
@@ -84,7 +87,7 @@ impl SupplyOperations {
                 || matched.is_some()
                 || !self
                     .wal
-                    .unique_withdrawal(profile, pool, destination, event.timestamp)
+                    .unique_withdrawal(id, key, destination, event.timestamp)
                     .map_err(|e| e.to_string())?
             {
                 return Ok(None);

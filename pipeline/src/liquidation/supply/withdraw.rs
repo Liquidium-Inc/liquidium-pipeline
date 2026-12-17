@@ -104,7 +104,7 @@ impl SupplyOperations {
                                 operation.request.pool,
                                 operation.owner,
                                 &amount,
-                                operation.created_at,
+                                id,
                                 expiry,
                             )
                             .await?
