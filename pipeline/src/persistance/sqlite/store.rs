@@ -42,6 +42,12 @@ impl SqliteWalStore {
         self.read_only
     }
 
+    /// Checks the dry-run journal before quoting either funding source.
+    pub(crate) fn require_funding_schema(&self) -> Result<()> {
+        let mut conn = self.get_conn()?;
+        check_funding_columns(&mut conn)
+    }
+
     pub fn new(path: &str) -> Result<Self> {
         Self::new_with_busy_timeout(path, 5_000)
     }
@@ -513,11 +519,43 @@ fn user_table_names(conn: &mut SqliteConnection) -> Result<Vec<String>> {
     .collect())
 }
 
+/// Checks that a read-only quote can see both wallet and supply reservations.
+fn check_funding_columns(conn: &mut SqliteConnection) -> Result<()> {
+    let ready: bool = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
+        "EXISTS (SELECT 1 FROM pragma_table_info('liquidation_intents') WHERE name = 'scope_json')
+         AND EXISTS (SELECT 1 FROM pragma_table_info('liquidation_results') WHERE name = 'resupply_json')
+         AND (SELECT COUNT(*) FROM pragma_table_info('liquidation_holding_scope')
+              WHERE name IN ('evidence', 'recorded_at')) = 2",
+    ))
+    .get_result(conn)?;
+    anyhow::ensure!(
+        ready,
+        "incomplete funding journal. Open a released journal with the current daemon before quoting"
+    );
+    Ok(())
+}
+
+const DEVELOPMENT_TABLES: &[&str] = &[
+    "liquidation_holding_scope_evidence",
+    "liquidation_supply_ingress",
+    "liquidation_supply_reservations",
+    "main_claims",
+    "main_wallet_withdrawals",
+    "liquidation_resupply",
+];
+
 pub fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
     // That layout may still have accepted work in a separate intake file.
     // Opening only its WAL would silently omit those obligations.
-    if user_table_names(conn)?.iter().any(|name| name == "intake_import_state") {
+    let tables = user_table_names(conn)?;
+    if tables.iter().any(|name| name == "intake_import_state") {
         anyhow::bail!("two-database execution layout requires reconciliation of the old intake before migration");
+    }
+    // Refuses unreleased supply layouts before adding empty columns could hide their pending claims.
+    if let Some(table) = tables.iter().find(|name| DEVELOPMENT_TABLES.contains(&name.as_str())) {
+        anyhow::bail!(
+            "unsupported development journal contains {table}. Reconcile pending work with the original build before switching versions"
+        );
     }
     conn.batch_execute(
         r#"
@@ -1045,6 +1083,39 @@ mod tests {
             format!("{error:#}").contains("role mismatch"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[test]
+    fn incomplete_supply_journals_are_refused_before_quoting() {
+        for (table, column) in [
+            ("liquidation_results", "resupply_json"),
+            ("liquidation_intents", "scope_json"),
+            ("liquidation_holding_scope", "evidence"),
+            ("liquidation_holding_scope", "recorded_at"),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let path = file.path().to_str().unwrap();
+            let store = SqliteWalStore::new(path).unwrap();
+            let reader = SqliteWalStore::new_read_only_with_busy_timeout(path, 500).unwrap();
+            reader.require_funding_schema().unwrap();
+            let mut conn = store.get_conn().unwrap();
+            conn.batch_execute(&format!("ALTER TABLE {table} RENAME COLUMN {column} TO unavailable"))
+                .unwrap();
+            assert!(reader.require_funding_schema().is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_unreleased_journals_before_ignoring_their_separate_claims() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let store = SqliteWalStore::new(path).unwrap();
+        let mut conn = store.get_conn().unwrap();
+        for table in super::DEVELOPMENT_TABLES {
+            conn.batch_execute(&format!("CREATE TABLE {table} (id TEXT)")).unwrap();
+            assert!(SqliteWalStore::new(path).is_err());
+            conn.batch_execute(&format!("DROP TABLE {table}")).unwrap();
+        }
     }
 
     #[test]

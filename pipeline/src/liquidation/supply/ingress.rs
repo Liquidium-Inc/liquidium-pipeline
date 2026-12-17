@@ -79,7 +79,7 @@ pub(crate) struct WithdrawalAttempt<'a> {
     pub key: SupplyPositionKey,
     pub destination: Principal,
     pub amount: &'a Nat,
-    pub shares_before: &'a Nat,
+    pub shares_before: Option<&'a Nat>,
     pub token: Option<&'a ChainToken>,
     pub expiry: Option<u64>,
 }
@@ -157,14 +157,13 @@ impl WithdrawalAttempt<'_> {
         }
 
         // Releases a quiet position only when its journal and Lending history stayed unchanged.
-        let Some(token) = self.token else { return Ok(None) };
+        let (Some(token), Some(shares_before)) = (self.token, self.shares_before) else {
+            return Ok(None);
+        };
         let revision = || wal.supply_revision(self.key).map_err(|e| e.to_string());
         let before = revision()?;
         let position = read_share_position(agent, lending, profile, pool, ledger_of(token)?, true).await?;
-        if position.shares != *self.shares_before
-            || !window.unchanged_tip(agent, lending).await?
-            || revision()? != before
-        {
+        if position.shares != *shares_before || !window.unchanged_tip(agent, lending).await? || revision()? != before {
             return Ok(None);
         }
         Ok(Some(Err(WithdrawFailure::NotExecuted(

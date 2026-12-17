@@ -56,6 +56,7 @@ fn history(
 
 fn entry(tx: LedgerTransfer) -> AccountEntry {
     AccountEntry {
+        timestamp_nanos: tx.timestamp_nanos,
         index: tx.index,
         transfer: Some((tx, Some(Nat::from(2u8)))),
         other: None,

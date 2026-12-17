@@ -140,7 +140,7 @@ fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
     op.withdrawal_ingress = Some(ic_agent::RequestId::new(&[1; 32]));
     op.phase = SupplyPhase::Withdrawing {
         profile: key(pool()).profile,
-        shares_before: 200u8.into(),
+        shares_before: Some(200u8.into()),
         amount: Nat::from(100u64),
         expiry: 123456,
         after_index: 42,
@@ -684,7 +684,7 @@ fn fresh_positions_reflect_external_deposits_and_withdrawals_while_a_claim_is_pe
     withdrawal.withdrawal_ingress = Some(ic_agent::RequestId::new(&[2; 32]));
     withdrawal.phase = SupplyPhase::Withdrawing {
         profile: key.profile,
-        shares_before: 200u8.into(),
+        shares_before: Some(200u8.into()),
         amount: 30u8.into(),
         expiry: 100,
         after_index: 1,
@@ -741,7 +741,7 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
     );
     op.phase = SupplyPhase::Withdrawing {
         profile: key.profile,
-        shares_before: 100u8.into(),
+        shares_before: Some(100u8.into()),
         amount: 40u8.into(),
         expiry: 1_000,
         after_index: 42,

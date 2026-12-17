@@ -178,7 +178,7 @@ fn an_unresolved_manual_withdrawal_leaves_the_remaining_shares_for_liquidation()
     withdrawal.withdrawal_ingress = Some(ic_agent::RequestId::new(&[1; 32]));
     withdrawal.phase = SupplyPhase::Withdrawing {
         profile: journal.key.profile,
-        shares_before: 100u8.into(),
+        shares_before: Some(100u8.into()),
         amount: 30u8.into(),
         expiry: 100,
         after_index: 41,

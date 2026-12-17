@@ -34,7 +34,7 @@ async fn read_window(synced: u64, pages: Vec<Vec<IcpIndexedTransaction>>) -> Res
             })
         });
     agent
-        .expect_call_query::<IndexStatus>()
+        .expect_call_update::<IndexStatus>()
         .once()
         .return_once(move |_, method, _| {
             assert_eq!(method, "status");
@@ -44,7 +44,7 @@ async fn read_window(synced: u64, pages: Vec<Vec<IcpIndexedTransaction>>) -> Res
         });
     for transactions in pages {
         agent
-            .expect_call_query::<Result<IcpAccountTransactions, IcpIndexError>>()
+            .expect_call_update::<Result<IcpAccountTransactions, IcpIndexError>>()
             .once()
             .return_once(move |_, _, _| Ok(Ok(IcpAccountTransactions { transactions })));
     }
@@ -72,6 +72,7 @@ async fn an_unclassified_credit_or_a_repeated_page_cannot_prove_absence() {
         to: "destination".into(),
         amount: IcpTokens { e8s: 1 },
     };
+    mint.transaction.timestamp = Some(IcpTimeStamp { timestamp_nanos: 100 });
     assert!(read_window(10, vec![vec![mint]]).await.is_err());
     assert!(
         read_window(10, vec![vec![transfer(9, 110)], vec![transfer(9, 110)]])
@@ -79,4 +80,17 @@ async fn an_unclassified_credit_or_a_repeated_page_cannot_prove_absence() {
             .is_err()
     );
     assert!(read_window(10, vec![vec![transfer(9, 0)]]).await.is_err());
+}
+
+#[tokio::test]
+async fn mint_before_the_cutoff_ends_the_verified_window_even_with_a_newer_creation_time() {
+    let mut mint = transfer(8, 99);
+    mint.transaction.created_at_time = Some(IcpTimeStamp { timestamp_nanos: 110 });
+    mint.transaction.operation = IcpOperation::Mint {
+        to: "destination".into(),
+        amount: IcpTokens { e8s: 1 },
+    };
+    let transfers = read_window(10, vec![vec![transfer(9, 110), mint]]).await.unwrap();
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0].index, 9);
 }

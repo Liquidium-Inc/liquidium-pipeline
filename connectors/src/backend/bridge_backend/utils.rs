@@ -38,13 +38,41 @@ pub(super) struct AccountTransactionsError {
 
 pub(super) type AccountTransactionsAnswer = Result<AccountTransactions, AccountTransactionsError>;
 
-/// The index canister of `ledger`, as the ledger itself declares it (ICRC-106).
+#[derive(Clone, Copy)]
+pub(crate) enum IndexRead {
+    Query,
+    Replicated,
+}
+
+impl IndexRead {
+    pub(crate) async fn call<A: PipelineAgent + ?Sized, R: CandidType + serde::de::DeserializeOwned + 'static>(
+        self,
+        agent: &A,
+        canister: &Principal,
+        method: &str,
+        args: Vec<u8>,
+    ) -> Result<R, String> {
+        match self {
+            Self::Query => agent.call_query(canister, method, args).await,
+            Self::Replicated => agent.call_update(canister, method, args).await,
+        }
+    }
+
+    pub(crate) async fn ledger_index<A: PipelineAgent + ?Sized>(
+        self,
+        agent: &A,
+        ledger: Principal,
+    ) -> Result<Principal, String> {
+        let arg = Encode!().map_err(|error| error.to_string())?;
+        let answer: Result<Principal, Icrc106Error> =
+            self.call(agent, &ledger, "icrc106_get_index_principal", arg).await?;
+        answer.map_err(|error| format!("ledger {ledger} names no index canister: {error:?}"))
+    }
+}
+
+/// Returns the index declared by the ledger through ICRC-106.
 pub async fn ledger_index<A: PipelineAgent + ?Sized>(agent: &A, ledger: Principal) -> Result<Principal, String> {
-    let arg = Encode!().map_err(|error| error.to_string())?;
-    let answer: Result<Principal, Icrc106Error> = agent
-        .call_query(&ledger, "icrc106_get_index_principal", arg)
-        .await?;
-    answer.map_err(|error| format!("ledger {ledger} names no index canister: {error:?}"))
+    IndexRead::Query.ledger_index(agent, ledger).await
 }
 
 /// The newest `max_results` transactions of `account` with their block
@@ -55,7 +83,7 @@ pub async fn account_transactions<A: PipelineAgent + ?Sized>(
     account: &Account,
     max_results: u64,
 ) -> Result<Vec<(u64, Transaction)>, String> {
-    account_transactions_page(agent, index, account, None, max_results).await
+    account_transactions_page(agent, index, account, None, max_results, IndexRead::Query).await
 }
 
 pub(crate) async fn account_transactions_page<A: PipelineAgent + ?Sized>(
@@ -64,6 +92,7 @@ pub(crate) async fn account_transactions_page<A: PipelineAgent + ?Sized>(
     account: &Account,
     before: Option<u64>,
     max_results: u64,
+    read: IndexRead,
 ) -> Result<Vec<(u64, Transaction)>, String> {
     let request = AccountTransactionsArgs {
         account: *account,
@@ -71,8 +100,7 @@ pub(crate) async fn account_transactions_page<A: PipelineAgent + ?Sized>(
         max_results: Nat::from(max_results),
     };
     let arg = Encode!(&request).map_err(|error| error.to_string())?;
-    let answer: AccountTransactionsAnswer =
-        agent.call_query(&index, "get_account_transactions", arg).await?;
+    let answer: AccountTransactionsAnswer = read.call(agent, &index, "get_account_transactions", arg).await?;
     answer
         .map_err(|error| format!("index {index} did not list {account}: {}", error.message))?
         .transactions

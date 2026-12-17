@@ -55,7 +55,7 @@ impl SupplyOperations {
         pending.withdrawal_ingress = Some(update.request_id);
         pending.phase = SupplyPhase::Withdrawing {
             profile,
-            shares_before: position.shares,
+            shares_before: Some(position.shares),
             amount,
             expiry,
             after_index,
@@ -111,7 +111,7 @@ impl SupplyOperations {
                             },
                             destination: operation.owner,
                             amount: &amount,
-                            shares_before: &shares_before,
+                            shares_before: shares_before.as_ref(),
                             token: operation.token.as_ref(),
                             expiry: Some(expiry),
                         })
