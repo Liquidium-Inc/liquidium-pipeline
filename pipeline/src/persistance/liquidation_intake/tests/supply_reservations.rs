@@ -638,6 +638,13 @@ async fn operator_absence_cannot_release_an_intent_with_a_saved_acceptance() {
     journal.claim("recorded", &request, 200).unwrap();
     journal
         .store
+        .get_conn()
+        .unwrap()
+        .batch_execute("UPDATE liquidation_intents SET updated_at = 0")
+        .unwrap();
+    assert!(journal.store.record_wallet_absence("recorded", "events", "blocks").is_err());
+    journal
+        .store
         .mark_ambiguous(
             "recorded",
             "execution row unavailable",

@@ -166,24 +166,21 @@ pub(super) fn supply_lease_or_daemon<T>(lease: anyhow::Result<Option<T>>) -> Res
 
 /// Routes a manual supply command through the database lease or the daemon socket.
 pub(crate) async fn run_supply_command(
-    ctx: Arc<PipelineContext>,
     socket: &Path,
     command: SupplyCommand,
+    local_context: impl Future<Output = Result<Arc<PipelineContext>, String>>,
 ) -> Result<SupplyOperation, SupplyError> {
-    let stream = match supply_route(socket, Path::new(&ctx.config.db_path)).await? {
-        Some(SupplyRoute::Daemon(stream)) => stream,
-        Some(SupplyRoute::Standalone(_lease)) => {
-            let wal =
-                SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
-            let service = SupplyOperations::new(ctx, Arc::new(wal));
-            return service.command_locally(command).await;
-        }
-        None => {
+    let Some(stream) = connect_supply(socket).await? else {
+        let ctx = local_context.await.map_err(SupplyError::Unavailable)?;
+        let path = Path::new(&ctx.config.db_path);
+        let Some(_lease) = supply_lease_or_daemon(try_acquire_db_lock(path))? else {
             return Err(SupplyError::Unavailable(format!(
                 "database lease unavailable and no daemon at {}",
                 socket.display()
             )));
-        }
+        };
+        let wal = SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
+        return SupplyOperations::new(ctx, Arc::new(wal)).command_locally(command).await;
     };
     tokio::time::timeout(SUPPLY_SOCKET_TIMEOUT, send_supply(stream, &command))
         .await
