@@ -483,7 +483,7 @@ where
         funding_budget: &mut FundingBudget,
         work_users: &mut [LiquidatebleUser],
         result: &mut Vec<ExecutorRequest>,
-        cleared_debts: &HashSet<String>,
+        cleared_debts: &HashSet<(Principal, Principal)>,
     ) -> Result<(), String> {
         if bad_debts.is_empty() {
             return Ok(());
@@ -501,7 +501,7 @@ where
         }
 
         for (user_idx, debt_position) in bad_debts {
-            let debt_key = format!("{}:{}", debt_position.account, debt_position.pool_id);
+            let debt_key = (debt_position.account, debt_position.pool_id);
             if cleared_debts.contains(&debt_key) {
                 continue;
             }
@@ -607,7 +607,10 @@ where
         // Build all candidate (user_idx, debt_position, collateral_position) combinations,
         // and collect pure bad-debt positions.
         let (combos, bad_debts) = self.build_combos(&work_users);
-        let mut cleared_debts: HashSet<String> = HashSet::new();
+        let mut cleared_debts = match &self.supply_eligibility {
+            Some(reader) => reader.pending_debts()?,
+            None => HashSet::new(),
+        };
 
         // Price every combo before ranking. Comparing `debt_amount` directly
         // compares raw ledger integers across tokens with different decimals,
@@ -693,7 +696,7 @@ where
             ..
         } in priced
         {
-            let debt_key = format!("{}:{}", debt_ref.account, debt_ref.pool_id);
+            let debt_key = (debt_ref.account, debt_ref.pool_id);
             if cleared_debts.contains(&debt_key) {
                 continue;
             }
@@ -751,9 +754,6 @@ where
                 selection.funding == SelectedFunding::Wallet && self.debt_approval_needed(&repayment_token);
             let debt_fee_total = selection.funding_fee.clone();
             let offered_repayment = selection.repayment.value.clone();
-
-            // The estimator caps one call with the health factor before this request.
-            let repay_cap = close_cap(&debt_position.debt_amount, &work_users[user_idx].health_factor);
 
             // Estimate on a copy: only an accepted request may change the
             // borrower that later candidates are planned against.
@@ -977,11 +977,8 @@ where
             });
             work_users[user_idx] = candidate_user;
 
-            // The padded request is no proof that the debt closed, so the expected repay decides.
-            // A repay that the collateral capped keeps the debt open for other collateral; one at the close cap does not.
-            if expected_repaid_debt >= repay_cap {
-                cleared_debts.insert(debt_key);
-            }
+            // Reprices partial repayments on the next scan after the first outcome is known.
+            cleared_debts.insert(debt_key);
 
             if is_bad_debt && self.config.should_buy_bad_debt() {
                 // The request is oversized on purpose; the canister caps the
@@ -2993,10 +2990,8 @@ mod tests {
         );
     }
 
-    /// A repay that the collateral capped leaves the debt open for the borrower's other collateral.
-    /// At HF 900 one call may repay the whole debt, so the half repay is the collateral's limit.
     #[tokio::test]
-    async fn a_partially_repaid_debt_stays_open_for_the_next_collateral() {
+    async fn a_partially_repaid_debt_uses_fresh_state_for_the_next_collateral() {
         // The estimator settles half of whatever it is asked to repay, and
         // seizes enough for the combo to be profitable.
         let (strategy, pairs) = ranking_probe(5_000, 2_000_000_000);
@@ -3030,17 +3025,18 @@ mod tests {
             Assets::ETH,
         );
 
-        let user = mk_user(vec![debt, ckusdt_collateral, cketh_collateral], 1_000_000_000, 900);
-        let _ = strategy.process(&vec![user]).await.unwrap();
-
-        assert_eq!(
-            pairs.lock().unwrap().clone(),
-            vec![
-                ("USDT".to_string(), "USDT".to_string()),
-                ("USDT".to_string(), "ETH".to_string()),
-            ],
-            "a half-settled debt must still be offered the borrower's other collateral"
+        let user = mk_user(
+            vec![debt.clone(), ckusdt_collateral, cketh_collateral.clone()],
+            1_000_000_000,
+            900,
         );
+        assert_eq!(strategy.process(&vec![user]).await.unwrap().len(), 1);
+        assert_eq!(pairs.lock().unwrap().len(), 1);
+        let mut remaining = debt;
+        remaining.debt_amount = Nat::from(500_000_000u64);
+        let refreshed = mk_user(vec![remaining, cketh_collateral], 500_000_000, 900);
+        let _ = strategy.process(&vec![refreshed]).await.unwrap();
+        assert_eq!(pairs.lock().unwrap().last().unwrap().1, "ETH");
     }
 
     /// Above HF 975 one call repays at most half the debt, so a half repay reaches the close cap.

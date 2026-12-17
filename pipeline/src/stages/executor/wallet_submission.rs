@@ -6,9 +6,7 @@ use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, Protocol
 use tracing::{debug, info, warn};
 
 use super::{
-    ExecutionReceipt, ExecutionStatus,
-    execution_error::ExecutionError,
-    execution_support::{affected_supply_pools, wallet_change_settled},
+    ExecutionReceipt, ExecutionStatus, execution_error::ExecutionError, execution_support::wallet_change_settled,
 };
 use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
@@ -16,7 +14,6 @@ use crate::{
         funding_policy::SelectedFunding,
         lending_queries::get_liquidation_inflow,
         share_profile_adapter::{ShareProfileError, liquidation_profile_error, verify_share_profile},
-        supply_lock,
     },
     persistance::{
         LiquidationIntentConflict, LiquidationIntentStore, main_wallet::MainWalletHold,
@@ -41,23 +38,6 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         // Waits for the shared recheck if a wallet-funded share payout's profile was left unverified.
         if request.liquidation.collateral_share_receiver.is_some() {
             profile_recheck.await;
-        }
-        let pools = affected_supply_pools(&request);
-        let mut supply_guards = Vec::with_capacity(pools.len());
-        for &pool in &pools {
-            let guard = supply_lock::acquire(pool).await;
-            let manual_supply_busy = self
-                .intents
-                .manual_supply_busy(pool)
-                .await
-                .map_err(|source| ExecutionError::CheckManualSupply { pool, source })?;
-            if manual_supply_busy {
-                return Ok(Self::no_repayment_receipt(
-                    request,
-                    format!("pool {pool} has a manual supply operation in progress"),
-                ));
-            }
-            supply_guards.push(guard);
         }
         self.submit_wallet_liquidation(request, summary).await
     }

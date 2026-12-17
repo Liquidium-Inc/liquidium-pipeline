@@ -584,3 +584,53 @@ fn refill_limits_the_transfer_to_cap_room_after_both_fees() {
         None
     );
 }
+
+#[test]
+fn a_sweep_commits_all_outflows_once_or_none() {
+    use crate::liquidation::withdrawal_payout::{PayoutQuery, sweep::Contribution};
+    use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
+    let (_file, wal) = journal();
+    let first = awaiting_payout(&wal, pool(), 11, "first");
+    let second = awaiting_payout(&wal, pool(), 11, "second");
+    let query = PayoutQuery::for_withdrawal(
+        first.token.clone().unwrap(),
+        pool(),
+        first.owner,
+        "first".into(),
+        41,
+        &100u8.into(),
+    );
+    let input = |index, name: &str| Contribution {
+        net: Nat::from(98u8),
+        fee: Nat::from(1u8),
+        input: LedgerTransfer {
+            index,
+            from: LedgerParty::Account(pool().into()),
+            to: LedgerParty::Account(first.owner.into()),
+            amount: Nat::from(99u8),
+            memo: Some(name.as_bytes().to_vec()),
+            timestamp_nanos: None,
+        },
+    };
+    let settle = |name| {
+        wal.settle_payout(
+            &first.ic_url,
+            first.lending_canister,
+            first.owner,
+            first.owner,
+            &query,
+            50,
+            vec![input(42, "first"), input(43, name)],
+        )
+        .unwrap()
+    };
+    assert!(!settle("missing"));
+    assert!(wal.supply_operation(&first.request.id).unwrap().unwrap().active());
+    assert!(settle("second"));
+    assert!(!settle("second"));
+    for id in [&first.request.id, &second.request.id] {
+        let saved = wal.supply_operation(id).unwrap().unwrap();
+        assert!(!saved.active());
+        wal.save_supply_operation(&saved).unwrap();
+    }
+}

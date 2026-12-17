@@ -40,6 +40,19 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_pool_reservation
              ON supply_operations(pool) WHERE {SUPPLY_POOL_RESERVATION};
              DROP INDEX IF EXISTS idx_supply_active_pool;
+             CREATE TABLE IF NOT EXISTS liquidation_admission (
+                intent_id TEXT PRIMARY KEY NOT NULL, request_json TEXT NOT NULL
+             );
+             INSERT OR IGNORE INTO liquidation_admission SELECT intent_id, request_json FROM liquidation_intents
+             WHERE json_valid(request_json) AND json_type(request_json, '$.liquidation') = 'object';
+             CREATE TABLE IF NOT EXISTS payout_members (
+                network TEXT NOT NULL, ledger TEXT NOT NULL, block TEXT NOT NULL,
+                pool TEXT NOT NULL, outflow TEXT NOT NULL, input TEXT NOT NULL,
+                owner_id TEXT NOT NULL, net TEXT NOT NULL,
+                PRIMARY KEY(network, ledger, pool, outflow),
+                UNIQUE(network, ledger, input)
+             );
+             CREATE INDEX IF NOT EXISTS payout_block ON payout_members(network, ledger, block);
              CREATE TABLE IF NOT EXISTS liquidation_holding_scope (
                 liq_id TEXT PRIMARY KEY NOT NULL,
                 pool TEXT,
@@ -415,7 +428,7 @@ impl HoldingRow {
                     return false;
                 }
                 return ShareHolding::deserialize(holding).ok().is_none_or(|holding| {
-                    holding.open.is_some()
+                    holding.debit_pending()
                         || (!pending_changes_only && holding.released_at.is_none() && holding.remaining() != 0u8)
                 });
             }
@@ -575,7 +588,7 @@ pub(super) fn has_unattributed_collateral(conn: &mut SqliteConnection, key: Supp
         if let Some(holding) = meta.share_holding {
             return holding.profile == key.profile
                 && holding.pool == key.pool
-                && (holding.open.is_some() || (holding.released_at.is_none() && holding.remaining() != 0u8));
+                && (holding.debit_pending() || (holding.released_at.is_none() && holding.remaining() != 0u8));
         }
         let request = &meta.receipt.request.liquidation;
         request.collateral_pool_id == key.pool

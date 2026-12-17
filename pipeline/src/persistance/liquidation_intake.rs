@@ -26,7 +26,6 @@ use crate::liquidation::collateral_payout_utils::{CollateralPayout, classify_col
 
 use super::{
     sqlite::SqliteWalStore,
-    supply_records::{holdings_reserve_pool, manual_supply_reserves_pool},
     supply_reservations::{self, SupplyJournalBlock},
 };
 use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, TransferStatus};
@@ -48,6 +47,16 @@ fn first_status(receipt: &ExecutionReceipt, liquidation: &LiquidationResult) -> 
 }
 
 impl SqliteWalStore {
+    pub(crate) fn pending_debts(&self) -> Result<std::collections::HashSet<(Principal, Principal)>> {
+        Ok(open_intents(&mut *self.get_conn()?, true)?
+            .into_iter()
+            .map(|entry| {
+                let request = entry.request.liquidation;
+                (request.borrower, request.debt_pool_id)
+            })
+            .collect())
+    }
+
     pub fn set_daemon_paused(&self, paused: bool) -> Result<()> {
         self.ensure_writable()?;
         let mut conn = self.get_conn()?;
@@ -138,8 +147,9 @@ pub(super) fn open_intents(conn: &mut SqliteConnection, include_wallet: bool) ->
     }
 
     diesel::sql_query(
-        "SELECT saved.intent_id, saved.request_json, reservation.intent_id IS NOT NULL AS has_reservation \
+        "SELECT saved.intent_id, COALESCE(admission.request_json, saved.request_json) AS request_json, reservation.intent_id IS NOT NULL AS has_reservation \
          FROM liquidation_intents AS saved \
+         LEFT JOIN liquidation_admission AS admission USING (intent_id) \
          LEFT JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = saved.intent_id \
          LEFT JOIN liquidation_supply_reservations AS reservation ON reservation.intent_id = saved.intent_id \
          WHERE saved.status IN (?, ?) AND (? OR ingress.intent_id IS NOT NULL)",
@@ -167,9 +177,7 @@ fn check_intent_conflicts(
     request: &ExecutorRequest,
     reservation_position: Option<SupplyPositionKey>,
 ) -> Result<()> {
-    let uses_supply = matches!(request.funding, SelectedFunding::Supply { .. });
-    // Checks both funding modes for a supply request and only saved supply ingress for a wallet request.
-    for saved in open_intents(conn, uses_supply)? {
+    for saved in open_intents(conn, true)? {
         let previous = saved.request;
 
         // Blocks a second attempt on the same borrower and debt pool across funding modes.
@@ -200,18 +208,6 @@ fn check_intent_conflicts(
             .into());
         }
     }
-    if let Some(profile) = request.liquidation.collateral_share_receiver {
-        let pool = request.liquidation.collateral_pool_id;
-        if manual_supply_reserves_pool(conn, pool)? {
-            return Err(SupplyJournalBlock::ManualOperation {
-                position: SupplyPositionKey { profile, pool },
-            }
-            .into());
-        }
-        if holdings_reserve_pool(conn, pool, true)? {
-            return Err(SupplyJournalBlock::ShareWithdrawal { pool }.into());
-        }
-    }
     Ok(())
 }
 
@@ -227,6 +223,10 @@ fn insert_submitting(conn: &mut SqliteConnection, intent_id: &str, request_json:
     .bind::<BigInt, _>(now)
     .bind::<BigInt, _>(now)
     .execute(conn)?;
+    diesel::sql_query("INSERT INTO liquidation_admission(intent_id, request_json) VALUES (?, ?)")
+        .bind::<Text, _>(intent_id)
+        .bind::<Text, _>(request_json)
+        .execute(conn)?;
     Ok(())
 }
 

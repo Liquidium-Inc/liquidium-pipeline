@@ -24,7 +24,16 @@ pub(super) struct LendingEvent {
     pub(super) id: u128,
     pub(super) timestamp: Option<u64>,
     pub(super) liquidation_scope: Option<(u128, HoldingScope)>,
+    pub(super) share_credit: Option<ShareCredit>,
     deposit_credit: Option<DepositCredit>,
+}
+
+pub(super) struct ShareCredit {
+    pub id: u128,
+    pub profile: Principal,
+    pub pool: Principal,
+    pub shares: candid::Nat,
+    pub native: candid::Nat,
 }
 
 struct DepositCredit {
@@ -51,6 +60,38 @@ fn field_id(value: &IDLValue, id: u32) -> Option<&IDLValue> {
         .iter()
         .find(|field| field.id.get_id() == id)
         .map(|field| &field.val)
+}
+
+fn decode_share_credit(event: &IDLValue) -> Option<ShareCredit> {
+    let IDLValue::Variant(variant) = field(event, "event_type")? else {
+        return None;
+    };
+    if variant.0.id.get_id() != candid::idl_hash("LiquidationSharesCredited") {
+        return None;
+    }
+    let credit = &variant.0.val;
+    let IDLValue::Principal(profile) = field(event, "user")? else {
+        return None;
+    };
+    let IDLValue::Principal(pool) = field(credit, "pool")? else {
+        return None;
+    };
+    let IDLValue::Nat(id) = field(credit, "liquidation_id")? else {
+        return None;
+    };
+    let IDLValue::Nat(shares) = field(credit, "supply_shares")? else {
+        return None;
+    };
+    let IDLValue::Nat(native) = field(credit, "value_native")? else {
+        return None;
+    };
+    Some(ShareCredit {
+        id: u128::try_from(&id.0).ok()?,
+        pool: *pool,
+        profile: *profile,
+        shares: shares.clone(),
+        native: native.clone(),
+    })
 }
 
 fn decode_deposit_credit(event: &IDLValue) -> Option<DepositCredit> {
@@ -247,6 +288,7 @@ pub(super) fn decode_event_page(bytes: &[u8]) -> Result<Vec<LendingEvent>, Strin
                 id,
                 timestamp,
                 liquidation_scope: decode_liquidation_scope(event),
+                share_credit: decode_share_credit(event),
                 deposit_credit: decode_deposit_credit(event),
             })
         })

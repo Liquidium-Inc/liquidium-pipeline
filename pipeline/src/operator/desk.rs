@@ -67,6 +67,35 @@ impl OperatorConsole for OperatorDesk {
     async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String> {
         // One action at a time, so two operators cannot release one leg twice.
         let _guard = self.lock.lock().await;
+        if let ReconcileAction::Answer(OperatorDecision::Landed { receipt }) = &request.action
+            && request.leg_id.is_none()
+            && let Some(row) = wal_load(self.wal.as_ref(), &request.liq_id).await?
+            && row.status == ResultStatus::OperatorRequired
+            && let Some(meta) = decode_receipt_wrapper(&row)?
+            && let Some(holding) = meta.share_holding
+            && let Some(OpenWithdraw::Accepted {
+                outflow_id,
+                amount,
+                after_index,
+                ..
+            }) = holding.open
+        {
+            let service = self.supply.as_ref().ok_or("supply operations unavailable")?;
+            let _guard = crate::liquidation::supply_lock::acquire(holding.pool).await;
+            let block = receipt.parse::<u64>().map_err(|_| "expected a ledger block")?;
+            let query = crate::liquidation::withdrawal_payout::PayoutQuery::for_withdrawal(
+                meta.receipt.request.collateral_asset,
+                holding.pool,
+                service.payout_destination(meta.receipt.request.swap_args.is_some()),
+                outflow_id,
+                after_index,
+                &amount,
+            );
+            if !service.settle_withdrawal(&query, Some(block)).await? {
+                return Err("ledger block does not prove the accepted payout".into());
+            }
+            return Ok(format!("settled payout in block {block}"));
+        }
         self.finalizer.reconcile(self.wal.as_ref(), &request).await
     }
 }
@@ -119,6 +148,7 @@ impl MultiVenueFinalizer {
         };
         let report = self.describe(&row.id, row.status, row.last_error.as_deref(), &state);
         let answer = match &request.action {
+            ReconcileAction::ClosePayout(_) => return Err("expected a parked share payout".into()),
             ReconcileAction::Show => return Ok(report),
             ReconcileAction::Release => None,
             ReconcileAction::Answer(answer) => Some(answer),
@@ -191,6 +221,24 @@ impl MultiVenueFinalizer {
             return Err(format!("row {} is {:?}, not parked", row.id, row.status));
         }
         let released_to = match wrapper.share_holding.as_mut() {
+            Some(holding) if matches!(request.action, ReconcileAction::ClosePayout(_)) => {
+                let ReconcileAction::ClosePayout(reason) = &request.action else {
+                    unreachable!()
+                };
+                if reason.trim().is_empty() || request.leg_id.is_some() {
+                    return Err("provide a reason for closing the share payout".into());
+                }
+                let Some(OpenWithdraw::Accepted { outflow_id, amount, .. }) = holding.open.take() else {
+                    return Err("expected an accepted withdrawal".into());
+                };
+                holding.unresolved_payouts.push((outflow_id, amount, reason.clone()));
+                row.status = if holding.remaining() == 0u8 && holding.arrived == 0u8 {
+                    ResultStatus::Unresumable
+                } else {
+                    ResultStatus::HeldAsShares
+                };
+                "payout closed without credit"
+            }
             Some(holding) => {
                 let release = share_release(&row.id, holding.open.as_ref(), &request.action, crate::utils::now_ts())?;
                 if release.rest_is_absent {
@@ -324,7 +372,7 @@ fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
                     shown(amount)
                 ),
                 Some(OpenWithdraw::Accepted { outflow_id, amount, .. }) => format!(
-                    "  withdraw {outflow_id} of {} waits for its payout: --release waits for it again",
+                    "  withdraw {outflow_id} of {} waits for its payout: --landed <block> checks a payout, --release waits again, --close-payout <reason> closes without credit",
                     shown(amount)
                 ),
                 None => "  no open withdraw: --release lets the bot withdraw what is still held; --absent, when the position is empty, sends the row to the swap with what arrived".to_string(),

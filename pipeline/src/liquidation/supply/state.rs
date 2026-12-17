@@ -52,13 +52,18 @@ pub enum SupplyCommand {
     Resolve { id: String, decision: OperatorDecision },
     Recheck { id: String },
     Refunded { id: String, receipt: String },
+    ClosePayout { id: String, reason: String },
 }
 
 impl SupplyCommand {
     pub(super) fn id(&self) -> &str {
         match self {
             Self::Submit(request) => &request.id,
-            Self::Status { id } | Self::Resolve { id, .. } | Self::Recheck { id } | Self::Refunded { id, .. } => id,
+            Self::Status { id }
+            | Self::Resolve { id, .. }
+            | Self::Recheck { id }
+            | Self::Refunded { id, .. }
+            | Self::ClosePayout { id, .. } => id,
         }
     }
 }
@@ -105,6 +110,11 @@ pub enum SupplyPhase {
         amount: Nat,
         outflow_id: String,
         after_index: u64,
+    },
+    PayoutUnresolved {
+        outflow_id: String,
+        amount: Nat,
+        reason: String,
     },
     Completed {
         receipt: String,
@@ -178,7 +188,10 @@ impl SupplyOperation {
     pub fn active(&self) -> bool {
         !matches!(
             self.phase,
-            SupplyPhase::Completed { .. } | SupplyPhase::Refunded { .. } | SupplyPhase::Rejected { .. }
+            SupplyPhase::PayoutUnresolved { .. }
+                | SupplyPhase::Completed { .. }
+                | SupplyPhase::Refunded { .. }
+                | SupplyPhase::Rejected { .. }
         )
     }
 
@@ -216,6 +229,7 @@ impl SupplyOperation {
             SupplyPhase::Crediting { .. } => "awaiting deposit credit",
             SupplyPhase::Withdrawing { .. } => "withdraw outcome pending",
             SupplyPhase::AwaitingPayout { .. } => "accepted, awaiting payout",
+            SupplyPhase::PayoutUnresolved { .. } => "closed, payout unresolved",
             SupplyPhase::Completed { .. } => "completed",
             SupplyPhase::Refunded { .. } => "refund confirmed by operator",
             SupplyPhase::Rejected { .. } => "rejected",

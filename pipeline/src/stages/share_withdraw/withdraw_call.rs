@@ -22,6 +22,19 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         if now < entry.holding.next_try_at {
             return Ok(());
         }
+        if let Some(service) = &self.payouts
+            && entry.holding.earmarked_shares.is_none()
+            && entry.holding.withdrawn == 0u8
+            && let Some(result) = &entry.wrapper.receipt.liquidation_result
+        {
+            service
+                .attribute_shares(result.id, result.timestamp, &mut entry.holding)
+                .await?;
+            self.save(entry).await?;
+            if entry.holding.earmarked_shares.is_none() {
+                return Ok(());
+            }
+        }
         let (step, position) = self.next_step(entry).await?;
         let amount = match step {
             WithdrawStep::Release => return self.release(entry).await,

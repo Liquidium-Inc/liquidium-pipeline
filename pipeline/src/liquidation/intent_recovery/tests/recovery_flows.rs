@@ -24,7 +24,8 @@ impl Fixture {
     async fn with_interrupted(requests: Vec<(&str, ExecutorRequest)>) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
-        for (intent_id, request) in requests {
+        for (intent_id, mut request) in requests {
+            request.liquidation.borrower = Principal::self_authenticating(intent_id.as_bytes());
             store.create_submitting(intent_id, &request).await.unwrap();
         }
         store

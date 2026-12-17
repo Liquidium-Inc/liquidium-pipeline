@@ -21,6 +21,8 @@ mod deposit;
 mod deposit_credit;
 #[path = "supply/holding_recovery.rs"]
 mod holding_recovery;
+#[path = "supply/payout.rs"]
+mod payout;
 #[path = "supply/prepare.rs"]
 mod prepare;
 #[path = "supply/state.rs"]
@@ -28,9 +30,10 @@ mod state;
 #[path = "supply/withdraw.rs"]
 mod withdraw;
 
-pub use state::{SupplyAction, SupplyCommand, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet};
 #[cfg(test)]
 pub(crate) use deposit::send_deposit_funding;
+pub(crate) use state::WithdrawalPayout;
+pub use state::{SupplyAction, SupplyCommand, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet};
 
 const OPERATION_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const TICK_BUDGET: Duration = Duration::from_secs(60);

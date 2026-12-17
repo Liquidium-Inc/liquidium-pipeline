@@ -34,6 +34,12 @@ pub struct LedgerTransfer {
     pub timestamp_nanos: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AccountEntry {
+    pub index: u64,
+    pub transfer: Option<(LedgerTransfer, Option<Nat>)>,
+}
+
 #[mockall::automock]
 #[async_trait]
 pub trait LedgerHistoryBackend: Send + Sync {
@@ -147,10 +153,68 @@ enum IcpOperation {
         to: String,
         from: String,
         amount: IcpTokens,
+        fee: Option<IcpTokens>,
     },
 }
 
 impl<A: PipelineAgent> IndexLedgerHistory<A> {
+    /// Returns every account entry so skipped transaction kinds cannot hide balance changes.
+    pub async fn evidence_page(
+        &self,
+        ledger: Principal,
+        account: Account,
+        before: Option<u64>,
+        limit: u64,
+    ) -> Result<Vec<AccountEntry>, String> {
+        if is_icp_ledger(ledger) {
+            let entries = self.icp_transactions(account, before, limit).await?;
+            return Ok(entries
+                .into_iter()
+                .map(|entry| {
+                    let transfer = match entry.transaction.operation {
+                        IcpOperation::Transfer { to, from, amount, fee } => Some((
+                            LedgerTransfer {
+                                index: entry.id,
+                                from: LedgerParty::AccountId(from),
+                                to: LedgerParty::AccountId(to),
+                                amount: Nat::from(amount.e8s),
+                                memo: entry.transaction.icrc1_memo,
+                                timestamp_nanos: entry.transaction.timestamp.map(|time| time.timestamp_nanos),
+                            },
+                            fee.map(|fee| Nat::from(fee.e8s)),
+                        )),
+                        _ => None,
+                    };
+                    AccountEntry {
+                        index: entry.id,
+                        transfer,
+                    }
+                })
+                .collect());
+        }
+        let index = self.index_of(ledger).await?;
+        let entries = account_transactions_page(self.agent.as_ref(), index, &account, before, limit).await?;
+        Ok(entries
+            .into_iter()
+            .map(|(index, tx)| {
+                let transfer = tx.transfer.map(|item| {
+                    (
+                        LedgerTransfer {
+                            index,
+                            from: LedgerParty::Account(item.from),
+                            to: LedgerParty::Account(item.to),
+                            amount: item.amount,
+                            memo: item.memo.map(|memo| memo.0.into_vec()),
+                            timestamp_nanos: Some(tx.timestamp),
+                        },
+                        item.fee,
+                    )
+                });
+                AccountEntry { index, transfer }
+            })
+            .collect())
+    }
+
     /// Returns the transfer in a block and its client-supplied creation time.
     pub async fn transfer_at(
         &self,
@@ -194,7 +258,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             let transfers = transactions
                 .into_iter()
                 .filter_map(|entry| match entry.transaction.operation {
-                    IcpOperation::Transfer { to, from, amount } => Some((
+                    IcpOperation::Transfer { to, from, amount, .. } => Some((
                         LedgerTransfer {
                             index: entry.id,
                             from: LedgerParty::AccountId(from),

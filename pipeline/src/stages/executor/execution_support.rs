@@ -80,12 +80,12 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
     }
 }
 
-/// Returns the pools where the request burns or credits supply shares, in lock order.
+/// Returns the position that the repayment can debit.
 pub(super) fn affected_supply_pools(request: &ExecutorRequest) -> Vec<Principal> {
-    let mut pools: Vec<_> = request.supply_change_pools().collect();
-    pools.sort_unstable();
-    pools.dedup();
-    pools
+    match request.funding {
+        SelectedFunding::Supply { .. } => vec![request.liquidation.debt_pool_id],
+        SelectedFunding::Wallet => Vec::new(),
+    }
 }
 
 /// Returns the initial receipt display flag, including the default for failed liquidations.

@@ -164,3 +164,27 @@ async fn an_icp_payout_requires_the_correct_block_window_sender_and_memo() {
         PayoutEvidence::Matched(_)
     ));
 }
+
+#[test]
+fn sweep_carries_dust_and_excludes_a_credit_after_the_snapshot() {
+    use liquidium_pipeline_connectors::backend::ledger_history_backend::AccountEntry;
+    let q = query("withdraw_1");
+    let source = sweep::source(q.pool, q.destination);
+    let payout = transfer(15, source, q.destination.into(), 100, None);
+    let entry = |tx: LedgerTransfer| AccountEntry {
+        index: tx.index,
+        transfer: Some((tx, Some(Nat::from(2u8)))),
+    };
+    let mut history = vec![
+        entry(payout.clone()),
+        entry(transfer(14, q.pool.into(), source, 80, Some("later"))),
+        entry(transfer(13, q.pool.into(), source, 101, Some("withdraw_1"))),
+        entry(transfer(12, q.pool.into(), source, 1, Some("dust"))),
+    ];
+    let parts = sweep::prove(q.pool, q.destination, &payout, history.clone()).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].net, 1u8);
+    assert_eq!(parts[1].net, 99u8);
+    history.pop();
+    assert!(sweep::prove(q.pool, q.destination, &payout, history).is_none());
+}

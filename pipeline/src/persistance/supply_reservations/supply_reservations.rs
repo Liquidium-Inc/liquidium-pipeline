@@ -47,8 +47,6 @@ pub(crate) enum SupplyJournalBlock {
     ManualOperation { position: SupplyPositionKey },
     #[error("supply position {position:?} has collateral whose share count has not been reconciled")]
     UnattributedCollateral { position: SupplyPositionKey },
-    #[error("collateral pool {pool} has a withdrawal in progress")]
-    ShareWithdrawal { pool: Principal },
     #[error("wallet funds on ledger {ledger} are reserved for supply replenishment")]
     WalletProceedsReserved { ledger: Principal },
 }

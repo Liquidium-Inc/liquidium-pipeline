@@ -11,6 +11,7 @@ const MAX_AMOUNT_TEXT_LEN: usize = 100;
 
 /// Carries only commands that change saved state while holding the pool lock.
 enum SupplyUpdate {
+    ClosePayout(String),
     Recheck,
     Refunded { receipt: String },
     Resolve { decision: OperatorDecision },
@@ -31,6 +32,7 @@ impl SupplyOperations {
             return Err(SupplyError::Invalid("operation id must be a UUID".into()));
         }
         let update = match command {
+            SupplyCommand::ClosePayout { reason, .. } => SupplyUpdate::ClosePayout(reason),
             SupplyCommand::Submit(request) => return self.submit(request).await,
             SupplyCommand::Status { .. } => return self.load_operation(&id),
             SupplyCommand::Recheck { .. } => SupplyUpdate::Recheck,
@@ -80,6 +82,19 @@ impl SupplyOperations {
         // Reloads after locking so a concurrent worker's saved phase is respected.
         let mut operation = self.load_operation(id)?;
         match update {
+            SupplyUpdate::ClosePayout(reason) => {
+                let SupplyPhase::AwaitingPayout { amount, outflow_id, .. } = operation.reviewed_phase()?.clone() else {
+                    return Err(SupplyError::Invalid("only an accepted payout can be closed".into()));
+                };
+                if reason.trim().is_empty() {
+                    return Err(SupplyError::Invalid("provide a reason for closing the payout".into()));
+                }
+                operation.phase = SupplyPhase::PayoutUnresolved {
+                    outflow_id,
+                    amount,
+                    reason,
+                };
+            }
             SupplyUpdate::Recheck => operation.recheck(),
             SupplyUpdate::Refunded { receipt } => operation.confirm_refund(receipt)?,
             SupplyUpdate::Resolve { decision } => self.resolve_review(&mut operation, decision).await?,

@@ -11,6 +11,9 @@ use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use super::ledger_party_utils::{has_nonzero_subaccount, is_default_account, is_ledger_account, is_owned_by};
 use crate::utils::nat_saturating_sub;
 
+#[path = "withdrawal_payout/sweep.rs"]
+pub(crate) mod sweep;
+
 const HISTORY_PAGE_SIZE: u64 = 100;
 const PAYOUT_MEMO_BYTES: usize = 32;
 // Allows two transfer fees and one spare when matching payouts.
@@ -74,7 +77,7 @@ impl PayoutQuery {
             && is_default_account(&transfer.to, self.destination)
     }
 
-    fn matches_outflow_memo(&self, transfer: &LedgerTransfer) -> bool {
+    pub(crate) fn matches_outflow_memo(&self, transfer: &LedgerTransfer) -> bool {
         let outflow = self.outflow_id.as_bytes();
         transfer.memo.as_deref() == Some(&outflow[..outflow.len().min(PAYOUT_MEMO_BYTES)])
     }

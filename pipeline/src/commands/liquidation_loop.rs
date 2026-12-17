@@ -649,7 +649,8 @@ pub async fn run_liquidation_loop(sock_path: PathBuf) -> ExitCode {
             share_positions(&ctx),
             config.trader_principal,
             config.liquidator_principal,
-        );
+        )
+        .with_payouts(supply_operations.clone());
         match slack_watchdog.clone() {
             Some(watchdog) => watcher.with_watchdog(watchdog),
             None => watcher,

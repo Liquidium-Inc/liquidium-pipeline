@@ -1,14 +1,12 @@
 //! Starts a saved withdrawal and waits for its confirmed payout to Main.
 use super::prepare::{PreparationError, requested_amount};
-use super::{SupplyError, SupplyOperation, SupplyOperations, SupplyPhase, state::WithdrawalPayout};
+use super::{SupplyError, SupplyOperation, SupplyOperations, SupplyPhase};
 use crate::liquidation::share_position_adapter::{
     PayoutQuery, SharePosition, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure,
 };
 use crate::utils::now_ts;
 use candid::{Nat, Principal};
-use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
-use liquidium_pipeline_core::tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount};
+use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 
 enum PayoutLookup {
     Recent,
@@ -141,7 +139,7 @@ impl SupplyOperations {
         after_index: u64,
         lookup: PayoutLookup,
     ) -> Result<bool, String> {
-        let Some(token @ ChainToken::Icp { ledger, .. }) = &operation.token else {
+        let Some(token @ ChainToken::Icp { .. }) = &operation.token else {
             return Err("missing withdrawal ledger".into());
         };
         let query = PayoutQuery::for_withdrawal(
@@ -152,36 +150,18 @@ impl SupplyOperations {
             after_index,
             amount,
         );
-        let payout = match lookup {
-            PayoutLookup::Recent => self.positions.payout_evidence(&query).await?.matched_transfer(),
-            PayoutLookup::OperatorVerifiedBlock(block) => {
-                let before = block.checked_add(1).ok_or("invalid ledger block index")?;
-                let account = Account::from(operation.owner);
-                self.history
-                    .transfers_before(*ledger, account, Some(before), 1)
-                    .await?
-                    .into_iter()
-                    .find(|transfer| matches_operator_payout(&query, transfer, block))
-            }
+        let block = match lookup {
+            PayoutLookup::Recent => None,
+            PayoutLookup::OperatorVerifiedBlock(block) => Some(block),
         };
-        let Some(payout) = payout else {
+        if !self.settle_withdrawal(&query, block).await? {
             return Ok(false);
-        };
-        operation.note = Some(ChainTokenAmount::from_raw(token.clone(), payout.amount).formatted());
-        operation.withdrawal_payout = Some(WithdrawalPayout {
-            outflow_id: outflow_id.to_owned(),
-            memo: payout.memo,
-        });
-        operation.phase = SupplyPhase::Completed {
-            receipt: payout.index.to_string(),
-        };
+        }
+        *operation = self
+            .wal
+            .supply_operation(&operation.request.id)
+            .map_err(|error| error.to_string())?
+            .ok_or("missing settled operation")?;
         Ok(true)
     }
-}
-
-/// Checks a block the operator attributed to the withdrawal, including recovery transfers with a different memo.
-pub(super) fn matches_operator_payout(query: &PayoutQuery, transfer: &LedgerTransfer, index: u64) -> bool {
-    transfer.index == index
-        && query.matches_bounds(transfer)
-        && !matches!(&transfer.from, LedgerParty::Account(sender) if sender.owner != query.pool)
 }

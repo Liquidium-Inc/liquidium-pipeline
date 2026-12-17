@@ -244,7 +244,7 @@ async fn manual_supply_holds_new_supply_liquidations_before_authorization() {
     let mut request = supply_request();
     for (pays_shares, busy_pool) in [
         (false, request.liquidation.debt_pool_id),
-        (true, request.liquidation.collateral_pool_id),
+        (true, request.liquidation.debt_pool_id),
     ] {
         request.liquidation.collateral_share_receiver = pays_shares.then(funding_profile);
         let mut store = MockLiquidationIntentStore::new();
@@ -253,13 +253,6 @@ async fn manual_supply_holds_new_supply_liquidations_before_authorization() {
             .withf(move |pool| *pool == busy_pool)
             .once()
             .returning(|_| Ok(true));
-        if pays_shares {
-            let debt_pool = request.liquidation.debt_pool_id;
-            store
-                .expect_manual_supply_busy()
-                .withf(move |pool| *pool == debt_pool)
-                .returning(|_| Ok(false));
-        }
         let receipts = executor(MockPipelineAgent::new(), p("2vxsx-fae"), Arc::new(store))
             .process(&vec![request.clone()])
             .await
@@ -370,8 +363,11 @@ async fn unresolved_wallet_holds_supply_on_the_same_position_until_resolved() {
     wallet.funding = SelectedFunding::Wallet;
     store.create_submitting("wallet", &wallet).await.unwrap();
     store.mark_ambiguous("wallet", "update timeout", None).await.unwrap();
-    store.create_submitting("wallet-retry", &wallet).await.unwrap();
-    store.mark_failed("wallet-retry", None, None, "refused").await.unwrap();
+    let error = store.create_submitting("wallet-retry", &wallet).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<LiquidationIntentConflict>(),
+        Some(LiquidationIntentConflict::Position { .. })
+    ));
 
     let (agent, caller) = preflight_agent();
     let blocked_executor = executor(agent, caller, store.clone());

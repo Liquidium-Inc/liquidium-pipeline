@@ -473,7 +473,9 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
     }
     if let Some(operation) = operation {
         match &operation.phase {
-            SupplyPhase::Rejected { reason } | SupplyPhase::NeedsReview { reason, .. } => {
+            SupplyPhase::PayoutUnresolved { reason, .. }
+            | SupplyPhase::Rejected { reason }
+            | SupplyPhase::NeedsReview { reason, .. } => {
                 status_lines.push(Line::from(reason.clone()));
             }
             SupplyPhase::Completed { receipt } | SupplyPhase::Refunded { receipt } => {

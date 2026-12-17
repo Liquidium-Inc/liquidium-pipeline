@@ -83,6 +83,10 @@ impl FundingReservations for SqliteWalStore {
 #[async_trait]
 pub trait SupplyEligibilityReader: Send + Sync {
     async fn read(&self, pools: &[Principal]) -> SupplyEligibility;
+    fn pending_debts(&self) -> Result<std::collections::HashSet<(Principal, Principal)>, String> {
+        Ok(Default::default())
+    }
+
     fn wallet_is_reserved(&self, _ledger: Principal) -> Result<bool, String> {
         Ok(false)
     }
@@ -110,6 +114,10 @@ impl<A: PipelineAgent> SupplyEligibilityReader for LiveSupplyEligibility<A> {
             pools,
         )
         .await
+    }
+
+    fn pending_debts(&self) -> Result<std::collections::HashSet<(Principal, Principal)>, String> {
+        self.reservations.pending_debts().map_err(|error| error.to_string())
     }
 
     fn wallet_is_reserved(&self, ledger: Principal) -> Result<bool, String> {

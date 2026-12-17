@@ -322,9 +322,8 @@ async fn an_unknown_withdraw_without_a_saved_expiry_needs_an_operator() {
     ));
 }
 
-/// The payout of a parked row can still arrive. Until then, no other row of the pool starts a withdraw.
 #[tokio::test]
-async fn a_parked_row_with_an_open_withdraw_keeps_its_pool_busy() {
+async fn a_parked_accepted_withdrawal_frees_its_pool() {
     let mut parked = held_record("7", SEIZED, 100, true);
     let mut wrapper = decode_receipt_wrapper(&parked).unwrap().unwrap();
     let holding = wrapper.share_holding.as_mut().unwrap();
@@ -339,11 +338,10 @@ async fn a_parked_row_with_an_open_withdraw_keeps_its_pool_busy() {
     parked.status = ResultStatus::OperatorRequired;
     let fixture = Fixture::with_rows(vec![parked, held_record("8", 30_000, 200, true)]).await;
 
-    let mut positions = MockSharePositions::new();
-    positions.expect_available_liquidity().times(0);
-    positions.expect_withdraw().times(0);
+    let mut positions = liquid_pool(1_000_000, 30_000);
+    accept(&mut positions, 30_000, 30_000, "withdraw_2");
     fixture.tick(positions).await;
-    assert_eq!(fixture.holding("8").await.open, None);
+    assert!(fixture.holding("8").await.open.is_some());
 }
 
 /// A parked row without an open withdraw still owns its shares.
@@ -372,19 +370,11 @@ async fn two_rows_of_one_pool_withdraw_one_after_the_other() {
     ])
     .await;
 
-    // The older row goes first, with its own amount. The position also holds the shares of the other row.
     let mut positions = liquid_pool(1_000_000, SEIZED + 30_000);
     accept(&mut positions, SEIZED, SEIZED, "withdraw_1");
-    fixture.tick(positions).await;
-    assert!(fixture.holding("7").await.open.is_some());
-    assert_eq!(fixture.holding("8").await.open, None);
-
-    fixture.tick(payout(Some(SEIZED - 20))).await;
-    assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
-
-    let mut positions = liquid_pool(1_000_000, 30_000);
     accept(&mut positions, 30_000, 30_000, "withdraw_2");
     fixture.tick(positions).await;
+    assert!(fixture.holding("7").await.open.is_some());
     assert!(fixture.holding("8").await.open.is_some());
 }
 
@@ -482,7 +472,7 @@ async fn manual_withdrawals_refuse_reserved_shares_but_deposits_can_add_supply()
     assert!(fixture.wal.liquidation_supply_busy(pool(), false).unwrap());
     assert!(!fixture.wal.liquidation_supply_busy(pool(), true).unwrap());
     with_accepted_withdraw(&fixture, 10).await;
-    assert!(fixture.wal.liquidation_supply_busy(pool(), true).unwrap());
+    assert!(!fixture.wal.liquidation_supply_busy(pool(), true).unwrap());
 }
 
 #[tokio::test]

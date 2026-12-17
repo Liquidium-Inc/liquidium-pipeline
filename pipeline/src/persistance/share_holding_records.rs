@@ -53,9 +53,20 @@ pub struct ShareHolding {
     /// The amount that an operator declared absent from the position. The row does not wait for it.
     #[serde(default)]
     pub written_off: Nat,
+    #[serde(default)]
+    pub earmarked_shares: Option<Nat>,
+    #[serde(default)]
+    pub share_event_cursor: Option<u128>,
+    #[serde(default)]
+    pub unresolved_payouts: Vec<(String, Nat, String)>,
 }
 
 impl ShareHolding {
+    /// Returns true while a withdrawal could still debit the position.
+    pub(crate) fn debit_pending(&self) -> bool {
+        matches!(self.open, Some(OpenWithdraw::Submitting { .. }))
+    }
+
     pub fn new(profile: Principal, pool: Principal, seized: Nat, now: i64) -> Self {
         Self {
             profile,
@@ -69,6 +80,9 @@ impl ShareHolding {
             next_try_at: 0,
             last_note: None,
             written_off: Nat::from(0u8),
+            earmarked_shares: None,
+            share_event_cursor: None,
+            unresolved_payouts: Vec::new(),
         }
     }
 

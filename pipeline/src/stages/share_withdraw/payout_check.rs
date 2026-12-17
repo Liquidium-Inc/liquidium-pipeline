@@ -12,17 +12,22 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     ) -> Result<(), String> {
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
         let overdue = now_ts() - at > PAYOUT_PARK_SECS;
-        let lookup = self
-            .positions
-            .arrived(PayoutQuery::for_withdrawal(
-                token,
-                entry.holding.pool,
-                self.destination(entry),
-                outflow_id.clone(),
-                after_index,
-                &amount,
-            ))
-            .await;
+        let query = PayoutQuery::for_withdrawal(
+            token,
+            entry.holding.pool,
+            self.destination(entry),
+            outflow_id.clone(),
+            after_index,
+            &amount,
+        );
+        let lookup = match &self.payouts {
+            Some(service) => match service.settle_withdrawal(&query, None).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => Ok(None),
+                Err(error) => Err(error),
+            },
+            None => self.positions.arrived(query).await,
+        };
         let found = match lookup {
             Ok(found) => found,
             // A lookup that keeps failing goes to an operator at the same time as a payout that does not show.

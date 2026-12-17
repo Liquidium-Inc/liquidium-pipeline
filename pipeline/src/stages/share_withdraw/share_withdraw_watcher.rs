@@ -51,6 +51,7 @@ const TOTALS_LOG_SECS: i64 = 60;
 
 pub struct ShareWithdrawWatcher<D: WalStore> {
     wal: Arc<D>,
+    payouts: Option<Arc<crate::liquidation::supply_service::SupplyOperations>>,
     positions: Arc<dyn SharePositions>,
     /// Receives the tokens of a row that swaps.
     trader: Principal,
@@ -83,6 +84,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub fn new(wal: Arc<D>, positions: Arc<dyn SharePositions>, trader: Principal, liquidator: Principal) -> Self {
         Self {
             wal,
+            payouts: None,
             positions,
             trader,
             liquidator,
@@ -90,6 +92,11 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             announced: Mutex::new(HashSet::new()),
             totals_logged_at: Mutex::new(0),
         }
+    }
+
+    pub(crate) fn with_payouts(mut self, payouts: Arc<crate::liquidation::supply_service::SupplyOperations>) -> Self {
+        self.payouts = Some(payouts);
+        self
     }
 
     pub fn with_watchdog(mut self, watchdog: Arc<dyn Watchdog>) -> Self {
@@ -144,16 +151,16 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// Returns the pool slots of this tick, from the held rows and the parked rows.
     async fn pool_slots(&self, held: &[HeldRow]) -> Result<PoolSlots, String> {
         let parked = self.parked_holdings().await?;
-        // A parked row with an open withdraw keeps its pool busy, because its payout can still arrive.
+        // Reserves the position only until Lending settles the debit.
         let mut busy: HashSet<Principal> = parked
             .holdings
             .iter()
-            .filter(|holding| holding.open.is_some())
+            .filter(|holding| holding.debit_pending())
             .map(|holding| holding.pool)
             .collect();
         busy.extend(
             held.iter()
-                .filter(|entry| entry.holding.open.is_some())
+                .filter(|entry| entry.holding.debit_pending())
                 .map(|entry| entry.holding.pool),
         );
         Ok(PoolSlots {
@@ -165,17 +172,26 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// A row without an open withdraw starts one only when no other row of its pool has one.
     async fn step(&self, entry: &mut HeldRow, pools: &mut PoolSlots) -> Result<(), String> {
         let pool = entry.holding.pool;
-        let _supply_guard = crate::liquidation::supply_lock::acquire(pool).await;
-        if self.wal.manual_supply_busy(pool).await.map_err(|e| e.to_string())? {
-            return Ok(());
-        }
         match entry.holding.open.clone() {
             Some(OpenWithdraw::Accepted {
                 outflow_id,
                 amount,
                 after_index,
                 at,
-            }) => self.check_payout(entry, outflow_id, amount, after_index, at).await,
+            }) => {
+                let _guard = crate::liquidation::supply_lock::acquire(pool).await;
+                let current = self
+                    .wal
+                    .get_result(&entry.row.id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if current
+                    .is_none_or(|row| row.meta_json != entry.row.meta_json || row.status != ResultStatus::HeldAsShares)
+                {
+                    return Ok(());
+                }
+                self.check_payout(entry, outflow_id, amount, after_index, at).await
+            }
             Some(OpenWithdraw::Submitting {
                 amount,
                 expiry_timestamp,
@@ -183,6 +199,10 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             }) => self.review_unknown_withdraw(entry, amount, expiry_timestamp).await,
             None if pools.busy.contains(&pool) => Ok(()),
             None => {
+                let _guard = crate::liquidation::supply_lock::acquire(pool).await;
+                if self.wal.manual_supply_busy(pool).await.map_err(|e| e.to_string())? {
+                    return Ok(());
+                }
                 // Leaves new withdrawals waiting while an unresolved liquidation can change the share count.
                 let share_change_pending = self
                     .wal
@@ -195,7 +215,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 let started = self.start_withdraw(entry).await;
                 // Only a row whose withdraw started takes the pool.
                 // A row that waits leaves the pool to the next row.
-                if entry.holding.open.is_some() {
+                if entry.holding.debit_pending() {
                     pools.busy.insert(pool);
                 }
                 started
