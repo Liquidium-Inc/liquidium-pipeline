@@ -60,7 +60,7 @@ pub struct ShareWithdrawWatcher<D: WalStore> {
     liquidator: Principal,
     watchdog: Arc<dyn Watchdog>,
     announced: Mutex<HashSet<String>>,
-    after_id: Mutex<Option<String>>,
+    exposure: Mutex<notices::Exposure>,
     totals_logged_at: Mutex<i64>,
 }
 
@@ -81,7 +81,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             liquidator,
             watchdog: noop_watchdog(),
             announced: Mutex::new(HashSet::new()),
-            after_id: Mutex::new(None),
+            exposure: Mutex::default(),
             totals_logged_at: Mutex::new(0),
         }
     }
@@ -99,31 +99,34 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// Resumes after the last attempted row, including when a worker timeout interrupted the tick.
     pub async fn tick(&self) -> Result<(), String> {
         let started = Instant::now();
-        let after = self.after_id.lock().expect("share cursor").clone();
+        let after = self.exposure.lock().expect("share cursor").after_id.clone();
         let mut rows = self.held_page(after.clone()).await?;
         if rows.is_empty() && after.is_some() {
+            self.finish_exposure();
             rows = self.held_page(None).await?;
         }
         let full = rows.len() == HELD_ROWS_PER_TICK;
         let last = rows.last().map(|row| row.id.clone());
         if rows.is_empty() {
-            *self.after_id.lock().expect("share cursor") = None;
             return Ok(());
         }
         let held = self.decode_held(rows).await;
-        self.log_totals(&held);
         let mut busy = self.wal.guarded_share_pools().await.map_err(|e| e.to_string())?;
         for mut entry in held {
             if started.elapsed() > TICK_BUDGET {
                 return Ok(());
             }
-            *self.after_id.lock().expect("share cursor") = Some(entry.row.id.clone());
+            self.exposure.lock().expect("share cursor").include(&entry);
             self.announce(&entry).await;
             if let Err(error) = self.step(&mut entry, &mut busy).await {
                 warn!(liq_id = %entry.row.id, "[shares] step failed: {error}");
             }
         }
-        *self.after_id.lock().expect("share cursor") = if full { last } else { None };
+        if full {
+            self.exposure.lock().expect("share cursor").after_id = last;
+        } else {
+            self.finish_exposure();
+        }
         Ok(())
     }
 

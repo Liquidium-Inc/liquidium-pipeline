@@ -561,7 +561,16 @@ async fn waiting_rows_do_not_starve_the_next_page_or_hide_an_unbounded_withdrawa
     let watcher = ShareWithdrawWatcher::new(fixture.wal.clone(), Arc::new(positions), trader(), liquidator());
     watcher.tick().await.unwrap();
     assert!(fixture.holding("7").await.open.is_none());
+    assert_eq!(*watcher.totals_logged_at.lock().unwrap(), 0);
+    {
+        let exposure = watcher.exposure.lock().unwrap();
+        let (amount, _, rows) = exposure.by_asset.values().next().unwrap();
+        assert_eq!(*rows, HELD_ROWS_PER_TICK);
+        assert_eq!(amount.value, Nat::from(SEIZED * HELD_ROWS_PER_TICK as u64));
+    }
     watcher.tick().await.unwrap();
+    assert!(*watcher.totals_logged_at.lock().unwrap() > 0);
+    assert!(watcher.exposure.lock().unwrap().by_asset.is_empty());
     assert!(matches!(
         fixture.holding("7").await.open,
         Some(OpenWithdraw::Accepted { .. })
