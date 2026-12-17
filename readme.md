@@ -249,7 +249,7 @@ When a swap can return an unknown amount to Main, the bot checks up to 1,000 acc
 
 The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
 
-A Main-wallet withdrawal that reports a pending operation ID remains in the SQLite journal. The daemon rechecks the exact transfer on the same ledger. If the automatic recovery window passes, use the operation ID and ledger in the worker log to reconcile the transfer if the journal cannot verify its outcome. Other sends can use the verified balance left after the claim.
+A pending Main withdrawal keeps its original transfer and pre-send balance in the intent journal. The worker retries the same transfer for up to one hour, then checks the ledger for the exact payment. After 24 hours plus two minutes, an unchanged balance can also rule out a debit if the index is current, there were no intervening transfers and the journal stayed stable during the read. If proof is incomplete, use the operation ID and ledger in the worker log to reconcile the send. Other sends can use the verified remainder.
 
 1. Verify account wiring and balances:
    ```bash

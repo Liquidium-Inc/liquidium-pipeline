@@ -202,6 +202,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 created_at: crate::utils::now_ts(),
                 prepared: None,
                 approval: Some((update.request_id, fee)),
+                balance_before: None,
                 transfer_ingress: None,
             };
             store

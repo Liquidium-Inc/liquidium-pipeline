@@ -4,7 +4,7 @@ use candid::{Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::{
     backend::icp_backend::{IcpBackendImpl, NATIVE_ICP_FEE_E8S},
-    backend::ledger_history_backend::{IndexLedgerHistory, LedgerParty, LedgerTransfer},
+    backend::ledger_history_backend::{IndexLedgerHistory, LedgerHistoryBackend, LedgerParty, LedgerTransfer},
     outbound::{IcpSend, IcpSender},
     pipeline_agent::PipelineAgent,
 };
@@ -28,6 +28,7 @@ use super::driver::LedgerTransferAttempt;
 
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(20);
 const RECOVERY_DELAY_SECS: i64 = 30;
+const LEDGER_EXPIRY_NANOS: u64 = (86_400 + 120) * 1_000_000_000;
 
 fn sender(ctx: &PipelineContext, store: &SqliteWalStore, id: &str) -> IcpSender<IcpBackendImpl<ic_agent::Agent>> {
     let store = store.clone();
@@ -69,6 +70,7 @@ pub(crate) async fn withdraw(
         created_at: now_ts(),
         prepared: None,
         approval: None,
+        balance_before: None,
         transfer_ingress: None,
     };
     let sender = sender(ctx, &store, &withdrawal.id);
@@ -122,7 +124,7 @@ async fn prepare(
             .await?
     };
     withdrawal.prepared = Some(sender.prepare_with_fee(&intent, fee)?);
-    withdrawal.created_at = now_ts();
+    withdrawal.balance_before = Some(funds.observed().clone());
     store
         .prepare_main_withdrawal(withdrawal, &funds)
         .map_err(|error| error.to_string())
@@ -191,13 +193,7 @@ pub(crate) async fn reconcile(
             );
         }
         MainWithdrawalResolution::Absent { evidence } => {
-            // Waits through the ledger's deduplication window and permitted clock drift.
-            const ABSENCE_AGE_SECS: i64 = 86_400 + 120;
-            let created_at = i64::try_from(transfer.created_at_time_nanos / 1_000_000_000)?;
-            ensure!(
-                now_ts().saturating_sub(created_at) > ABSENCE_AGE_SECS,
-                "ledger transfer has not expired"
-            );
+            ensure!(transfer_expired(&transfer, now_ts()), "ledger transfer has not expired");
             ensure!(!evidence.trim().is_empty(), "verified absence requires ledger evidence");
         }
     }
@@ -223,6 +219,44 @@ fn matches_main_withdrawal(
         && created_at == Some(send.created_at_time_nanos)
 }
 
+fn transfer_expired(send: &IcpSend, now: i64) -> bool {
+    let now = (now.max(0) as u64).saturating_mul(1_000_000_000);
+    now > send.created_at_time_nanos.saturating_add(LEDGER_EXPIRY_NANOS)
+}
+
+/// Releases an expired send only if the balance, the journal and the indexed credits agree.
+async fn unchanged_balance<A: PipelineAgent>(
+    agent: &A,
+    history: &dyn LedgerHistoryBackend,
+    store: &SqliteWalStore,
+    withdrawal: &MainWithdrawal,
+    send: &IcpSend,
+) -> anyhow::Result<bool> {
+    let Some(expected) = &withdrawal.balance_before else {
+        return Ok(false);
+    };
+    if send.ledger != withdrawal.ledger || !transfer_expired(send, now_ts()) {
+        return Ok(false);
+    }
+    let owner = withdrawal.owner;
+    let ledger = withdrawal.ledger;
+    let before = store.main_obligations(owner, ledger)?;
+    let account = Account::from(owner);
+    let observed: Nat = agent
+        .call_update(&ledger, "icrc1_balance_of", Encode!(&account)?)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    if observed != *expected {
+        return Ok(false);
+    }
+    let since = (withdrawal.created_at.saturating_sub(120).max(0) as u64).saturating_mul(1_000_000_000);
+    let transfers = history
+        .verified_transfers_since(ledger, account, since)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    Ok(transfers.is_empty() && store.main_obligations(owner, ledger)? == before)
+}
+
 /// Checks both time boundaries before treating an indexed transfer window as complete.
 async fn transfer_evidence(
     ctx: &PipelineContext,
@@ -232,7 +266,7 @@ async fn transfer_evidence(
     let history = IndexLedgerHistory::new(ctx.agent.clone());
     let mut before = None;
     let start = send.created_at_time_nanos.saturating_sub(120_000_000_000);
-    let end = send.created_at_time_nanos.saturating_add(86_520_000_000_000);
+    let end = send.created_at_time_nanos.saturating_add(LEDGER_EXPIRY_NANOS);
     let mut covers_end = false;
     let mut previous = u64::MAX;
     for _ in 0..10 {
@@ -247,12 +281,19 @@ async fn transfer_evidence(
                 return Ok(None);
             }
             before = Some(entry.index);
-            let Some((tx, _)) = entry.transfer else { continue };
+            if entry.debit_only {
+                continue;
+            }
+            let Some((tx, _)) = entry.transfer else { return Ok(None) };
+            if entry.created_at.is_none() && is_default_account(&tx.from, withdrawal.owner) && tx.amount == send.amount
+            {
+                return Ok(None);
+            }
             if matches_main_withdrawal(withdrawal.owner, send, &tx, entry.created_at) {
                 return Ok(Some(MainWithdrawalResolution::Landed { block: entry.index }));
             }
             let Some(at) = tx.timestamp_nanos else { return Ok(None) };
-            if at > previous {
+            if at == 0 || at > previous {
                 return Ok(None);
             }
             previous = at;
@@ -296,7 +337,20 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
         store.mark_main_withdrawal_checked(&withdrawal.id)?;
         if now_ts().saturating_sub(withdrawal.created_at) > sender.open_window_secs(prepared) {
             let send = IcpSend::from_prepared(prepared).map_err(anyhow::Error::msg)?;
-            match tokio::time::timeout(SUBMIT_TIMEOUT, transfer_evidence(ctx, &withdrawal, &send)).await {
+            let evidence = async {
+                if let Some(proof) = transfer_evidence(ctx, &withdrawal, &send)
+                    .await
+                    .map_err(anyhow::Error::msg)?
+                {
+                    return Ok::<_, anyhow::Error>(Some(proof));
+                }
+                let history = IndexLedgerHistory::new(ctx.agent.clone());
+                let unchanged = unchanged_balance(ctx.agent.as_ref(), &history, store, &withdrawal, &send).await?;
+                Ok(unchanged.then(|| MainWithdrawalResolution::Absent {
+                    evidence: "expired transfer, unchanged Main balance and no intervening transfers".into(),
+                }))
+            };
+            match tokio::time::timeout(SUBMIT_TIMEOUT, evidence).await {
                 Ok(Ok(Some(proof))) => store.resolve_main_withdrawal(&withdrawal.id, proof)?,
                 _ => {
                     tracing::warn!(id = %withdrawal.id, ledger = %withdrawal.ledger, amount = %send.amount, "Main withdrawal requires ledger reconciliation")
@@ -338,3 +392,7 @@ pub(crate) async fn confirm_topup(ctx: &PipelineContext, ledger: Principal, bloc
     );
     store.record_topup(ledger, block, &entry.amount)
 }
+
+#[cfg(test)]
+#[path = "tests/main_wallet.rs"]
+mod tests;

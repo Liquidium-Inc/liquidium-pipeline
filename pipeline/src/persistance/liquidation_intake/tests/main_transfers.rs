@@ -28,6 +28,7 @@ fn withdrawal(id: &str, owner: Principal, ledger: Principal) -> MainWithdrawal {
         created_at: now_ts(),
         prepared: None,
         approval: None,
+        balance_before: None,
         transfer_ingress: None,
     }
 }

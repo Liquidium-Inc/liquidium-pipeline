@@ -256,6 +256,7 @@ async fn withdrawal_admission_protects_new_resupply_proceeds_and_persists_the_ex
         created_at: now_ts(),
         prepared: None,
         approval: None,
+        balance_before: None,
         transfer_ingress: None,
     };
     store.finish_with_resupply("42", proceeds).await.unwrap();
@@ -352,6 +353,7 @@ fn operator_resolution_releases_main_and_keeps_the_saved_evidence() {
         created_at: now_ts(),
         prepared: None,
         approval: None,
+        balance_before: None,
         transfer_ingress: None,
     };
     let funds = crate::liquidation::funding_policy::MainFunds::preview(

@@ -52,6 +52,8 @@ pub(crate) struct MainWithdrawal {
     pub network: String,
     pub created_at: i64,
     pub prepared: Option<PreparedSend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_before: Option<Nat>,
     #[serde(default)]
     pub approval: Option<(ic_agent::RequestId, Nat)>,
     #[serde(default)]
@@ -207,7 +209,7 @@ pub(super) fn main_withdrawal_pending(conn: &mut SqliteConnection, ledger: Princ
 const PENDING_SENDS: &str = "SELECT request_json FROM liquidation_intents
     WHERE status = ? AND json_extract(request_json, '$.ledger') = ?";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Obligations {
     pub debits: Vec<(String, Nat)>,
     pub reserved: Nat,
@@ -227,6 +229,7 @@ fn settled(conn: &mut SqliteConnection, ledger: Principal) -> Result<i64> {
             CASE WHEN scope_json IS NOT NULL THEN json_extract(scope_json,'$.ledger')
             WHEN json_valid(request_json) THEN json_extract(request_json,'$.debt_asset.Icp.ledger') END = ?) +
         (SELECT COUNT(*) FROM liquidation_intents WHERE status = ? AND json_extract(request_json,'$.ledger') = ?) +
+        (SELECT COUNT(*) FROM liquidation_intents WHERE status = ? AND json_extract(request_json,'$[0]') = ?) +
         (SELECT COUNT(*) FROM supply_operations WHERE CASE WHEN json_valid(state_json) THEN
             json_extract(state_json,'$.token.Icp.ledger') = ? AND json_extract(state_json,'$.request.action.Deposit.source') = 'Main'
             AND (active = 0 OR json_type(state_json,'$.phase.Crediting') = 'object'
@@ -235,6 +238,8 @@ fn settled(conn: &mut SqliteConnection, ledger: Principal) -> Result<i64> {
         .bind::<Integer, _>(Status::Failed as i32)
         .bind::<Text, _>(ledger.to_text())
         .bind::<Integer, _>(Status::MainResolved as i32)
+        .bind::<Text, _>(ledger.to_text())
+        .bind::<Integer, _>(Status::MainTopUp as i32)
         .bind::<Text, _>(ledger.to_text())
         .bind::<Text, _>(ledger.to_text())
         .get_result::<Count>(conn)?.total)

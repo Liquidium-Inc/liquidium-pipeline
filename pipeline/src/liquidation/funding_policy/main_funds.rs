@@ -27,6 +27,11 @@ pub(crate) struct MainFunds {
 }
 
 impl MainFunds {
+    /// Returns the raw ledger balance for the transfer's recovery evidence.
+    pub(crate) fn observed(&self) -> &Nat {
+        &self.observed
+    }
+
     pub(crate) fn available(&self) -> Nat {
         self.remaining(&self.journal)
     }
