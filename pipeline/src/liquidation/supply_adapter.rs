@@ -13,7 +13,7 @@ pub async fn list_supply_pools<A: PipelineAgent>(
 }
 
 /// Sweeps an already funded pool subaccount without sending another deposit.
-pub async fn check_deposit<A: PipelineAgent>(agent: &A, pool: Principal, subaccount: Vec<u8>) -> Result<(), String> {
+pub async fn check_deposit<A: PipelineAgent>(agent: &A, pool: Principal, subaccount: &[u8]) -> Result<(), String> {
     use liquidium_pipeline_core::types::protocol_types::LendingPoolError;
     agent
         .call_update::<Result<(), LendingPoolError>>(

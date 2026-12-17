@@ -34,6 +34,8 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use crate::commands::liquidation_loop::run_liquidation_loop;
+use crate::control_plane::run_supply_command;
+use crate::liquidation::supply_service::SupplyCommand;
 use crate::outbound::driver::OperatorDecision;
 use crate::operator::{ReconcileAction, ReconcileRequest};
 
@@ -222,11 +224,33 @@ enum Commands {
         sock_path: Option<PathBuf>,
     },
 
+    /// Shows or reconciles a manual supply operation.
+    SupplyReconcile {
+        /// Supply operation UUID from the TUI or daemon logs.
+        id: String,
+        #[arg(long)]
+        sock_path: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<SupplyReconcileAction>,
+    },
+
     // Account management commands
     Account {
         #[command(subcommand)]
         subcommand: AccountCommands,
     },
+}
+
+#[derive(Subcommand)]
+enum SupplyReconcileAction {
+    /// Rechecks the saved operation without sending a new withdrawal.
+    Recheck,
+    /// Records a verified funding block, Lending outflow ID, or payout block.
+    Landed { receipt: String },
+    /// Records that the expired funding transfer or withdrawal did not happen.
+    Absent,
+    /// Records the refund receipt for a deposit awaiting credit.
+    Refunded { receipt: String },
 }
 
 #[derive(Subcommand)]
@@ -499,6 +523,41 @@ async fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("Reconcile failed: {}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::SupplyReconcile { id, sock_path, action } => {
+            let command = match action {
+                None => SupplyCommand::Status { id },
+                Some(SupplyReconcileAction::Recheck) => SupplyCommand::Recheck { id },
+                Some(SupplyReconcileAction::Landed { receipt }) => SupplyCommand::Resolve {
+                    id,
+                    decision: OperatorDecision::Landed { receipt },
+                },
+                Some(SupplyReconcileAction::Absent) => SupplyCommand::Resolve {
+                    id,
+                    decision: OperatorDecision::Absent,
+                },
+                Some(SupplyReconcileAction::Refunded { receipt }) => SupplyCommand::Refunded { id, receipt },
+            };
+            let socket = sock_path.unwrap_or_else(control_plane::default_sock_path);
+            let report = async {
+                let ctx = context::init_context_best_effort().await?;
+                let operation = run_supply_command(std::sync::Arc::new(ctx), &socket, command)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_string_pretty(&operation)
+                    .map_err(|error| format!("could not format the saved supply operation: {error}"))
+            }
+            .await;
+            match report {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Supply reconciliation failed: {error}");
                     ExitCode::FAILURE
                 }
             }

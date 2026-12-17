@@ -11,6 +11,8 @@ use std::{
 mod commands;
 #[path = "supply/deposit.rs"]
 mod deposit;
+#[path = "supply/deposit_credit.rs"]
+mod deposit_credit;
 #[path = "supply/prepare.rs"]
 mod prepare;
 #[path = "supply/state.rs"]
@@ -27,21 +29,50 @@ const CLOCK_MARGIN_SECS: i64 = 120;
 const LEDGER_WINDOW_SECS: i64 = 86_400;
 const MAX_PAYOUT_FEES: u8 = 3;
 
+fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {
+    receipt
+        .trim()
+        .replace('_', "")
+        .parse()
+        .map_err(|_| SupplyError::Invalid("expected a ledger block index".into()))
+}
+
 pub struct SupplyOperations {
     ctx: Arc<PipelineContext>,
     wal: Arc<SqliteWalStore>,
     positions: LendingSharePositions<ic_agent::Agent>,
+    history: Arc<IndexLedgerHistory<ic_agent::Agent>>,
 }
 
 impl SupplyOperations {
     pub fn new(ctx: Arc<PipelineContext>, wal: Arc<SqliteWalStore>) -> Arc<Self> {
+        let history = Arc::new(IndexLedgerHistory::new(ctx.agent.clone()));
         let positions = LendingSharePositions::new(
             ctx.agent.clone(),
-            Arc::new(IndexLedgerHistory::new(ctx.agent.clone())),
+            history.clone(),
             ctx.config.lending_canister,
             ctx.config.liquidator_principal,
         );
-        Arc::new(Self { ctx, wal, positions })
+        Arc::new(Self {
+            ctx,
+            wal,
+            positions,
+            history,
+        })
+    }
+
+    /// Runs one saved recheck when a standalone command holds the database lease.
+    pub async fn command_locally(&self, command: SupplyCommand) -> Result<SupplyOperation, SupplyError> {
+        let recheck = matches!(command, SupplyCommand::Recheck { .. });
+        let operation = self.command(command).await?;
+        if recheck && operation.can_advance() {
+            let id = operation.request.id.clone();
+            self.step(operation, OPERATION_STEP_TIMEOUT)
+                .await
+                .map_err(|error| SupplyError::Storage(error.to_string()))?;
+            return self.command(SupplyCommand::Status { id }).await;
+        }
+        Ok(operation)
     }
 
     /// Advances pending operations within one execution-worker cycle.
@@ -56,20 +87,18 @@ impl SupplyOperations {
             if remaining.is_zero() {
                 break;
             }
-            let id = saved.request.id.clone();
-            match tokio::time::timeout(remaining.min(OPERATION_STEP_TIMEOUT), self.step(saved)).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    tracing::warn!(operation_id = %id, "Manual supply step timed out; its saved intent remains pending")
-                }
-            }
+            self.step(saved, remaining.min(OPERATION_STEP_TIMEOUT)).await?;
         }
         Ok(())
     }
 
     /// Advances and saves one operation while holding its pool lock.
-    async fn step(&self, saved: SupplyOperation) -> anyhow::Result<()> {
-        let _guard = supply_lock::acquire(saved.request.pool).await;
+    async fn step(&self, saved: SupplyOperation, budget: Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let Ok(_guard) = tokio::time::timeout_at(deadline, supply_lock::acquire(saved.request.pool)).await else {
+            tracing::warn!(operation_id = %saved.request.id, "Timed out waiting for manual supply pool lock");
+            return Ok(());
+        };
         // Reloads under the lock before choosing a phase or moving funds.
         let Some(mut operation) = self.wal.supply_operation(&saved.request.id)? else {
             return Ok(());
@@ -77,8 +106,13 @@ impl SupplyOperations {
         if !operation.can_advance() {
             return Ok(());
         }
-        self.advance_operation(&mut operation).await;
-        // Persists the result before another manual or automatic operation can use this pool.
+        if tokio::time::timeout_at(deadline, self.advance_operation(&mut operation))
+            .await
+            .is_err()
+        {
+            tracing::warn!(operation_id = %saved.request.id, "Manual supply step timed out");
+            operation = reload_timed_out_operation(&self.wal, &saved.request.id)?;
+        }
         self.wal.save_supply_operation(&operation)?;
         if operation.status() != saved.status() {
             tracing::info!(
@@ -120,6 +154,18 @@ impl SupplyOperations {
             _ => Ok(()),
         }
     }
+}
+
+/// Reloads the durable phase after a timed-out call may have moved funds.
+fn reload_timed_out_operation(wal: &SqliteWalStore, id: &str) -> anyhow::Result<SupplyOperation> {
+    let mut operation = wal
+        .supply_operation(id)?
+        .ok_or_else(|| anyhow::anyhow!("supply operation is missing from the journal"))?;
+    operation.note = Some("operation step timed out".into());
+    if operation.review_due() {
+        operation.park("operation timed out after the review deadline; inspect its receipts");
+    }
+    Ok(operation)
 }
 
 #[cfg(test)]

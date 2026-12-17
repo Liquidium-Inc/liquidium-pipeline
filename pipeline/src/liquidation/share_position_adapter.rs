@@ -123,7 +123,7 @@ fn payout_memo(outflow_id: &str) -> Vec<u8> {
 
 /// Returns the amount of a transfer when it is the payout that `query` looks for.
 /// The payout has the withdraw id as memo, or it comes from a pool subaccount after the withdraw.
-fn payout_amount(query: &PayoutQuery, transfer: &LedgerTransfer) -> Option<Nat> {
+pub(crate) fn payout_amount(query: &PayoutQuery, transfer: &LedgerTransfer) -> Option<Nat> {
     if !is_default_account(&transfer.to, query.destination) || !is_owned_by(&transfer.from, query.pool) {
         return None;
     }

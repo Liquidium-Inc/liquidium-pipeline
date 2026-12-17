@@ -4,7 +4,6 @@ use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase, Supply
 use crate::{
     context::build_ic_agent,
     liquidation::{
-        share_position_adapter::{SharePosition, SharePositions},
         share_profile_adapter::verify_share_profile,
         supply_adapter::{check_deposit, deposit_subaccount},
     },
@@ -27,7 +26,6 @@ impl SupplyOperations {
         source: SupplyWallet,
         token: ChainToken,
         profile: Principal,
-        position: SharePosition,
     ) -> Result<(), PreparationError> {
         let pool = operation.request.pool;
         let balance_service = match source {
@@ -70,7 +68,6 @@ impl SupplyOperations {
         operation.phase = SupplyPhase::Funding {
             prepared,
             profile,
-            shares_before: position.shares,
             source_account: source.account(&self.ctx),
         };
         Ok(())
@@ -82,19 +79,18 @@ impl SupplyOperations {
             SupplyPhase::Funding {
                 prepared,
                 profile,
-                shares_before,
                 source_account,
             } => {
-                self.settle_deposit_funding(operation, prepared, profile, shares_before, source_account)
+                self.settle_deposit_funding(operation, prepared, profile, source_account)
                     .await
             }
             SupplyPhase::Crediting {
                 profile,
-                shares_before,
                 transfer,
                 subaccount,
+                ..
             } => {
-                self.check_deposit_credit(operation, profile, shares_before, transfer, subaccount)
+                self.check_deposit_credit(operation, profile, transfer, subaccount)
                     .await
             }
             _ => Ok(()),
@@ -107,7 +103,6 @@ impl SupplyOperations {
         operation: &mut SupplyOperation,
         prepared: PreparedSend,
         profile: Principal,
-        shares_before: Nat,
         source_account: Account,
     ) -> Result<(), String> {
         let pool = operation.request.pool;
@@ -133,7 +128,6 @@ impl SupplyOperations {
             SendOutcome::Landed { receipt } => {
                 operation.phase = SupplyPhase::Crediting {
                     profile,
-                    shares_before,
                     transfer: receipt,
                     subaccount,
                 }
@@ -156,19 +150,22 @@ impl SupplyOperations {
         &self,
         operation: &mut SupplyOperation,
         profile: Principal,
-        shares_before: Nat,
         transfer: String,
         subaccount: Vec<u8>,
     ) -> Result<(), String> {
         let pool = operation.request.pool;
-        // Retries only the pool sweep after the funding transfer has a confirmed receipt.
-        let reply = check_deposit(self.ctx.agent.as_ref(), pool, subaccount).await;
-        operation.note = Some(match reply {
-            Ok(()) => "deposit sent; waiting for lending credit".into(),
-            Err(e) => format!("deposit sent; credit check pending: {e}"),
-        });
-        // Checks minted shares so interest growth alone cannot confirm the deposit.
-        if self.positions.position(profile, pool).await?.shares > shares_before {
+        if operation.deposit_sweep.is_none() {
+            // Retries the pool sweep without sending another funding transfer.
+            let reply = check_deposit(self.ctx.agent.as_ref(), pool, &subaccount).await;
+            operation.note = Some(match reply {
+                Ok(()) => "deposit sent; waiting for lending credit".into(),
+                Err(e) => format!("deposit sent; credit check pending: {e}"),
+            });
+        }
+        if self
+            .find_deposit_credit(operation, profile, &transfer, &subaccount)
+            .await?
+        {
             operation.phase = SupplyPhase::Completed { receipt: transfer };
         } else if operation.review_due() {
             operation

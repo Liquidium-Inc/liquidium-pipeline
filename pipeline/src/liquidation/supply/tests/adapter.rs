@@ -17,7 +17,7 @@ async fn deposit_credit_checks_decode_the_pool_error_and_never_send_a_transfer()
             }))
         });
     assert!(
-        crate::liquidation::supply_adapter::check_deposit(&agent, pool(), vec![3; 32])
+        crate::liquidation::supply_adapter::check_deposit(&agent, pool(), &[3; 32])
             .await
             .is_err()
     );

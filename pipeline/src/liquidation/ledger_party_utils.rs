@@ -1,6 +1,7 @@
 //! Checks on the two sides of a ledger transfer, for an account or for an ICP account identifier.
 use candid::Principal;
 use ic_ledger_types::{AccountIdentifier, Subaccount};
+use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::backend::ledger_history_backend::LedgerParty;
 
 const DEFAULT_SUBACCOUNT: [u8; 32] = [0; 32];
@@ -12,11 +13,22 @@ pub fn default_account_id_hex(owner: Principal) -> String {
 
 /// True when `party` is the default account of `owner`.
 pub fn is_default_account(party: &LedgerParty, owner: Principal) -> bool {
+    is_ledger_account(
+        party,
+        Account {
+            owner,
+            subaccount: None,
+        },
+    )
+}
+
+/// Matches an ICRC account or its ICP ledger account identifier.
+pub(crate) fn is_ledger_account(party: &LedgerParty, expected: Account) -> bool {
     match party {
-        LedgerParty::Account(account) => {
-            account.owner == owner && account.effective_subaccount() == &DEFAULT_SUBACCOUNT
+        LedgerParty::Account(account) => *account == expected,
+        LedgerParty::AccountId(hex) => {
+            *hex == AccountIdentifier::new(&expected.owner, &Subaccount(*expected.effective_subaccount())).to_hex()
         }
-        LedgerParty::AccountId(hex) => *hex == default_account_id_hex(owner),
     }
 }
 

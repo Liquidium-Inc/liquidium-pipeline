@@ -9,7 +9,6 @@ fn a_duplicate_id_keeps_the_saved_transfer_and_a_different_request_is_refused() 
     op.phase = SupplyPhase::Funding {
         prepared: prepared(),
         profile: pool(),
-        shares_before: Nat::from(5u8),
         source_account: Principal::from_slice(&[3]).into(),
     };
     wal.save_supply_operation(&op).unwrap();
@@ -31,7 +30,6 @@ fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
     let mut op = save_new(&wal, request());
     op.phase = SupplyPhase::Withdrawing {
         profile: pool(),
-        shares_before: Nat::from(500u64),
         amount: Nat::from(100u64),
         expiry: 123456,
         after_index: 42,
@@ -52,6 +50,24 @@ fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
     ));
     assert!(reopened.supply_pool_busy(pool()).unwrap());
     assert!(!reopened.supply_pool_busy(Principal::from_slice(&[99])).unwrap());
+}
+
+#[test]
+fn a_step_timeout_recovers_the_phase_written_before_the_send_and_parks_when_due() {
+    let (_file, wal) = journal();
+    let mut operation = save_new(&wal, request());
+    operation.phase = funding();
+    wal.save_supply_operation(&operation).unwrap();
+    let recovered = super::super::reload_timed_out_operation(&wal, &operation.request.id).unwrap();
+    assert!(matches!(recovered.phase, SupplyPhase::Funding { .. }));
+    operation.created_at -= super::super::OPERATION_REVIEW_SECS + 1;
+    wal.save_supply_operation(&operation).unwrap();
+    let recovered = super::super::reload_timed_out_operation(&wal, &operation.request.id).unwrap();
+    assert!(matches!(
+        recovered.phase,
+        SupplyPhase::NeedsReview { previous, .. }
+            if matches!(&*previous, SupplyPhase::Funding { prepared, .. } if prepared.identity == "12345")
+    ));
 }
 
 #[test]

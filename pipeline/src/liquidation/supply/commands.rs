@@ -4,7 +4,6 @@ use super::{
     SupplyRequest, supply_lock,
 };
 use crate::{outbound::driver::OperatorDecision, utils::now_ts};
-use candid::Principal;
 use std::time::Duration;
 
 const MAX_OPERATION_ID_LEN: usize = 64;
@@ -101,33 +100,31 @@ impl SupplyOperations {
                 };
             }
             OperatorDecision::Landed { receipt } => {
-                operation.phase = self.confirmed_phase(previous, operation.request.pool, receipt).await?;
+                self.resolve_landed(operation, previous, receipt).await?;
             }
         }
         Ok(())
     }
 
     /// Resumes from a confirmed receipt without resending the transfer or withdrawal.
-    async fn confirmed_phase(
+    async fn resolve_landed(
         &self,
+        operation: &mut SupplyOperation,
         previous: SupplyPhase,
-        pool: Principal,
         receipt: String,
-    ) -> Result<SupplyPhase, SupplyError> {
+    ) -> Result<(), SupplyError> {
         if receipt.trim().is_empty() {
             return Err(SupplyError::Invalid("a confirmed receipt is required".into()));
         }
-        Ok(match previous {
-            SupplyPhase::Funding {
-                profile, shares_before, ..
-            } => {
+        operation.phase = match previous {
+            SupplyPhase::Funding { profile, .. } => {
+                let receipt = super::ledger_block(&receipt)?.to_string();
                 let subaccount = self
-                    .deposit_subaccount(profile, pool)
+                    .deposit_subaccount(profile, operation.request.pool)
                     .await
                     .map_err(SupplyError::Unavailable)?;
                 SupplyPhase::Crediting {
                     profile,
-                    shares_before,
                     transfer: receipt,
                     subaccount,
                 }
@@ -139,12 +136,29 @@ impl SupplyOperations {
                 outflow_id: receipt,
                 after_index,
             },
+            SupplyPhase::AwaitingPayout {
+                amount,
+                outflow_id,
+                after_index,
+            } => {
+                if operation.ic_url != self.ctx.config.ic_url
+                    || operation.lending_canister != self.ctx.config.lending_canister
+                {
+                    return Err(SupplyError::Invalid(
+                        "restore the original network before checking the payout".into(),
+                    ));
+                }
+                return self
+                    .confirm_payout_block(operation, &amount, &outflow_id, after_index, &receipt)
+                    .await;
+            }
             _ => {
                 return Err(SupplyError::Invalid(
-                    "use Recheck for a deposit credit or an accepted payout".into(),
+                    "this phase has no pending funding, withdrawal, or payout to confirm".into(),
                 ));
             }
-        })
+        };
+        Ok(())
     }
 }
 

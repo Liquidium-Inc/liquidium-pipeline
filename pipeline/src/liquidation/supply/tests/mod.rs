@@ -62,7 +62,6 @@ fn funding() -> SupplyPhase {
     SupplyPhase::Funding {
         prepared: prepared(),
         profile: pool(),
-        shares_before: Nat::from(1u8),
         source_account: pool().into(),
     }
 }
@@ -70,7 +69,6 @@ fn funding() -> SupplyPhase {
 fn crediting() -> SupplyPhase {
     SupplyPhase::Crediting {
         profile: pool(),
-        shares_before: Nat::from(1u8),
         transfer: "confirmed-funding".into(),
         subaccount: vec![3; 32],
     }
@@ -78,6 +76,7 @@ fn crediting() -> SupplyPhase {
 
 mod adapter;
 mod commands;
+mod deposit_credit;
 mod journal;
 mod locking;
 mod prepare;

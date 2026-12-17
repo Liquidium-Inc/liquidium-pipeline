@@ -40,8 +40,10 @@ mod protocol;
 #[path = "control_plane/socket.rs"]
 mod socket;
 
-pub use client::{send_control_command, send_reconcile, send_supply};
+pub(crate) use client::{run_supply_command, supply_db_lease};
+pub use client::{send_control_command, send_reconcile};
 pub use daemon::acquire_daemon_instance;
+#[cfg(test)]
 pub(crate) use daemon::try_acquire_db_lock;
 use protocol::{ClientRequest, parse_client_request, read_command_line};
 pub use socket::{bind_control_listener, default_sock_path};

@@ -80,20 +80,17 @@ pub enum SupplyPhase {
     Funding {
         prepared: PreparedSend,
         profile: Principal,
-        shares_before: Nat,
         source_account: Account,
     },
     /// Waits for pool shares after the funding transfer has a confirmed receipt.
     Crediting {
         profile: Principal,
-        shares_before: Nat,
         transfer: String,
         subaccount: Vec<u8>,
     },
     /// Stores a withdrawal intent whose acceptance is still uncertain.
     Withdrawing {
         profile: Principal,
-        shares_before: Nat,
         amount: Nat,
         expiry: u64,
         after_index: u64,
@@ -131,6 +128,10 @@ pub struct SupplyOperation {
     pub token: Option<ChainToken>,
     pub created_at: i64,
     pub note: Option<String>,
+    #[serde(default)]
+    pub(super) credit_event_cursor: Option<u128>,
+    #[serde(default)]
+    pub(super) deposit_sweep: Option<u64>,
 }
 
 impl SupplyOperation {
@@ -144,6 +145,8 @@ impl SupplyOperation {
             token: None,
             created_at: now_ts(),
             note: None,
+            credit_event_cursor: None,
+            deposit_sweep: None,
         }
     }
 
@@ -208,24 +211,12 @@ impl SupplyOperation {
         Ok(())
     }
 
-    /// Resolves an unknown withdrawal only from a position read started after its saved expiry.
-    pub(super) fn observe_withdrawal(&mut self, shares_now: Nat, read_started: i64) {
-        let SupplyPhase::Withdrawing {
-            shares_before, expiry, ..
-        } = &self.phase
-        else {
-            return;
-        };
-        if read_started <= *expiry as i64 + CLOCK_MARGIN_SECS {
-            return;
-        }
-        // Releases the reservation only when a read after expiry finds the original share count.
-        if shares_now == *shares_before {
-            self.phase = SupplyPhase::Rejected {
-                reason: "expired withdrawal did not change the position".into(),
-            };
-        } else {
-            self.park("withdrawal may have run; supply its outflow id after inspecting lending events");
+    /// Parks an expired withdrawal when its signed call may have executed.
+    pub(super) fn review_expired_withdrawal(&mut self, now: i64) {
+        if let SupplyPhase::Withdrawing { expiry, .. } = self.phase
+            && now > expiry as i64 + CLOCK_MARGIN_SECS
+        {
+            self.park("withdrawal outcome unknown; inspect Lending events for its outflow id");
         }
     }
 

@@ -57,10 +57,12 @@ impl SupplyOperations {
         let token = self.checked_pool_token(pool, deposit).await?;
         operation.token = Some(token.clone());
         let profile = self.supply_profile(operation.owner, deposit).await?;
-        let position = self.positions.position(profile, pool).await?;
         match operation.request.action {
-            SupplyAction::Deposit { source } => self.prepare_deposit(operation, source, token, profile, position).await,
-            SupplyAction::Withdraw => self.prepare_withdrawal(operation, token, profile, position).await,
+            SupplyAction::Deposit { source } => self.prepare_deposit(operation, source, token, profile).await,
+            SupplyAction::Withdraw => {
+                let position = self.positions.position(profile, pool).await?;
+                self.prepare_withdrawal(operation, token, profile, position).await
+            }
         }
     }
 

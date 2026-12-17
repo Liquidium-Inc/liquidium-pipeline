@@ -2,13 +2,21 @@ use super::*;
 use crate::liquidation::supply_service::commands::validate_absence;
 
 #[test]
+fn an_operator_block_receipt_must_be_numeric() {
+    assert_eq!(super::super::ledger_block("12_345").unwrap(), 12_345);
+    assert!(matches!(
+        super::super::ledger_block("withdraw_7"),
+        Err(SupplyError::Invalid(_))
+    ));
+}
+
+#[test]
 fn a_funding_transfer_cannot_be_declared_absent_inside_its_ledger_window() {
     let mut prepared = prepared();
     prepared.identity = "1000000000000".into();
     let phase = SupplyPhase::Funding {
         prepared,
         profile: pool(),
-        shares_before: Nat::from(1u8),
         source_account: pool().into(),
     };
     assert!(matches!(validate_absence(&phase, 87_520), Err(SupplyError::Invalid(_))));
@@ -22,7 +30,6 @@ fn an_unreadable_funding_timestamp_keeps_the_operation_reserved() {
     let phase = SupplyPhase::Funding {
         prepared,
         profile: pool(),
-        shares_before: Nat::from(1u8),
         source_account: pool().into(),
     };
     assert!(matches!(

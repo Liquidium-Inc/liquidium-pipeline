@@ -180,19 +180,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             profile_recheck.await;
         }
         let _supply_guard = if request.liquidation.collateral_share_receiver.is_some() {
-            let guard = crate::liquidation::supply_lock::acquire(request.liquidation.collateral_pool_id).await;
-            if self
-                .intents
-                .manual_supply_busy(request.liquidation.collateral_pool_id)
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                return Ok(Self::not_submitted(
-                    request,
-                    "pool has a manual supply operation in progress".into(),
-                ));
-            }
-            Some(guard)
+            Some(crate::liquidation::supply_lock::acquire(request.liquidation.collateral_pool_id).await)
         } else {
             None
         };

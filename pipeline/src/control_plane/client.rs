@@ -1,12 +1,17 @@
-use std::path::Path;
+use std::{io::ErrorKind, path::Path, sync::Arc, time::Duration};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation};
-use crate::operator::ReconcileRequest;
+use crate::{
+    context::PipelineContext,
+    liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation, SupplyOperations},
+    operator::ReconcileRequest,
+    persistance::sqlite::SqliteWalStore,
+};
 
 use super::ControlCommand;
+use super::daemon::{DaemonInstanceLock, try_acquire_db_lock};
 use super::protocol::{MAX_COMMAND_LEN, RECONCILE_PREFIX, SUPPLY_PREFIX};
 
 /// Sends a supply request without interpreting a lost reply as a refused operation.
@@ -73,4 +78,40 @@ async fn exchange(sock_path: &Path, line: &str) -> Result<String, String> {
     }
     Ok(reply)
 }
+/// Uses the daemon when another process owns the database or its lock file is private.
+pub(crate) fn supply_db_lease(ctx: &PipelineContext) -> Result<Option<DaemonInstanceLock>, SupplyError> {
+    supply_lease_or_daemon(try_acquire_db_lock(Path::new(&ctx.config.db_path)))
+}
 
+pub(super) fn supply_lease_or_daemon<T>(lease: anyhow::Result<Option<T>>) -> Result<Option<T>, SupplyError> {
+    match lease {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) =>
+        {
+            Ok(None)
+        }
+        result => result.map_err(|error| SupplyError::Storage(error.to_string())),
+    }
+}
+
+/// Routes a manual supply command through the database lease or the daemon socket.
+pub(crate) async fn run_supply_command(
+    ctx: Arc<PipelineContext>,
+    socket: &Path,
+    command: SupplyCommand,
+) -> Result<SupplyOperation, SupplyError> {
+    if let Some(_lease) = supply_db_lease(&ctx)? {
+        let wal = SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
+        let service = SupplyOperations::new(ctx, Arc::new(wal));
+        return service.command_locally(command).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), send_supply(socket, &command))
+        .await
+        .unwrap_or_else(|_| {
+            Err(SupplyError::Unavailable(
+                "reply timed out; check the saved operation".into(),
+            ))
+        })
+}
