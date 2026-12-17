@@ -52,10 +52,21 @@ pub trait PipelineAgent: Send + Sync {
         canister: Principal,
         request_id: &RequestId,
     ) -> Result<RequestStatusResponse, AgentError> {
-        self.agent()
-            .request_status_raw(request_id, canister)
+        self.timed_ingress_status(canister, request_id)
             .await
             .map(|(status, _)| status)
+    }
+
+    /// Returns the request status and the subnet time certified in the same response.
+    async fn timed_ingress_status(
+        &self,
+        canister: Principal,
+        request_id: &RequestId,
+    ) -> Result<(RequestStatusResponse, Nat), AgentError> {
+        let (status, certificate) = self.agent().request_status_raw(request_id, canister).await?;
+        let mut time = ic_agent::lookup_value(&certificate, ["time".as_bytes()])?;
+        let nanos = Nat::decode(&mut time).map_err(|error| AgentError::MessageError(error.to_string()))?;
+        Ok((status, nanos))
     }
 
     /// Sends the saved envelope and, if needed, polls its original ingress request for a reply.

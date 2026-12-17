@@ -191,6 +191,45 @@ fn share_pool_mock(liquidity: Nat, held_value: Nat) -> MockSharePositions {
     positions
 }
 
+fn wallet_history(now: u64, complete: bool, certified_at: u64) -> MockPipelineAgent {
+    use liquidium_pipeline_core::types::lending_bindings::{ProtocolEvent, ProtocolEventType};
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_timed_ingress_status()
+        .once()
+        .return_once(move |_, _| Ok((RequestStatusResponse::Unknown, Nat::from(certified_at * 1_000_000_000))));
+    let page = move |args: Vec<u8>| {
+        let (start, limit): (Nat, u64) = candid::decode_args(&args).unwrap();
+        let times = [now - 1100, now - 50];
+        Ok(times
+            .into_iter()
+            .take(if complete { 2 } else { 1 })
+            .enumerate()
+            .map(|(index, timestamp)| {
+                let id = Nat::from(index as u64);
+                (
+                    id.clone(),
+                    ProtocolEvent {
+                        id,
+                        timestamp,
+                        user: liquidator(),
+                        event_type: ProtocolEventType::EmergencyPauseUpdated(false),
+                    },
+                )
+            })
+            .filter(|(id, _)| id >= &start)
+            .take(limit as usize)
+            .collect::<Vec<_>>())
+    };
+    agent
+        .expect_call_query::<Vec<(Nat, ProtocolEvent)>>()
+        .returning(move |_, _, args| page(args));
+    agent
+        .expect_call_update::<Vec<(Nat, ProtocolEvent)>>()
+        .returning(move |_, _, args| page(args));
+    agent
+}
+
 fn replied(result: Result<SupplyFundedLiquidationResult, ProtocolError>) -> RequestStatusResponse {
     RequestStatusResponse::Replied(ReplyResponse {
         arg: Encode!(&result).unwrap(),
@@ -334,20 +373,21 @@ async fn lost_wallet_reply_settles_only_its_original_claim_once() {
         );
         db.mark_ambiguous("lost", "timeout", None).await.unwrap();
         let mut agent = MockPipelineAgent::new();
-        agent.expect_read_ingress_status().once().returning(move |_, id| {
+        agent.expect_timed_ingress_status().once().returning(move |_, id| {
             assert_eq!(update.request_id, *id);
-            if accepted {
+            let status = if accepted {
                 let response = Ok::<_, liquidium_pipeline_core::types::protocol_types::ProtocolError>(result(42, None));
-                Ok(RequestStatusResponse::Replied(ReplyResponse {
+                RequestStatusResponse::Replied(ReplyResponse {
                     arg: Encode!(&response).unwrap(),
-                }))
+                })
             } else {
-                Ok(RequestStatusResponse::Rejected(RejectResponse {
+                RequestStatusResponse::Rejected(RejectResponse {
                     reject_code: RejectCode::DestinationInvalid,
                     reject_message: String::new(),
                     error_code: None,
-                }))
-            }
+                })
+            };
+            Ok((status, Nat::from(update.ingress_expiry)))
         });
         let recovery = IntentRecovery::new(
             Arc::new(agent),
@@ -622,4 +662,82 @@ async fn old_supply_intent_without_a_saved_acceptance_stays_open_without_polling
     assert_eq!(fixture.recover(MockPipelineAgent::new()).await.open, 1);
     assert_eq!(fixture.status().await, LiquidationIntentStatus::Ambiguous);
     assert!(fixture.store.get_result("42").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn wallet_absence_requires_both_lending_history_and_a_synced_ledger() {
+    use crate::liquidation::funding_policy::MainFunds;
+    for (complete, synced, debit, stale) in [
+        (true, true, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+    ] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+        let signer = Agent::builder()
+            .with_url("http://127.0.0.1:4943")
+            .with_identity(BasicIdentity::from_raw_key(&[7; 32]))
+            .build()
+            .unwrap();
+        let owner = signer.get_principal().unwrap();
+        let now = now_ts() as u64;
+        let request = request(false);
+        let update = signer
+            .update(&lending(), "liquidate_with_slippage")
+            .expire_at(std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - 500))
+            .with_arg(candid::encode_args((&request.liquidation, &request.min_collateral_amount)).unwrap())
+            .sign()
+            .unwrap();
+        let raw = Nat::from(OFFER + 10);
+        let funds = MainFunds::preview(&db, owner, debt_ledger(), raw.clone()).unwrap();
+        db.admit_wallet("lost", &request, &update, &1u8.into(), &funds).unwrap();
+        db.mark_ambiguous("lost", "timeout", None).await.unwrap();
+        SqliteConnection::establish(file.path().to_str().unwrap())
+            .unwrap()
+            .batch_execute("UPDATE liquidation_intents SET created_at=created_at-800")
+            .unwrap();
+
+        let mut history = MockLedgerHistoryBackend::new();
+        if complete && !stale {
+            history
+                .expect_verified_transfers_since()
+                .once()
+                .return_once(move |ledger, account, _| {
+                    assert_eq!((ledger, account.owner), (debt_ledger(), owner));
+                    if !synced {
+                        return Err("index behind".into());
+                    }
+                    if !debit {
+                        return Ok(vec![]);
+                    }
+                    let mut tx = offer_transfer(42, OFFER, 0);
+                    tx.from = LedgerParty::Account(owner.into());
+                    tx.memo = None;
+                    Ok(vec![tx])
+                });
+        }
+        let released = complete && synced && !debit && !stale;
+        history
+            .expect_recent_transfers()
+            .times(usize::from(!released))
+            .returning(|_, _, _| Ok(vec![]));
+        let recovery = IntentRecovery::new(
+            Arc::new(wallet_history(now, complete, if stale { now - 600 } else { now })),
+            db.clone(),
+            Arc::new(history),
+            lending(),
+            owner,
+        );
+        let summary = recovery.resolve_ambiguous().await.unwrap();
+        assert_eq!(
+            (summary.failed, summary.open),
+            (usize::from(released), usize::from(!released))
+        );
+        let available = MainFunds::preview(&db, owner, debt_ledger(), raw.clone())
+            .unwrap()
+            .available();
+        assert_eq!(available, if released { raw } else { Nat::from(9u8) });
+    }
 }

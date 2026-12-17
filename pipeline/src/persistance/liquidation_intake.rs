@@ -611,7 +611,8 @@ impl LiquidationIntentStore for SqliteWalStore {
         let updated = diesel::sql_query(
             "UPDATE liquidation_intents SET liquidation_id = ?, status = ?, receipt_json = ?, \
              last_error = ?, updated_at = ? WHERE intent_id = ? AND status IN (?, ?) \
-             AND ((liquidation_id IS NULL AND receipt_json IS NULL AND ?) OR json_type(scope_json, '$.supply_claim') IS NULL)",
+             AND CASE WHEN ? THEN liquidation_id IS NULL AND receipt_json IS NULL
+                      ELSE json_type(scope_json, '$.supply_claim') IS NULL END",
             )
             .bind::<Nullable<Text>, _>(liquidation_id)
             .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)

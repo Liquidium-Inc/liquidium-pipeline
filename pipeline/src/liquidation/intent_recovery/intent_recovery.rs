@@ -20,6 +20,8 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 
 #[path = "offer_matching.rs"]
 mod offer_matching;
+#[path = "wallet_ingress.rs"]
+mod wallet_ingress;
 #[path = "supply_ingress.rs"]
 mod supply_ingress;
 pub(crate) use supply_ingress::SupplyIntentDecision;
@@ -172,70 +174,6 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
             }
         }
         Ok(summary)
-    }
-
-    /// Checks the original wallet ingress before searching ledger transfers.
-    async fn wallet_status(
-        &self,
-        entry: &LiquidationIntentRecord,
-        request: &ExecutorRequest,
-    ) -> anyhow::Result<Resolution> {
-        use ic_agent::agent::{EnvelopeContent, RequestStatusResponse};
-        use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, ProtocolError};
-        let Some(update) = self.store.wallet_ingress(&entry.intent_id).await? else {
-            return Ok(Resolution::Open);
-        };
-        let content = EnvelopeContent::Call {
-            nonce: update.nonce.clone(),
-            ingress_expiry: update.ingress_expiry,
-            sender: update.sender,
-            canister_id: update.canister_id,
-            method_name: update.method_name.clone(),
-            arg: update.arg.clone(),
-        };
-        anyhow::ensure!(
-            update.sender == self.liquidator
-                && update.canister_id == self.lending_canister
-                && update.effective_canister_id == self.lending_canister
-                && update.method_name == "liquidate_with_slippage"
-                && update.request_id == content.to_request_id()
-                && update.arg == candid::encode_args((&request.liquidation, &request.min_collateral_amount))?,
-            "wallet ingress differs from saved intent"
-        );
-        let status = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.agent
-                .read_ingress_status(self.lending_canister, &update.request_id),
-        )
-        .await??;
-        let result = match status {
-            RequestStatusResponse::Replied(reply) => {
-                candid::decode_one::<Result<LiquidationResult, ProtocolError>>(&reply.arg)?.ok()
-            }
-            status if rejected_before_execution(&status) => None,
-            _ => return Ok(Resolution::Open),
-        };
-        let Some(result) = result else {
-            anyhow::ensure!(
-                entry.liquidation_id.is_none() && entry.receipt_json.is_none(),
-                "conflicting wallet receipt"
-            );
-            self.store
-                .mark_failed(&entry.intent_id, None, None, "certified wallet refusal")
-                .await?;
-            return Ok(Resolution::Failed);
-        };
-        let id = result.id.to_string();
-        let receipt = ExecutionReceipt::from_result(request.clone(), result);
-        if let ExecutionStatus::FailedLiquidation(error) = &receipt.status {
-            let error = error.clone();
-            self.store
-                .mark_failed(&entry.intent_id, Some(id), Some(receipt), &error)
-                .await?;
-            return Ok(Resolution::Failed);
-        }
-        self.store.mark_accepted(&entry.intent_id, &id, &receipt).await?;
-        Ok(Resolution::Recovered)
     }
 
     /// Returns the entry with the ids that can be its offer.
