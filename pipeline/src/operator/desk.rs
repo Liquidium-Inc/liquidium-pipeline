@@ -56,6 +56,14 @@ impl OperatorConsole for OperatorDesk {
         }
     }
 
+    async fn supply_history(&self, tracked_ids: Vec<String>) -> Result<Vec<SupplyOperation>, SupplyError> {
+        let operations = self
+            .supply
+            .as_ref()
+            .ok_or_else(|| SupplyError::Unavailable("supply operations are not configured".into()))?;
+        operations.history(&tracked_ids)
+    }
+
     async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String> {
         // One action at a time, so two operators cannot release one leg twice.
         let _guard = self.lock.lock().await;

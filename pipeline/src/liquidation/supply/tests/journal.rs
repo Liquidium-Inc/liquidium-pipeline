@@ -1,10 +1,18 @@
 use super::*;
-use crate::persistance::{LiquidationIntentStatus, ResultStatus, ShareHolding, supply_records::HoldingScope};
+use crate::{
+    liquidation::supply_service::state::WithdrawalPayout,
+    persistance::{
+        LiquidationIntentStatus, ResultStatus, ShareHolding,
+        supply_records::{HoldingScope, SupplyPayoutConflict},
+    },
+};
 use diesel::{
     Connection, RunQueryDsl,
     connection::SimpleConnection,
     sql_types::{Integer, Nullable, Text},
 };
+
+use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 
 fn insert_result(connection: &mut diesel::SqliteConnection, id: &str, status: ResultStatus, metadata: &str) {
     diesel::sql_query(
@@ -32,6 +40,36 @@ fn insert_intent(
     .bind::<Nullable<Text>, _>(receipt.map(ToString::to_string))
     .execute(connection)
     .unwrap();
+}
+
+fn awaiting_payout(wal: &SqliteWalStore, pool: Principal, ledger: u8, outflow: &str) -> SupplyOperation {
+    let mut request = request();
+    request.pool = pool;
+    request.action = SupplyAction::Withdraw;
+    let mut op = save_new(wal, request);
+    op.token = Some(ChainToken::Icp {
+        ledger: Principal::from_slice(&[ledger]),
+        symbol: "ICP".into(),
+        decimals: 8,
+        fee: Nat::from(1u8),
+    });
+    op.phase = SupplyPhase::AwaitingPayout {
+        amount: Nat::from(100u8),
+        outflow_id: outflow.into(),
+        after_index: 41,
+    };
+    wal.save_supply_operation(&op).unwrap();
+    op
+}
+
+fn payout_claim(op: &mut SupplyOperation, block: u64, memo: &[u8]) {
+    op.withdrawal_payout = Some(WithdrawalPayout {
+        outflow_id: op.payout_outflow_id().unwrap().into(),
+        memo: Some(memo.to_vec()),
+    });
+    op.phase = SupplyPhase::Completed {
+        receipt: block.to_string(),
+    };
 }
 
 #[test]
@@ -403,5 +441,108 @@ fn a_read_only_old_database_has_empty_supply_history_until_local_initialization(
     assert_eq!(
         writable.recent_supply_operations().unwrap()[0].request.id,
         operation.request.id
+    );
+}
+
+#[test]
+fn original_completed_withdrawals_protect_ledger_blocks_across_pools_and_restarts() {
+    let (file, wal) = journal();
+    let mut first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    first.phase = SupplyPhase::Completed { receipt: "42".into() };
+    wal.save_supply_operation(&first).unwrap();
+    drop(wal);
+
+    let wal = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+    let mut other = awaiting_payout(&wal, Principal::from_slice(&[52]), 11, "withdraw_8");
+    payout_claim(&mut other, 42, b"stuck_profile");
+    let conflict = wal.save_supply_operation(&other).unwrap_err();
+    assert_eq!(
+        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
+        first.request.id
+    );
+    let saved = wal.supply_operation(&other.request.id).unwrap().unwrap();
+    assert_eq!(saved.payout_outflow_id(), Some("withdraw_8"));
+
+    let mut different_ledger = awaiting_payout(&wal, pool(), 12, "withdraw_9");
+    payout_claim(&mut different_ledger, 42, b"stuck_profile");
+    wal.save_supply_operation(&different_ledger).unwrap();
+    wal.save_supply_operation(&different_ledger).unwrap();
+}
+
+#[test]
+fn payout_attribution_rejects_another_outflows_memo_even_on_an_unclaimed_block() {
+    let (_file, wal) = journal();
+    let mut first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    first.park("awaiting confirmation");
+    wal.save_supply_operation(&first).unwrap();
+    let mut second = awaiting_payout(&wal, pool(), 11, "withdraw_8");
+    payout_claim(&mut second, 42, b"withdraw_7");
+    let conflict = wal.save_supply_operation(&second).unwrap_err();
+    assert_eq!(
+        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
+        first.request.id
+    );
+
+    payout_claim(&mut first, 43, b"stuck_profile");
+    wal.save_supply_operation(&first).unwrap();
+    let conflict = wal.save_supply_operation(&second).unwrap_err();
+    assert_eq!(
+        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
+        first.request.id
+    );
+
+    second.withdrawal_payout.as_mut().unwrap().memo = Some(b"stuck_profile".to_vec());
+    wal.save_supply_operation(&second).unwrap();
+}
+
+#[test]
+fn simultaneous_payout_completions_can_only_claim_a_block_once() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    let first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    let second = awaiting_payout(&wal, Principal::from_slice(&[52]), 11, "withdraw_8");
+    let other_connection = SqliteWalStore::new(path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let start = |connection: SqliteWalStore, mut operation| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                payout_claim(&mut operation, 42, b"stuck_profile");
+                barrier.wait();
+                connection.save_supply_operation(&operation)
+            })
+        };
+        let first = start(wal, first);
+        let second = start(other_connection, second);
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let error = results.into_iter().find_map(Result::err).unwrap();
+    assert!(error.downcast_ref::<SupplyPayoutConflict>().is_some());
+}
+
+#[test]
+fn history_includes_a_tracked_operation_that_finishes_outside_the_recent_window() {
+    let (_file, wal) = journal();
+    let mut tracked = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    for index in 0..25 {
+        let mut newer = awaiting_payout(&wal, pool(), 11, &format!("new_{index}"));
+        payout_claim(&mut newer, 100 + index, &[]);
+        wal.save_supply_operation(&newer).unwrap();
+    }
+    payout_claim(&mut tracked, 42, &[]);
+    wal.save_supply_operation(&tracked).unwrap();
+
+    assert!(
+        !wal.recent_supply_operations()
+            .unwrap()
+            .iter()
+            .any(|op| op.request.id == tracked.request.id)
+    );
+    let history = wal.supply_history(&[tracked.request.id.clone()]).unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|op| op.request.id == tracked.request.id && !op.active())
     );
 }

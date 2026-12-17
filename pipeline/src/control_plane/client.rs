@@ -1,4 +1,4 @@
-use std::{io::ErrorKind, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashSet, io::ErrorKind, path::Path, sync::Arc, time::Duration};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -12,9 +12,10 @@ use crate::{
 
 use super::ControlCommand;
 use super::daemon::{DaemonInstanceLock, try_acquire_db_lock};
-use super::protocol::{MAX_COMMAND_LEN, RECONCILE_PREFIX, SUPPLY_PREFIX};
+use super::protocol::{MAX_COMMAND_LEN, RECONCILE_PREFIX, SUPPLY_HISTORY_PREFIX, SUPPLY_PREFIX};
 
 const SUPPLY_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+const SUPPLY_HISTORY_IDS_PER_REQUEST: usize = 24;
 
 pub(crate) enum SupplyRoute {
     Daemon(UnixStream),
@@ -86,21 +87,68 @@ async fn exchange_on(mut stream: UnixStream, line: &str) -> Result<String, Strin
     }
     Ok(reply)
 }
-/// Uses the selected daemon socket before trying to open a local journal.
-pub(crate) async fn supply_route(socket: &Path, db_path: &Path) -> Result<Option<SupplyRoute>, SupplyError> {
+async fn connect_supply(socket: &Path) -> Result<Option<UnixStream>, SupplyError> {
     let connection = tokio::time::timeout(SUPPLY_SOCKET_TIMEOUT, UnixStream::connect(socket))
         .await
         .map_err(|_| SupplyError::Unavailable(format!("connection to {} timed out", socket.display())))?;
     match connection {
-        Ok(stream) => Ok(Some(SupplyRoute::Daemon(stream))),
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-            Ok(supply_lease_or_daemon(try_acquire_db_lock(db_path))?.map(SupplyRoute::Standalone))
-        }
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
         Err(error) => Err(SupplyError::Unavailable(format!(
             "connect {} failed: {error}",
             socket.display()
         ))),
     }
+}
+
+/// Uses the selected daemon socket before trying to open a local journal.
+pub(crate) async fn supply_route(socket: &Path, db_path: &Path) -> Result<Option<SupplyRoute>, SupplyError> {
+    match connect_supply(socket).await? {
+        Some(stream) => Ok(Some(SupplyRoute::Daemon(stream))),
+        None => Ok(supply_lease_or_daemon(try_acquire_db_lock(db_path))?.map(SupplyRoute::Standalone)),
+    }
+}
+
+/// Reads the daemon's supply journal and includes tracked IDs outside its recent history.
+pub(crate) async fn daemon_supply_history(
+    socket: &Path,
+    tracked_ids: &[String],
+) -> Result<Option<Vec<SupplyOperation>>, SupplyError> {
+    let Some(stream) = connect_supply(socket).await? else {
+        return Ok(None);
+    };
+    let mut batches = tracked_ids.chunks(SUPPLY_HISTORY_IDS_PER_REQUEST);
+    let mut operations = read_supply_history(stream, batches.next().unwrap_or_default()).await?;
+    let mut seen: HashSet<_> = operations
+        .iter()
+        .map(|operation| operation.request.id.clone())
+        .collect();
+    for batch in batches {
+        let stream = connect_supply(socket)
+            .await?
+            .ok_or_else(|| SupplyError::Unavailable("daemon disconnected during supply history refresh".into()))?;
+        operations.extend(
+            read_supply_history(stream, batch)
+                .await?
+                .into_iter()
+                .filter(|operation| seen.insert(operation.request.id.clone())),
+        );
+    }
+    Ok(Some(operations))
+}
+
+async fn read_supply_history(stream: UnixStream, tracked_ids: &[String]) -> Result<Vec<SupplyOperation>, SupplyError> {
+    let body = serde_json::to_string(tracked_ids).map_err(|error| SupplyError::Invalid(error.to_string()))?;
+    let line = format!("{SUPPLY_HISTORY_PREFIX}{body}\n");
+    if line.len() > MAX_COMMAND_LEN {
+        return Err(SupplyError::Invalid("supply history request is too long".into()));
+    }
+    let reply = tokio::time::timeout(SUPPLY_SOCKET_TIMEOUT, exchange_on(stream, &line))
+        .await
+        .map_err(|_| SupplyError::Unavailable("supply history reply timed out".into()))?
+        .map_err(SupplyError::Unavailable)?;
+    serde_json::from_str(&reply)
+        .map_err(|error| SupplyError::Unavailable(format!("unreadable supply history: {error}")))?
 }
 
 pub(super) fn supply_lease_or_daemon<T>(lease: anyhow::Result<Option<T>>) -> Result<Option<T>, SupplyError> {

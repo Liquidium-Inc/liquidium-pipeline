@@ -1,11 +1,23 @@
 //! Runs manual pool operations locally, or forwards them while the daemon owns the database.
 use crate::{
     context::PipelineContext,
-    control_plane::{SupplyRoute, run_supply_command, supply_route},
-    liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyRequest},
+    control_plane::{SupplyRoute, daemon_supply_history, run_supply_command, supply_route},
+    liquidation::supply_service::{
+        SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyPhase, SupplyRequest,
+    },
     persistance::sqlite::SqliteWalStore,
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+
+use super::events::UiEvent;
 
 fn operations(ctx: Arc<PipelineContext>) -> Result<Arc<SupplyOperations>, SupplyError> {
     let wal = SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
@@ -29,8 +41,73 @@ pub(super) async fn submit(
     run_supply_command(ctx, socket, SupplyCommand::Submit(request)).await
 }
 
+/// Polls daemon supply history independently of the local execution journal.
+pub(super) async fn poll_history(
+    ctx: Arc<PipelineContext>,
+    socket: PathBuf,
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
+    stop: Arc<AtomicBool>,
+    tracked: watch::Receiver<Vec<String>>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut local_store = None;
+    let mut cursor = 0;
+    loop {
+        interval.tick().await;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let started_at = Instant::now();
+        let ids = tracked.borrow().clone();
+        let (standalone, result) = match daemon_supply_history(&socket, &ids).await {
+            Ok(Some(operations)) => (false, Ok(operations)),
+            Ok(None) => (true, local_history(&ctx.config.db_path, &mut local_store, ids).await),
+            Err(error) => (false, Err(error.to_string())),
+        };
+        let advance_supply = standalone
+            && result.as_ref().is_ok_and(|operations| {
+                operations
+                    .iter()
+                    .any(|op| op.active() && !matches!(op.phase, SupplyPhase::NeedsReview { .. }))
+            });
+        if ui_tx.send(UiEvent::SupplyHistory { started_at, result }).is_err() {
+            break;
+        }
+        if advance_supply && let Err(error) = advance(ctx.clone(), &socket, &mut cursor).await {
+            tracing::warn!("manual supply step failed: {error}");
+        }
+    }
+}
+
+async fn local_history(
+    db_path: &str,
+    saved_store: &mut Option<Arc<SqliteWalStore>>,
+    ids: Vec<String>,
+) -> Result<Vec<SupplyOperation>, String> {
+    let db_path = db_path.to_owned();
+    let store = saved_store.take();
+    let (store, history) = tokio::task::spawn_blocking(move || {
+        let store = match store {
+            Some(store) => store,
+            None => Arc::new(SqliteWalStore::new_read_only_with_busy_timeout(&db_path, 30_000)?),
+        };
+        let history = if ids.is_empty() {
+            store.recent_supply_operations()
+        } else {
+            store.supply_history(&ids)
+        };
+        Ok::<_, anyhow::Error>((store, history.map_err(|error| error.to_string())))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    *saved_store = Some(store);
+    history
+}
+
 /// Advances manual operations after checking the socket and taking the local database lease.
-pub(super) async fn advance(ctx: Arc<PipelineContext>, socket: &Path, cursor: &mut i64) -> Result<(), SupplyError> {
+async fn advance(ctx: Arc<PipelineContext>, socket: &Path, cursor: &mut i64) -> Result<(), SupplyError> {
     if let Some(SupplyRoute::Standalone(_lease)) = supply_route(socket, Path::new(&ctx.config.db_path)).await? {
         let operations = operations(ctx)?;
         if let Err(error) = operations.recover_holding_scope(cursor).await {

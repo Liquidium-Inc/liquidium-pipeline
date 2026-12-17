@@ -15,6 +15,7 @@
 //! - Pause, resume, and reconcile replies end in `ok\n` or `err:<reason>\n`.
 //!   Reconcile sends its report lines before `ok\n`.
 //! - Supply returns a JSON result followed by a newline.
+//! - Supply history accepts `supply-history <json array of UUIDs>` and returns a JSON snapshot.
 //! - Connection is closed after the reply.
 
 use std::io::ErrorKind;
@@ -40,7 +41,7 @@ mod protocol;
 #[path = "control_plane/socket.rs"]
 mod socket;
 
-pub(crate) use client::{SupplyRoute, run_supply_command, supply_route};
+pub(crate) use client::{SupplyRoute, daemon_supply_history, run_supply_command, supply_route};
 pub use client::{send_control_command, send_reconcile};
 pub use daemon::acquire_daemon_instance;
 #[cfg(test)]
@@ -192,6 +193,16 @@ async fn run_supply_request(
     operator.supply(command).await
 }
 
+/// Loads daemon-owned supply history, including the requested operation IDs.
+async fn run_supply_history(
+    operator: Option<&dyn OperatorConsole>,
+    payload: &str,
+) -> Result<Vec<SupplyOperation>, SupplyError> {
+    let ids = serde_json::from_str::<Vec<String>>(payload).map_err(|error| SupplyError::Invalid(error.to_string()))?;
+    let operator = operator.ok_or_else(|| SupplyError::Unavailable("daemon has no supply service".into()))?;
+    operator.supply_history(ids).await
+}
+
 /// Routes a validated request to its handler and encodes that command's reply.
 async fn dispatch_client_request(
     request: ClientRequest<'_>,
@@ -207,6 +218,10 @@ async fn dispatch_client_request(
         ClientRequest::Reconcile(payload) => Ok(reconcile_reply(operator, payload).await),
         ClientRequest::Supply(payload) => {
             let result = run_supply_request(operator, payload).await;
+            Ok(format!("{}\n", serde_json::to_string(&result)?))
+        }
+        ClientRequest::SupplyHistory(payload) => {
+            let result = run_supply_history(operator, payload).await;
             Ok(format!("{}\n", serde_json::to_string(&result)?))
         }
     }

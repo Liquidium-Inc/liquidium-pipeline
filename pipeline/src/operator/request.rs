@@ -2,7 +2,10 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::outbound::driver::OperatorDecision;
+use crate::{
+    liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation},
+    outbound::driver::OperatorDecision,
+};
 
 /// One operator request about one row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,13 +30,15 @@ pub enum ReconcileAction {
 /// Serves operator requests inside the daemon.
 #[async_trait]
 pub trait OperatorConsole: Send + Sync {
-    async fn supply(
-        &self,
-        _command: crate::liquidation::supply_service::SupplyCommand,
-    ) -> Result<crate::liquidation::supply_service::SupplyOperation, crate::liquidation::supply_service::SupplyError>
-    {
-        Err(crate::liquidation::supply_service::SupplyError::Unavailable(
+    async fn supply(&self, _command: SupplyCommand) -> Result<SupplyOperation, SupplyError> {
+        Err(SupplyError::Unavailable(
             "daemon does not support supply operations".into(),
+        ))
+    }
+
+    async fn supply_history(&self, _tracked_ids: Vec<String>) -> Result<Vec<SupplyOperation>, SupplyError> {
+        Err(SupplyError::Unavailable(
+            "daemon does not support supply history".into(),
         ))
     }
 

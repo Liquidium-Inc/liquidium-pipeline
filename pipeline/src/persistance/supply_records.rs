@@ -11,6 +11,10 @@ use diesel::{
 use serde::Deserialize;
 use serde_json::Value;
 
+#[path = "supply_records/payout.rs"]
+mod payout;
+pub(crate) use payout::SupplyPayoutConflict;
+
 const RECENT_HISTORY_LIMIT: i32 = 20;
 
 // Mirrors SupplyOperation::reserves_pool for the saved phase, including pre-upgrade rows.
@@ -65,6 +69,11 @@ struct CountRow {
 impl SqliteWalStore {
     /// Returns every active operation plus the most recent journal entries.
     pub fn recent_supply_operations(&self) -> Result<Vec<SupplyOperation>> {
+        self.supply_history(&[])
+    }
+
+    /// Includes explicitly tracked operations even after they leave the recent history window.
+    pub(crate) fn supply_history(&self, tracked_ids: &[String]) -> Result<Vec<SupplyOperation>> {
         // Allows older databases to be viewed before their first manual supply operation initializes the journal.
         let table_count = diesel::sql_query(
             "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'supply_operations'",
@@ -79,10 +88,11 @@ impl SqliteWalStore {
             "SELECT state_json FROM supply_operations
              WHERE active = 1 OR rowid IN (
                  SELECT rowid FROM supply_operations ORDER BY rowid DESC LIMIT ?
-             )
+             ) OR operation_id IN (SELECT value FROM json_each(?))
              ORDER BY rowid DESC",
         )
         .bind::<Integer, _>(RECENT_HISTORY_LIMIT)
+        .bind::<Text, _>(serde_json::to_string(tracked_ids)?)
         .load::<JsonRow>(&mut self.get_conn()?)?
         .into_iter()
         .map(JsonRow::operation)
@@ -149,14 +159,17 @@ impl SqliteWalStore {
     /// Saves the current phase and updates pool reservation through the journal index.
     pub fn save_supply_operation(&self, operation: &SupplyOperation) -> Result<()> {
         self.ensure_writable()?;
-        let changed =
-            diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
-                .bind::<Integer, _>(i32::from(operation.active()))
-                .bind::<Text, _>(serde_json::to_string(operation)?)
-                .bind::<Text, _>(&operation.request.id)
-                .execute(&mut self.get_conn()?)?;
-        anyhow::ensure!(changed == 1, "supply operation is missing from the journal");
-        Ok(())
+        self.get_conn()?.immediate_transaction(|conn| {
+            payout::verify_payout_attribution(conn, operation)?;
+            let changed =
+                diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
+                    .bind::<Integer, _>(i32::from(operation.active()))
+                    .bind::<Text, _>(serde_json::to_string(&operation)?)
+                    .bind::<Text, _>(&operation.request.id)
+                    .execute(conn)?;
+            anyhow::ensure!(changed == 1, "supply operation is missing from the journal");
+            Ok(())
+        })
     }
 
     /// Returns true for pending share changes, including held collateral when `pending_changes_only` is false.
@@ -245,8 +258,6 @@ impl SqliteWalStore {
 
     /// Records operator-verified scope and evidence for a row that still lacks attribution.
     pub(crate) fn reconcile_holding_scope(&self, id: &str, scope: HoldingScope, evidence: &str) -> Result<()> {
-        use diesel::Connection;
-
         self.ensure_writable()?;
         anyhow::ensure!(!evidence.trim().is_empty(), "holding scope requires Lending evidence");
         self.get_conn()?.immediate_transaction(|conn| {

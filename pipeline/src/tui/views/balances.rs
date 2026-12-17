@@ -449,9 +449,7 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
         rows.push(row);
     }
 
-    let table = Table::new(rows, [Constraint::Length(14), Constraint::Min(0)]).header(
-        Row::new(vec![Cell::new("Field"), Cell::new("Value")]).style(super::table_header_style()),
-    );
+    let table = Table::new(rows, [Constraint::Length(14), Constraint::Min(0)]);
     let mut status_lines: Vec<Line> = Vec::new();
     let pool = match (app.withdraw.source, app.withdraw.destination) {
         (WithdrawSource::Supplied(pool), _) | (_, WithdrawDestination::Supplied(pool)) => Some(pool),
@@ -466,12 +464,14 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
                 .as_ref()
                 .is_none_or(|request| Some(request.pool) == pool)
     });
+    let operation = reply.and_then(|reply| reply.as_ref().ok()).or(saved);
+    if let Some(operation) = operation {
+        status_lines.push(Line::from(operation.request.id.clone()));
+    }
     if let Some(Err(error)) = reply {
         status_lines.push(Line::from(format!("Pool operation: {error}")));
     }
-    let operation = reply.and_then(|reply| reply.as_ref().ok()).or(saved);
     if let Some(operation) = operation {
-        status_lines.push(Line::from(format!("Status: {}", operation.status())));
         match &operation.phase {
             SupplyPhase::Rejected { reason } | SupplyPhase::NeedsReview { reason, .. } => {
                 status_lines.push(Line::from(reason.clone()));
@@ -481,7 +481,6 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
             }
             _ => {}
         }
-        status_lines.push(Line::from(format!("Pool operation: {}", operation.request.id)));
         if let Some(outflow_id) = operation.payout_outflow_id() {
             status_lines.push(Line::from(format!("Outflow: {outflow_id}")));
         }
@@ -509,12 +508,24 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
         status_lines.push(Line::from(Span::styled(message, Style::default().fg(color))));
     }
 
-    let block = super::panel_block("Withdraw");
+    let mut block = super::panel_block("Withdraw");
+    if let Some(operation) = operation {
+        block = block.title_bottom(operation.status());
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
+    let id_rows = operation.map_or(0, |operation| {
+        operation.request.id.len().div_ceil(usize::from(inner.width.max(1))) as u16
+    });
+    let field_height = 7.min(inner.height.saturating_sub(id_rows));
+    let table = if field_height >= 7 {
+        table.header(Row::new(vec![Cell::new("Field"), Cell::new("Value")]).style(super::table_header_style()))
+    } else {
+        table
+    };
     let content = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(0)])
+        .constraints([Constraint::Length(field_height), Constraint::Min(0)])
         .split(inner);
     f.render_widget(table, content[0]);
     f.render_widget(Paragraph::new(status_lines).wrap(Wrap { trim: false }), content[1]);

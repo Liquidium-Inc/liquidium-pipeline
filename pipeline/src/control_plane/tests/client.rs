@@ -70,3 +70,33 @@ async fn supply_route_prefers_the_socket_to_an_unowned_local_journal() {
         Some(SupplyRoute::Standalone(_))
     ));
 }
+
+#[tokio::test]
+async fn supply_history_gets_daemon_completions_through_the_socket_in_bounded_batches() {
+    let tmp = TempDir::new().expect("tmp");
+    if skip_if_uds_unsupported(&tmp) {
+        return;
+    }
+    let path = sock_path(&tmp);
+    assert!(daemon_supply_history(&path, &[]).await.unwrap().is_none());
+
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let console = Arc::new(RecordingConsole::default());
+    let server = tokio::spawn({
+        let console = console.clone();
+        async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_client(stream, Arc::new(AtomicBool::new(false)), None, Some(console.clone()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let tracked: Vec<_> = (0..25).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let history = daemon_supply_history(&path, &tracked).await.unwrap().unwrap();
+    server.await.unwrap();
+    assert_eq!(*console.supply_history_ids.lock().unwrap(), tracked);
+    assert_eq!(history.len(), tracked.len());
+    assert!(history.iter().all(|op| !op.reserves_pool()));
+}

@@ -1,6 +1,9 @@
 //! Advances saved manual supply operations from the execution worker.
 use super::{share_position_adapter::LendingSharePositions, supply_lock};
-use crate::{context::PipelineContext, persistance::sqlite::SqliteWalStore};
+use crate::{
+    context::PipelineContext,
+    persistance::{sqlite::SqliteWalStore, supply_records::SupplyPayoutConflict},
+};
 use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use std::{
     sync::Arc,
@@ -62,6 +65,12 @@ impl SupplyOperations {
         })
     }
 
+    pub(crate) fn history(&self, tracked_ids: &[String]) -> Result<Vec<SupplyOperation>, SupplyError> {
+        self.wal
+            .supply_history(tracked_ids)
+            .map_err(|error| SupplyError::Storage(error.to_string()))
+    }
+
     /// Runs a command under the standalone database lease and steps a recheck once.
     pub async fn command_locally(&self, command: SupplyCommand) -> Result<SupplyOperation, SupplyError> {
         let recheck = matches!(command, SupplyCommand::Recheck { .. });
@@ -114,7 +123,18 @@ impl SupplyOperations {
             tracing::warn!(operation_id = %saved.request.id, "Manual supply step timed out");
             operation = reload_timed_out_operation(&self.wal, &saved.request.id)?;
         }
-        self.wal.save_supply_operation(&operation)?;
+        if let Err(error) = self.wal.save_supply_operation(&operation) {
+            let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() else {
+                return Err(error);
+            };
+            let mut pending = self
+                .wal
+                .supply_operation(&saved.request.id)?
+                .ok_or_else(|| anyhow::anyhow!("supply operation is missing from the journal"))?;
+            pending.park(conflict.to_string());
+            self.wal.save_supply_operation(&pending)?;
+            operation = pending;
+        }
         if operation.status() != saved.status() {
             tracing::info!(
                 operation_id = %operation.request.id,

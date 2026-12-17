@@ -1,6 +1,6 @@
 //! Starts a saved withdrawal and waits for its confirmed payout to Main.
 use super::prepare::{PreparationError, requested_amount};
-use super::{SupplyError, SupplyOperation, SupplyOperations, SupplyPhase};
+use super::{SupplyError, SupplyOperation, SupplyOperations, SupplyPhase, state::WithdrawalPayout};
 use crate::liquidation::share_position_adapter::{
     PayoutQuery, SharePosition, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure,
 };
@@ -168,6 +168,10 @@ impl SupplyOperations {
             return Ok(false);
         };
         operation.note = Some(ChainTokenAmount::from_raw(token.clone(), payout.amount).formatted());
+        operation.withdrawal_payout = Some(WithdrawalPayout {
+            outflow_id: outflow_id.to_owned(),
+            memo: payout.memo,
+        });
         operation.phase = SupplyPhase::Completed {
             receipt: payout.index.to_string(),
         };

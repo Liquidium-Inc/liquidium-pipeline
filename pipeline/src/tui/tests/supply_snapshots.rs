@@ -278,3 +278,57 @@ fn opening_a_transfer_keeps_panel_dimensions_and_has_no_help_panel() {
         }
     }
 }
+
+#[test]
+fn short_terminal_keeps_the_complete_operation_id_above_the_review_reason() {
+    use crate::liquidation::supply_service::{SupplyAction, SupplyOperation, SupplyPhase};
+
+    for (width, height) in [(100, 35), (80, 24)] {
+        let mut app = address_app();
+        crate::tui::withdraw::open_withdraw_panel(&mut app);
+        let pool = app.supplies.as_ref().unwrap().positions[0].pool.principal;
+        app.withdraw.source = WithdrawSource::Supplied(pool);
+        app.withdraw.destination = WithdrawDestination::Main;
+        let request = app.supply_request(pool, SupplyAction::Withdraw, "all".into()).unwrap();
+        app.withdraw.supply_request = Some(request.clone());
+        let mut operation = SupplyOperation::new(
+            request.clone(),
+            Principal::anonymous(),
+            Principal::anonymous(),
+            app.config.ic_url.clone(),
+        );
+        operation.phase = SupplyPhase::NeedsReview {
+            reason: "Lending accepted the withdrawal but its payout requires manual verification on the token ledger"
+                .into(),
+            previous: Box::new(SupplyPhase::AwaitingPayout {
+                amount: Nat::from(100u8),
+                outflow_id: "withdraw_7".into(),
+                after_index: 41,
+            }),
+        };
+        app.apply_supply_reply(&request.id, Ok(operation));
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw_balances(frame, frame.size(), &app)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(usize::from(width))
+            .flat_map(|row| row.iter().skip(usize::from(width) * 3 / 5))
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let compact: String = text
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        assert!(
+            compact.contains(&request.id),
+            "missing operation ID in {width}x{height}: {text}"
+        );
+        assert!(
+            text.contains("Submit"),
+            "missing submit row in {width}x{height}: {text}"
+        );
+    }
+}

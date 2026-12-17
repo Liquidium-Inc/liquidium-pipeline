@@ -3,7 +3,7 @@ use super::{
     CLOCK_MARGIN_SECS, LEDGER_WINDOW_SECS, SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyPhase,
     SupplyRequest, supply_lock,
 };
-use crate::{outbound::driver::OperatorDecision, utils::now_ts};
+use crate::{outbound::driver::OperatorDecision, persistance::supply_records::SupplyPayoutConflict, utils::now_ts};
 use std::time::Duration;
 
 const MAX_OPERATION_ID_LEN: usize = 64;
@@ -17,6 +17,9 @@ enum SupplyUpdate {
 }
 
 fn storage_error(error: anyhow::Error) -> SupplyError {
+    if let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() {
+        return SupplyError::Invalid(conflict.to_string());
+    }
     SupplyError::Storage(error.to_string())
 }
 

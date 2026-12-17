@@ -71,6 +71,7 @@ impl crate::operator::OperatorConsole for EchoConsole {
 #[derive(Default)]
 struct RecordingConsole {
     supply_ids: Mutex<Vec<String>>,
+    supply_history_ids: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -80,6 +81,34 @@ impl OperatorConsole for RecordingConsole {
             self.supply_ids.lock().unwrap().push(id);
         }
         Err(SupplyError::NotFound)
+    }
+
+    async fn supply_history(&self, tracked_ids: Vec<String>) -> Result<Vec<SupplyOperation>, SupplyError> {
+        use crate::liquidation::supply_service::{SupplyAction, SupplyPhase, SupplyRequest};
+        use candid::Principal;
+
+        self.supply_history_ids
+            .lock()
+            .unwrap()
+            .extend(tracked_ids.iter().cloned());
+        Ok(tracked_ids
+            .into_iter()
+            .map(|id| {
+                let mut op = SupplyOperation::new(
+                    SupplyRequest {
+                        id,
+                        pool: Principal::anonymous(),
+                        action: SupplyAction::Withdraw,
+                        amount: "all".into(),
+                    },
+                    Principal::anonymous(),
+                    Principal::anonymous(),
+                    "http://localhost:8000".into(),
+                );
+                op.phase = SupplyPhase::Completed { receipt: "42".into() };
+                op
+            })
+            .collect())
     }
 
     async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String> {

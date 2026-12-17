@@ -515,6 +515,24 @@ impl App {
         self.withdraw.supply_result = Some(reply);
     }
 
+    /// Includes pending submissions and accepted payouts even when they no longer reserve a pool.
+    pub(super) fn tracked_supply_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .supply_requests
+            .iter()
+            .map(|request| request.id.clone())
+            .chain(
+                self.supply_history
+                    .iter()
+                    .filter(|operation| operation.active())
+                    .map(|operation| operation.request.id.clone()),
+            )
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Keeps cached status on failure and ignores history reads started before a newer command reply.
     pub(super) fn apply_supply_history(&mut self, started_at: Instant, result: Result<Vec<SupplyOperation>, String>) {
         let operations = match result {

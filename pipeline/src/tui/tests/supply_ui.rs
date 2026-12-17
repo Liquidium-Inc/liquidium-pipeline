@@ -272,3 +272,29 @@ fn opening_a_transfer_does_not_start_an_exchange_address_lookup() {
     assert!(!app.deposit.in_flight);
     assert_eq!(app.deposit.request, request);
 }
+
+#[test]
+fn daemon_history_releases_the_tracked_request_when_its_payout_lands() {
+    let mut app = app();
+    let request = app
+        .supply_request(pool(), SupplyAction::Withdraw, "all".into())
+        .unwrap();
+    app.withdraw.supply_request = Some(request.clone());
+    app.apply_supply_reply(&request.id, Ok(saved(request.clone(), SupplyPhase::Queued)));
+    assert_eq!(app.tracked_supply_ids(), vec![request.id.clone()]);
+    assert!(matches!(
+        app.supply_request(pool(), SupplyAction::Withdraw, "1".into()),
+        Err(SupplyError::Busy)
+    ));
+
+    let finished = saved(request.clone(), SupplyPhase::Completed { receipt: "42".into() });
+    app.apply_supply_history(std::time::Instant::now(), Ok(vec![finished]));
+    assert!(app.tracked_supply_ids().is_empty());
+    assert!(matches!(app.withdraw.supply_result, Some(Ok(ref operation)) if !operation.active()));
+    assert_ne!(
+        app.supply_request(pool(), SupplyAction::Withdraw, "1".into())
+            .unwrap()
+            .id,
+        request.id
+    );
+}

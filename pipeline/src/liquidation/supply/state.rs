@@ -118,6 +118,12 @@ pub enum SupplyPhase {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WithdrawalPayout {
+    pub(crate) outflow_id: String,
+    pub(crate) memo: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyOperation {
     pub request: SupplyRequest,
     /// Identifies Main as the lending position owner and withdrawal destination.
@@ -128,6 +134,8 @@ pub struct SupplyOperation {
     pub token: Option<ChainToken>,
     pub created_at: i64,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) withdrawal_payout: Option<WithdrawalPayout>,
     #[serde(default)]
     pub(super) credit_event_cursor: Option<u128>,
     #[serde(default)]
@@ -145,6 +153,7 @@ impl SupplyOperation {
             token: None,
             created_at: now_ts(),
             note: None,
+            withdrawal_payout: None,
             credit_event_cursor: None,
             deposit_sweep: None,
         }

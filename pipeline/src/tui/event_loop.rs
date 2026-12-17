@@ -16,7 +16,6 @@ use crate::commands::liquidation_loop::LoopControl;
 use crate::commands::tui::TuiOptions;
 use crate::context::init_context_best_effort;
 use crate::persistance::sqlite::SqliteWalStore;
-use crate::liquidation::supply_service::SupplyPhase;
 
 use super::app::{
     App, ConfigSummary, ExecutionRowData, ExecutionsSnapshot, ShareProfileStatus, WalCounts, WalSnapshot,
@@ -73,29 +72,31 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let _stop_on_exit = StopOnDrop(stop.clone());
 
+    let (tracked_supply, supply_ids) = tokio::sync::watch::channel(Vec::new());
+    tokio::spawn(super::supply_runtime::poll_history(
+        ctx.clone(),
+        sock_path.clone(),
+        ui_tx.clone(),
+        stop.clone(),
+        supply_ids,
+    ));
+
     // WAL polling (read-only).
     {
         let ui_tx = ui_tx.clone();
         let stop = stop.clone();
         let db_path = ctx.config.db_path.clone();
-        let socket = sock_path.clone();
-        let ctx = ctx.clone();
         tokio::spawn(async move {
             let store = match SqliteWalStore::new_read_only_with_busy_timeout(&db_path, 30_000) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     let _ = ui_tx.send(UiEvent::Wal(Err(format!("db open failed: {e}"))));
-                    let _ = ui_tx.send(UiEvent::SupplyHistory {
-                        started_at: Instant::now(),
-                        result: Err(format!("db open failed: {e}")),
-                    });
                     return;
                 }
             };
 
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut holding_recovery_cursor = 0;
             loop {
                 interval.tick().await;
                 if stop.load(Ordering::Relaxed) {
@@ -103,27 +104,14 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 }
 
                 let store = store.clone();
-                let history_started_at = Instant::now();
                 let res = tokio::task::spawn_blocking(move || {
                     let counts = store.status_counts().map_err(|e| e.to_string())?;
                     let rows = store.list_recent(200).map_err(|e| e.to_string())?;
-                    // Reads supply history independently so its errors do not hide execution rows.
-                    let supply_history = store.recent_supply_operations().map_err(|error| error.to_string());
-                    Ok::<_, String>((counts, rows, supply_history))
+                    Ok::<_, String>((counts, rows))
                 })
                 .await;
-                let advance_supply = match &res {
-                    Ok(Ok((_, _, Ok(operations)))) => operations
-                        .iter()
-                        .any(|op| op.active() && !matches!(op.phase, SupplyPhase::NeedsReview { .. })),
-                    _ => false,
-                };
                 match res {
-                    Ok(Ok((map, rows, supply_history))) => {
-                        let _ = ui_tx.send(UiEvent::SupplyHistory {
-                            started_at: history_started_at,
-                            result: supply_history,
-                        });
+                    Ok(Ok((map, rows))) => {
                         let snapshot = WalSnapshot {
                             counts: WalCounts::from_map(&map),
                             at: Local::now(),
@@ -148,26 +136,10 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                     Ok(Err(e)) => {
                         let _ = ui_tx.send(UiEvent::Wal(Err(format!("db query failed: {e}"))));
                         let _ = ui_tx.send(UiEvent::Executions(Err(format!("db query failed: {e}"))));
-                        let _ = ui_tx.send(UiEvent::SupplyHistory {
-                            started_at: history_started_at,
-                            result: Err(format!("db query failed: {e}")),
-                        });
                     }
                     Err(e) => {
                         let _ = ui_tx.send(UiEvent::Wal(Err(format!("db task failed: {e}"))));
                         let _ = ui_tx.send(UiEvent::Executions(Err(format!("db task failed: {e}"))));
-                        let _ = ui_tx.send(UiEvent::SupplyHistory {
-                            started_at: history_started_at,
-                            result: Err(format!("db task failed: {e}")),
-                        });
-                    }
-                }
-                // Reuses this poller's cycle to advance local requests without starting a liquidation daemon.
-                if advance_supply {
-                    if let Err(error) =
-                        super::supply_runtime::advance(ctx.clone(), &socket, &mut holding_recovery_cursor).await
-                    {
-                        tracing::warn!("manual supply step failed: {error}");
                     }
                 }
             }
@@ -338,6 +310,14 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         match ev {
             UiEvent::Tick => {
                 app.last_tick = Instant::now();
+                let ids = app.tracked_supply_ids();
+                tracked_supply.send_if_modified(|tracked| {
+                    if *tracked == ids {
+                        return false;
+                    }
+                    *tracked = ids;
+                    true
+                });
             }
             UiEvent::AppendLogLines(lines) => app.append_logs(lines),
             UiEvent::PrependLogLines(lines) => app.prepend_logs(lines),
