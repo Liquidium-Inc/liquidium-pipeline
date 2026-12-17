@@ -27,9 +27,17 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             && entry.holding.withdrawn == 0u8
             && let Some(result) = &entry.wrapper.receipt.liquidation_result
         {
+            let previous = entry.holding.share_event_cursor;
             service
                 .attribute_shares(result.id, result.timestamp, &mut entry.holding)
                 .await?;
+            if entry.holding.earmarked_shares.is_none() && entry.holding.share_event_cursor == previous {
+                let reason = "no matching Lending share credit at the end of event history";
+                if now.saturating_sub(entry.holding.held_since) >= PAYOUT_PARK_SECS {
+                    return self.park(entry, "share credit", reason.into()).await;
+                }
+                return self.wait(entry, reason, RETRY_SECS).await;
+            }
             self.save(entry).await?;
             if entry.holding.earmarked_shares.is_none() {
                 return Ok(());
