@@ -479,6 +479,7 @@ async fn burn_above_the_claim_uses_the_next_confirmed_balance() {
 async fn accepted_collateral_reserves_only_its_receipt_bound_until_the_exact_credit_arrives() {
     let journal = Journal::new();
     let key = journal.key;
+    let before_credit = journal.store.position_checkpoint(key).unwrap();
     let mut wallet = tests::request();
     wallet.liquidation.collateral_pool_id = key.pool;
     wallet.liquidation.collateral_share_receiver = Some(key.profile);
@@ -501,9 +502,18 @@ async fn accepted_collateral_reserves_only_its_receipt_bound_until_the_exact_cre
     journal.store.mark_accepted("credit", "42", &receipt).await.unwrap();
 
     let store = journal.reopen();
+    let stale = store
+        .withdrawal_capacity(&before_credit, &observation(100u8))
+        .err()
+        .expect("stale withdrawal read");
+    assert_eq!(
+        stale.downcast_ref::<SupplyJournalBlock>(),
+        Some(&SupplyJournalBlock::PositionChanged { position: key })
+    );
     let free = |shares: u8| {
+        let fresh = store.position_checkpoint(key).unwrap();
         let quote = store.funding_position_snapshot(key, observation(shares)).unwrap();
-        let withdrawal = store.withdrawal_capacity(key, &observation(shares)).unwrap();
+        let withdrawal = store.withdrawal_capacity(&fresh, &observation(shares)).unwrap();
         assert_eq!(withdrawal.available_shares(), &quote.shares);
         quote.shares
     };
@@ -560,6 +570,11 @@ async fn a_conflicting_share_receipt_cannot_free_the_rest_of_the_position() {
 async fn unreadable_holding_does_not_block_an_unrelated_pool() {
     let journal = Journal::new();
     let other_pool = position_key(1, 7).pool;
+    let other = SupplyPositionKey {
+        pool: other_pool,
+        ..journal.key
+    };
+    let before = journal.store.position_checkpoint(other).unwrap();
     let mut wallet = tests::request();
     wallet.liquidation.collateral_pool_id = other_pool;
     wallet.liquidation.collateral_share_receiver = Some(journal.key.profile);
@@ -577,13 +592,9 @@ async fn unreadable_holding_does_not_block_an_unrelated_pool() {
         .batch_execute("UPDATE liquidation_results SET meta_json = '{ unreadable' WHERE liq_id = '42'")
         .unwrap();
 
-    let other = SupplyPositionKey {
-        pool: other_pool,
-        ..journal.key
-    };
     let blocked = journal
         .store
-        .withdrawal_capacity(other, &observation(100u8))
+        .withdrawal_capacity(&before, &observation(100u8))
         .err()
         .expect("unknown collateral shares");
     assert!(matches!(blocked.downcast_ref::<SupplyJournalBlock>(),
@@ -800,7 +811,7 @@ fn manual_withdrawal_rechecks_concurrent_claims_before_saving() {
     operation.withdrawal_ingress = Some(ic_agent::RequestId::new(&[8; 32]));
     operation.phase = SupplyPhase::Withdrawing {
         profile: key.profile,
-        shares_before: 100u8.into(),
+        shares_before: Some(100u8.into()),
         amount: 100u8.into(),
         expiry: 100,
         after_index: 41,
@@ -818,7 +829,7 @@ fn manual_withdrawal_rechecks_concurrent_claims_before_saving() {
     assert_eq!(
         journal
             .store
-            .withdrawal_capacity(key, &observation(100u8))
+            .withdrawal_capacity(&before, &observation(100u8))
             .unwrap()
             .available_shares(),
         &80u8

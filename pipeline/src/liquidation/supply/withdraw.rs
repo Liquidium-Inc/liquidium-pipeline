@@ -28,7 +28,7 @@ impl SupplyOperations {
         let position = self.positions.confirmed_position(profile, pool, ledger).await?;
         let capacity = self
             .wal
-            .withdrawal_capacity(key, &position)
+            .withdrawal_capacity(&before, &position)
             .map_err(|error| error.to_string())?;
         let index = position
             .normalized_lending_index()

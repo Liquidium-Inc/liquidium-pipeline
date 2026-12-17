@@ -64,7 +64,7 @@ fn position() -> SharePosition {
 
 fn free_shares(wal: &SqliteWalStore, pool: Principal) -> anyhow::Result<Nat> {
     Ok(wal
-        .withdrawal_capacity(key(pool), &position())?
+        .withdrawal_capacity(&wal.position_checkpoint(key(pool))?, &position())?
         .available_shares()
         .clone())
 }
@@ -245,7 +245,7 @@ fn unreadable_share_payouts_reserve_only_the_matching_position() {
             pool: pool(),
         };
         assert_eq!(
-            wal.withdrawal_capacity(other_profile, &position())
+            wal.withdrawal_capacity(&wal.position_checkpoint(other_profile).unwrap(), &position())
                 .unwrap()
                 .available_shares(),
             &200u8
@@ -673,7 +673,9 @@ fn fresh_positions_reflect_external_deposits_and_withdrawals_while_a_claim_is_pe
         let quote = wal.funding_position_snapshot(key, observed.clone()).unwrap();
         assert_eq!(
             &quote.shares,
-            wal.withdrawal_capacity(key, &observed).unwrap().available_shares()
+            wal.withdrawal_capacity(&wal.position_checkpoint(key).unwrap(), &observed)
+                .unwrap()
+                .available_shares()
         );
         quote.shares
     };
@@ -769,7 +771,7 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
     );
     next.phase = SupplyPhase::Withdrawing {
         profile: key.profile,
-        shares_before: 100u8.into(),
+        shares_before: Some(100u8.into()),
         amount: 80u8.into(),
         expiry: 1_000,
         after_index: 43,
