@@ -7,7 +7,7 @@ use candid::{CandidType, Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use serde::Deserialize;
 
-use super::bridge_backend::{account_transactions, account_transactions_page, ledger_index};
+use super::bridge_backend::{IndexRead, account_transactions, account_transactions_page, ledger_index};
 use crate::pipeline_agent::PipelineAgent;
 
 /// The ICP ledger and its index canister. The ICP ledger does not give its index (no ICRC-106).
@@ -42,6 +42,8 @@ pub enum OtherMovement {
 
 #[derive(Debug, Clone)]
 pub struct AccountEntry {
+    /// Records the ledger block time independently of the sender's creation time.
+    pub timestamp_nanos: Option<u64>,
     pub created_at: Option<u64>,
     pub other: Option<OtherMovement>,
     pub index: u64,
@@ -104,13 +106,17 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
     }
 
     /// Checks that the account index covers the ledger tip observed after a balance read.
-    async fn ensure_synced(&self, ledger: Principal) -> Result<(), String> {
+    async fn ensure_synced(&self, ledger: Principal) -> Result<Principal, String> {
         #[derive(CandidType)]
         struct Range {
             start: Nat,
             length: Nat,
         }
-        let index = self.index_of(ledger).await?;
+        let index = if is_icp_ledger(ledger) {
+            Principal::from_text(ICP_INDEX).expect("ICP index principal")
+        } else {
+            IndexRead::Replicated.ledger_index(self.agent.as_ref(), ledger).await?
+        };
         let ranges = vec![Range {
             start: Nat::default(),
             length: Nat::default(),
@@ -118,15 +124,16 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         let args = Encode!(&ranges).map_err(|error| error.to_string())?;
         let tip: LedgerTip = self.agent.call_update(&ledger, "icrc3_get_blocks", args).await?;
         let args = Encode!().map_err(|error| error.to_string())?;
-        let status: IndexStatus = self.agent.call_query(&index, "status", args).await?;
+        let status: IndexStatus = self.agent.call_update(&index, "status", args).await?;
         if status.num_blocks_synced < tip.log_length {
             return Err(format!("index has not caught up with ledger {ledger}"));
         }
-        Ok(())
+        Ok(index)
     }
 
     async fn icp_transactions(
         &self,
+        read: IndexRead,
         account: Account,
         before: Option<u64>,
         max_results: u64,
@@ -138,8 +145,9 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         };
         let arg = Encode!(&request).map_err(|error| error.to_string())?;
         let index = Principal::from_text(ICP_INDEX).expect("ICP index principal");
-        let answer: Result<IcpAccountTransactions, IcpIndexError> =
-            self.agent.call_query(&index, "get_account_transactions", arg).await?;
+        let answer: Result<IcpAccountTransactions, IcpIndexError> = read
+            .call(self.agent.as_ref(), &index, "get_account_transactions", arg)
+            .await?;
         Ok(answer
             .map_err(|error| format!("ICP index did not list {account}: {}", error.message))?
             .transactions)
@@ -233,11 +241,24 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         before: Option<u64>,
         limit: u64,
     ) -> Result<Vec<AccountEntry>, String> {
-        if is_icp_ledger(ledger) {
-            let entries = self.icp_transactions(account, before, limit).await?;
+        let index = self.index_of(ledger).await?;
+        self.account_page(index, account, before, limit, IndexRead::Query).await
+    }
+
+    async fn account_page(
+        &self,
+        index: Principal,
+        account: Account,
+        before: Option<u64>,
+        limit: u64,
+        read: IndexRead,
+    ) -> Result<Vec<AccountEntry>, String> {
+        if index.to_text() == ICP_INDEX {
+            let entries = self.icp_transactions(read, account, before, limit).await?;
             return Ok(entries
                 .into_iter()
                 .map(|entry| {
+                    let timestamp_nanos = entry.transaction.timestamp.map(|time| time.timestamp_nanos);
                     let other = match &entry.transaction.operation {
                         IcpOperation::Approve { from, fee: amount } | IcpOperation::Burn { from, amount } => {
                             Some(OtherMovement::Debit(LedgerParty::AccountId(from.clone()), Some(amount.e8s.into())))
@@ -255,13 +276,14 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                                 to: LedgerParty::AccountId(to),
                                 amount: Nat::from(amount.e8s),
                                 memo: entry.transaction.icrc1_memo,
-                                timestamp_nanos: entry.transaction.timestamp.map(|time| time.timestamp_nanos),
+                                timestamp_nanos,
                             },
                             fee.map(|fee| Nat::from(fee.e8s)),
                         )),
                         _ => None,
                     };
                     AccountEntry {
+                        timestamp_nanos,
                         created_at: entry.transaction.created_at_time.map(|time| time.timestamp_nanos),
                         other,
                         index: entry.id,
@@ -270,8 +292,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                 })
                 .collect());
         }
-        let index = self.index_of(ledger).await?;
-        let entries = account_transactions_page(self.agent.as_ref(), index, &account, before, limit).await?;
+        let entries = account_transactions_page(self.agent.as_ref(), index, &account, before, limit, read).await?;
         Ok(entries
             .into_iter()
             .map(|(index, tx)| {
@@ -296,6 +317,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                     _ => None,
                 };
                 AccountEntry {
+                    timestamp_nanos: Some(tx.timestamp),
                     index,
                     transfer,
                     other,
@@ -369,12 +391,14 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
         account: Account,
         since_nanos: u64,
     ) -> Result<Vec<LedgerTransfer>, String> {
-        self.ensure_synced(ledger).await?;
+        let index = self.ensure_synced(ledger).await?;
         let mut transfers = Vec::new();
         let mut before = None;
         let mut previous_time = u64::MAX;
         for _ in 0..10 {
-            let page = self.evidence_page(ledger, account, before, 100).await?;
+            let page = self
+                .account_page(index, account, before, 100, IndexRead::Replicated)
+                .await?;
             if page.is_empty() {
                 return Ok(transfers);
             }
@@ -383,11 +407,7 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
                     return Err("account history did not advance".into());
                 }
                 before = Some(entry.index);
-                if entry.debit_only() {
-                    continue;
-                }
-                let (transfer, _) = entry.transfer.ok_or("unidentified account movement")?;
-                let at = transfer.timestamp_nanos.ok_or("missing transfer time")?;
+                let at = entry.timestamp_nanos.ok_or("missing block time")?;
                 if at == 0 || at > previous_time {
                     return Err("account history is out of order".into());
                 }
@@ -395,7 +415,10 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
                     return Ok(transfers);
                 }
                 previous_time = at;
-                transfers.push(transfer);
+                if !entry.debit_only() {
+                    let (transfer, _) = entry.transfer.ok_or("unidentified account movement")?;
+                    transfers.push(transfer);
+                }
             }
         }
         Err("account history exceeds the verification window".into())
@@ -403,7 +426,7 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
 
     async fn newest_index(&self, ledger: Principal, account: Account) -> Result<u64, String> {
         if is_icp_ledger(ledger) {
-            let transactions = self.icp_transactions(account, None, 1).await?;
+            let transactions = self.icp_transactions(IndexRead::Query, account, None, 1).await?;
             return Ok(transactions.iter().map(|entry| entry.id).max().unwrap_or(0));
         }
         let index = self.index_of(ledger).await?;
