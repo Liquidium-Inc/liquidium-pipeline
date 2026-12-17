@@ -587,50 +587,66 @@ fn refill_limits_the_transfer_to_cap_room_after_both_fees() {
 
 #[test]
 fn a_sweep_commits_all_outflows_once_or_none() {
-    use crate::liquidation::withdrawal_payout::{PayoutQuery, sweep::Contribution};
-    use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
-    let (_file, wal) = journal();
-    let first = awaiting_payout(&wal, pool(), 11, "first");
-    let second = awaiting_payout(&wal, pool(), 11, "second");
-    let query = PayoutQuery::for_withdrawal(
-        first.token.clone().unwrap(),
-        pool(),
-        first.owner,
-        "first".into(),
-        41,
-        &100u8.into(),
-    );
-    let input = |index, name: &str| Contribution {
-        net: Nat::from(98u8),
-        fee: Nat::from(1u8),
-        input: LedgerTransfer {
-            index,
-            from: LedgerParty::Account(pool().into()),
-            to: LedgerParty::Account(first.owner.into()),
-            amount: Nat::from(99u8),
-            memo: Some(name.as_bytes().to_vec()),
-            timestamp_nanos: None,
-        },
-    };
-    let settle = |name| {
-        wal.settle_payout(
-            &first.ic_url,
-            first.lending_canister,
+    for close_second in [false, true] {
+        use crate::liquidation::withdrawal_payout::{PayoutQuery, sweep::Contribution};
+        use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
+        let (_file, wal) = journal();
+        let first = awaiting_payout(&wal, pool(), 11, "first");
+        let mut second = awaiting_payout(&wal, pool(), 11, "second");
+        if close_second {
+            second.phase = SupplyPhase::PayoutUnresolved {
+                after_index: 41,
+                outflow_id: "second".into(),
+                amount: 100u8.into(),
+                reason: "closed before sweep".into(),
+            };
+            wal.save_supply_operation(&second).unwrap();
+        }
+        let query = PayoutQuery::for_withdrawal(
+            first.token.clone().unwrap(),
+            pool(),
             first.owner,
-            first.owner,
-            &query,
-            50,
-            vec![input(42, "first"), input(43, name)],
-        )
-        .unwrap()
-    };
-    assert!(!settle("missing"));
-    assert!(wal.supply_operation(&first.request.id).unwrap().unwrap().active());
-    assert!(settle("second"));
-    assert!(!settle("second"));
-    for id in [&first.request.id, &second.request.id] {
-        let saved = wal.supply_operation(id).unwrap().unwrap();
-        assert!(!saved.active());
-        wal.save_supply_operation(&saved).unwrap();
+            "first".into(),
+            41,
+            &100u8.into(),
+        );
+        let input = |index, name: &str| Contribution {
+            net: Nat::from(98u8),
+            fee: Nat::from(1u8),
+            input: LedgerTransfer {
+                index,
+                from: LedgerParty::Account(pool().into()),
+                to: LedgerParty::Account(first.owner.into()),
+                amount: Nat::from(99u8),
+                memo: Some(name.as_bytes().to_vec()),
+                timestamp_nanos: None,
+            },
+        };
+        let settle = |name| {
+            wal.settle_payout(
+                &first.ic_url,
+                first.lending_canister,
+                first.owner,
+                first.owner,
+                &query,
+                50,
+                vec![input(42, "first"), input(43, name)],
+            )
+            .unwrap()
+        };
+        assert!(!settle("missing"));
+        assert!(wal.supply_operation(&first.request.id).unwrap().unwrap().active());
+        assert!(settle("second"));
+        assert!(!settle("second"));
+        for id in [&first.request.id, &second.request.id] {
+            let saved = wal.supply_operation(id).unwrap().unwrap();
+            assert!(!saved.active());
+            wal.save_supply_operation(&saved).unwrap();
+        }
+        let saved = wal.supply_operation(&second.request.id).unwrap().unwrap();
+        assert_eq!(
+            matches!(saved.phase, SupplyPhase::PayoutUnresolved { .. }),
+            close_second
+        );
     }
 }

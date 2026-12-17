@@ -83,13 +83,19 @@ impl SupplyOperations {
         let mut operation = self.load_operation(id)?;
         match update {
             SupplyUpdate::ClosePayout(reason) => {
-                let SupplyPhase::AwaitingPayout { amount, outflow_id, .. } = operation.reviewed_phase()?.clone() else {
+                let SupplyPhase::AwaitingPayout {
+                    amount,
+                    outflow_id,
+                    after_index,
+                } = operation.reviewed_phase()?.clone()
+                else {
                     return Err(SupplyError::Invalid("only an accepted payout can be closed".into()));
                 };
                 if reason.trim().is_empty() {
                     return Err(SupplyError::Invalid("provide a reason for closing the payout".into()));
                 }
                 operation.phase = SupplyPhase::PayoutUnresolved {
+                    after_index,
                     outflow_id,
                     amount,
                     reason,

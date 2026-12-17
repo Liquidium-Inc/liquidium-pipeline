@@ -67,8 +67,22 @@ impl OperatorConsole for OperatorDesk {
     async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String> {
         // One action at a time, so two operators cannot release one leg twice.
         let _guard = self.lock.lock().await;
+        let pool = if let Some(row) = wal_load(self.wal.as_ref(), &request.liq_id).await?
+            && row.status == ResultStatus::OperatorRequired
+            && let Some(meta) = decode_receipt_wrapper(&row)?
+            && let Some(holding) = meta.share_holding
+        {
+            Some(holding.pool)
+        } else {
+            None
+        };
+        let _pool_guard = match pool {
+            Some(pool) => Some(crate::liquidation::supply_lock::acquire(pool).await),
+            None => None,
+        };
         if let ReconcileAction::Answer(OperatorDecision::Landed { receipt }) = &request.action
             && request.leg_id.is_none()
+            && pool.is_some()
             && let Some(row) = wal_load(self.wal.as_ref(), &request.liq_id).await?
             && row.status == ResultStatus::OperatorRequired
             && let Some(meta) = decode_receipt_wrapper(&row)?
@@ -81,7 +95,6 @@ impl OperatorConsole for OperatorDesk {
             }) = holding.open
         {
             let service = self.supply.as_ref().ok_or("supply operations unavailable")?;
-            let _guard = crate::liquidation::supply_lock::acquire(holding.pool).await;
             let block = receipt.parse::<u64>().map_err(|_| "expected a ledger block")?;
             let query = crate::liquidation::withdrawal_payout::PayoutQuery::for_withdrawal(
                 meta.receipt.request.collateral_asset,
@@ -228,10 +241,21 @@ impl MultiVenueFinalizer {
                 if reason.trim().is_empty() || request.leg_id.is_some() {
                     return Err("provide a reason for closing the share payout".into());
                 }
-                let Some(OpenWithdraw::Accepted { outflow_id, amount, .. }) = holding.open.take() else {
+                let Some(OpenWithdraw::Accepted {
+                    outflow_id,
+                    amount,
+                    after_index,
+                    ..
+                }) = holding.open.take()
+                else {
                     return Err("expected an accepted withdrawal".into());
                 };
-                holding.unresolved_payouts.push((outflow_id, amount, reason.clone()));
+                holding.unresolved_payouts.push(crate::persistance::ClosedPayout {
+                    outflow_id,
+                    amount,
+                    after_index,
+                    reason: reason.clone(),
+                });
                 row.status = if holding.remaining() == 0u8 && holding.arrived == 0u8 {
                     ResultStatus::Unresumable
                 } else {
