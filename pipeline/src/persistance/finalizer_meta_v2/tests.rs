@@ -170,6 +170,68 @@ fn envelope(state: MultiVenueExecutionState) -> FinalizerMetaV2 {
     }
 }
 
+#[tokio::test]
+async fn split_swaps_preserve_each_ledger_receipt_and_skip_opaque_transaction_hashes() {
+    use crate::persistance::{
+        LiqMetaWrapper, LiqResultRecord, ResultStatus, WalStore, liquidation_intake::tests::receipt,
+        resupply::DebtProceeds, sqlite::SqliteWalStore,
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+    let owner = Principal::from_slice(&[42]);
+    let mut swap = state_with_venues(&[("mexc", 100), ("kraken", 100), ("rift", 100)]);
+    let token = swap.plan.estimated_receive.token.clone();
+    for leg in &mut swap.legs {
+        leg.status = VenueLegStatus::Completed;
+        leg.result = Some(execution(&leg.quote.pay_amount, &leg.quote.estimated_receive));
+        leg.execution.state = match leg.venue_id.as_str() {
+            "rift" => json!({"rift": {"bridge_in": {"withdraw_bridge_mint_receipt": {
+                "transaction_hash": "0xab", "log_index": Nat::default(), "mint_block_index": Nat::from(700u64),
+                "amount": Nat::from(500u64), "recipient": icrc_ledger_types::icrc1::account::Account::from(owner),
+                "token_symbol": "ckUSDC"
+            }}}}),
+            venue => json!({"cex": {
+                "withdraw_asset": token, "withdraw_address": owner.to_text(),
+                "withdraw_txid": if venue == "mexc" { "ledger:500" } else { "opaque" }
+            }}),
+        };
+    }
+    let mut wrapper = LiqMetaWrapper::new(receipt(42));
+    wrapper.meta_v2 = Some(envelope(swap));
+    store
+        .upsert_result(LiqResultRecord {
+            id: "42".into(),
+            status: ResultStatus::InFlight,
+            attempt: 0,
+            error_count: 0,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+            meta_json: serde_json::to_string(&wrapper).unwrap(),
+        })
+        .await
+        .unwrap();
+    store
+        .finish_with_resupply(
+            "42",
+            DebtProceeds {
+                profile: owner,
+                owner,
+                pool: Principal::anonymous(),
+                token,
+                received: 1500u64.into(),
+            },
+        )
+        .await
+        .unwrap();
+    let credits = store
+        .refill_credits_since(owner, Principal::from_slice(&[2]), 0)
+        .unwrap();
+    assert_eq!(credits.unmatched(500, 500u64.into()), 0u8);
+    assert_eq!(credits.unmatched(700, 500u64.into()), 0u8);
+    assert_eq!(credits.unmatched(501, 500u64.into()), 500u64);
+}
+
 #[test]
 fn envelope_has_exact_version_kind_and_state_shape() {
     let encoded = serde_json::to_value(envelope(state_with_venues(&[("icpswap", 100)]))).expect("serialize envelope");

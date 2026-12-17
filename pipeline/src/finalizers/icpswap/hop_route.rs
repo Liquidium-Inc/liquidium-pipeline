@@ -134,6 +134,16 @@ pub(super) enum IcpswapLegState {
     Route(Box<IcpswapRouteState>),
 }
 
+/// Returns the ledger block for the final transfer into the intended account.
+pub(crate) fn settlement_block(execution: &VenueExecutionState, owner: candid::Principal) -> Option<u64> {
+    let leg = IcpswapLegState::decode(execution).ok()?;
+    let settlement = &leg.current().settlement;
+    if settlement.destination != icrc_ledger_types::icrc1::account::Account::from(owner) {
+        return None;
+    }
+    u64::try_from(&settlement.transfer.block_index.as_ref()?.0).ok()
+}
+
 impl IcpswapLegState {
     /// A route payload carries `route_version`; a payload without it is the
     /// single execution every older row holds.

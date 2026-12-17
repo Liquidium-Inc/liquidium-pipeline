@@ -77,6 +77,106 @@ async fn prepared_resupply(store: &SqliteWalStore) -> (DebtProceeds, SupplyOpera
     (proceeds, operation, prepared)
 }
 
+fn incoming(
+    owner: Principal,
+    index: u64,
+    amount: u64,
+) -> liquidium_pipeline_connectors::backend::ledger_history_backend::AccountEntry {
+    use liquidium_pipeline_connectors::backend::ledger_history_backend::{AccountEntry, LedgerParty, LedgerTransfer};
+    AccountEntry {
+        index,
+        timestamp_nanos: None,
+        created_at: None,
+        other: None,
+        transfer: Some((
+            LedgerTransfer {
+                index,
+                from: LedgerParty::Account(Principal::from_slice(&[44]).into()),
+                to: LedgerParty::Account(owner.into()),
+                amount: amount.into(),
+                memo: None,
+                timestamp_nanos: None,
+            },
+            None,
+        )),
+    }
+}
+
+#[tokio::test]
+async fn overlapping_swaps_earmark_each_block_once_before_and_after_a_refill() {
+    use crate::liquidation::funding_policy::unverified_amount;
+    let file = NamedTempFile::new().unwrap();
+    let db = store(&file);
+    let proceeds = ready(&db, 100_000).await;
+    let owner = proceeds.owner;
+    let ledger = ledger_of(&proceeds.token).unwrap();
+    let mut row = db.get_result("42").await.unwrap().unwrap();
+    let mut meta: LiqMetaWrapper = serde_json::from_str(&row.meta_json).unwrap();
+    meta.receipt.liquidation_result.as_mut().unwrap().collateral_tx.tx_id = Some("500".into());
+    row.meta_json = serde_json::to_string(&meta).unwrap();
+    db.upsert_result(row).await.unwrap();
+    let read = |store: &SqliteWalStore, indices: &[u64]| {
+        let entries = indices.iter().map(|index| incoming(owner, *index, 100_000)).collect();
+        unverified_amount(store, owner, ledger, 0, entries).unwrap()
+    };
+    assert_eq!(read(&db, &[500]), 100_000u64);
+    db.finish_with_resupply("42", proceeds.clone()).await.unwrap();
+    db.finish_with_resupply("42", proceeds.clone()).await.unwrap();
+    assert_eq!(read(&db, &[500]), 0u8);
+    assert_eq!(read(&db, &[501, 500]), 100_000u64);
+    assert_eq!(db.main_obligations(owner, ledger).unwrap().reserved, 100_000u64);
+    let other = Principal::from_slice(&[22]);
+    assert_eq!(
+        unverified_amount(&db, owner, other, 0, vec![incoming(owner, 500, 100_000)]).unwrap(),
+        100_000u64
+    );
+    assert_eq!(
+        unverified_amount(&db, owner, ledger, 0, vec![incoming(owner, 500, 99_999)]).unwrap(),
+        99_999u64
+    );
+    let refill = db.queued_resupply().unwrap().pop().unwrap();
+    db.start_resupply(refill, Principal::management_canister(), "test")
+        .unwrap();
+    let mut op = db.active_supply_operations().unwrap().pop().unwrap();
+    op.phase = SupplyPhase::Crediting {
+        profile: proceeds.profile,
+        transfer: "502".into(),
+        subaccount: vec![0; 32],
+    };
+    db.save_supply_operation(&op).unwrap();
+    drop(db);
+    let reopened = store(&file);
+    assert_eq!(reopened.main_obligations(owner, ledger).unwrap().reserved, 0u8);
+    assert_eq!(read(&reopened, &[500]), 0u8);
+    assert_eq!(read(&reopened, &[501, 500]), 100_000u64);
+}
+
+#[tokio::test]
+async fn a_funding_receipt_restarts_the_credit_window_after_a_long_wait() {
+    let file = NamedTempFile::new().unwrap();
+    let db = store(&file);
+    let (_, mut operation, _) = prepared_resupply(&db).await;
+    operation.created_at = 0;
+    let mut sender = MockOutboundSender::new();
+    sender
+        .expect_submit()
+        .once()
+        .returning(|_| SendOutcome::Landed { receipt: "401".into() });
+    send_deposit_funding(&db, &mut operation, &sender, vec![3; 32])
+        .await
+        .unwrap();
+    db.save_supply_operation(&operation).unwrap();
+    let saved = db.supply_operation(&operation.request.id).unwrap().unwrap();
+    assert_eq!(saved.created_at, 0);
+    assert!(matches!(saved.phase, SupplyPhase::Crediting { .. }));
+    assert!(
+        serde_json::to_value(saved).unwrap()["review_started_at"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+}
+
 #[tokio::test]
 async fn finalization_and_proceeds_commit_together() {
     let file = NamedTempFile::new().unwrap();

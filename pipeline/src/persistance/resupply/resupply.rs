@@ -15,6 +15,8 @@ use crate::liquidation::{
 
 use super::{LiqMetaWrapper, ResultStatus, now_secs, sqlite::SqliteWalStore, supply_records::supply_pool_is_owned};
 
+mod credits;
+
 #[cfg(test)]
 #[path = "tests/persistence.rs"]
 mod tests;
@@ -36,6 +38,8 @@ pub(crate) struct ResupplyDeposit {
 
 #[derive(Serialize, Deserialize)]
 struct Refill {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    credits: Vec<credits::Credit>,
     operation_id: Option<String>,
     proceeds: DebtProceeds,
 }
@@ -69,7 +73,9 @@ impl SqliteWalStore {
                 return Ok(());
             }
             let covers_fees = proceeds.received > proceeds.token.fee() * 2u8;
+            let meta = saved_metadata(conn, liq_id)?;
             let refill = Refill {
+                credits: credits::settled_credits(conn, liq_id, &meta, &proceeds)?,
                 operation_id: covers_fees.then(|| uuid::Uuid::new_v4().to_string()),
                 proceeds,
             };
@@ -134,6 +140,7 @@ impl SqliteWalStore {
             let Some(Refill {
                 operation_id: Some(id),
                 proceeds,
+                ..
             }) = saved_refill(conn, &deposit.liquidation_id)?
             else {
                 return Ok(());
@@ -218,7 +225,7 @@ pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principa
         #[diesel(sql_type = Nullable<Text>)]
         scope_json: Option<String>,
         #[diesel(sql_type = BigInt)]
-        created_at: i64,
+        credit_since: i64,
         #[diesel(sql_type = Text)]
         request_json: String,
         #[diesel(sql_type = Nullable<Text>)]
@@ -228,11 +235,15 @@ pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principa
     let mut limit = Nat::default();
     let mut earliest = i64::MAX;
     let rows = diesel::sql_query(
-        "SELECT intent.scope_json, intent.request_json, intent.receipt_json, intent.created_at FROM liquidation_intents AS intent
+        "SELECT intent.scope_json, intent.request_json, intent.receipt_json,
+                COALESCE(json_extract(intent.scope_json, '$.swap_started_at'), intent.created_at) AS credit_since
+         FROM liquidation_intents AS intent
          LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
          WHERE json_type(intent.scope_json, '$.supply_ingress') = 'object'
+         AND (json_extract(intent.scope_json, '$.proceeds') IS NOT 'Swap'
+              OR json_type(intent.scope_json, '$.swap_started_at') = 'integer')
          AND (intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?))
-         ORDER BY intent.created_at",
+         ORDER BY credit_since",
     )
     .bind::<Integer, _>(super::LiquidationIntentStatus::Submitting as i32)
     .bind::<Integer, _>(super::LiquidationIntentStatus::Ambiguous as i32)
@@ -244,7 +255,7 @@ pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principa
         use super::liquidation_intake::{IntentScope, MainProceeds};
         let scope = IntentScope::decode(row.scope_json.as_deref(), &row.request_json)?;
         if !matches!(scope.proceeds, MainProceeds::None) && scope.ledger == Some(ledger) {
-            earliest = earliest.min(row.created_at);
+            earliest = earliest.min(row.credit_since);
             if matches!(scope.proceeds, MainProceeds::Swap) {
                 return Ok(PendingCredit::UnknownSince(earliest));
             }
@@ -301,7 +312,9 @@ fn wallet_proceeds(
     .load::<WalletReservation>(conn)?;
     let mut reserved = Nat::from(0u8);
     for row in rows {
-        let Refill { operation_id, proceeds } = serde_json::from_str(&row.resupply_json)?;
+        let Refill {
+            operation_id, proceeds, ..
+        } = serde_json::from_str(&row.resupply_json)?;
         if except_operation == operation_id.as_deref() {
             continue;
         }
@@ -328,16 +341,20 @@ fn wallet_proceeds(
     Ok(reserved)
 }
 
-pub(super) fn finish_resupply(conn: &mut SqliteConnection, deposit: &ResupplyDeposit, fees: Nat) -> Result<()> {
+fn saved_metadata(conn: &mut SqliteConnection, liq_id: &str) -> Result<LiqMetaWrapper> {
     #[derive(QueryableByName)]
     struct Metadata {
         #[diesel(sql_type = Text)]
         meta_json: String,
     }
     let row = diesel::sql_query("SELECT meta_json FROM liquidation_results WHERE liq_id = ?")
-        .bind::<Text, _>(&deposit.liquidation_id)
+        .bind::<Text, _>(liq_id)
         .get_result::<Metadata>(conn)?;
-    let mut meta: LiqMetaWrapper = serde_json::from_str(&row.meta_json)?;
+    Ok(serde_json::from_str(&row.meta_json)?)
+}
+
+pub(super) fn finish_resupply(conn: &mut SqliteConnection, deposit: &ResupplyDeposit, fees: Nat) -> Result<()> {
+    let mut meta = saved_metadata(conn, &deposit.liquidation_id)?;
     if let Some(snapshot) = meta.profit_snapshot.as_mut()
         && let Some(realized) = snapshot.realized_profit_raw.as_mut()
     {

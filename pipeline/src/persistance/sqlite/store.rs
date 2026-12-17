@@ -295,6 +295,19 @@ impl WalStore for SqliteWalStore {
         let now = now_secs();
         let new_attempt = tbl::attempt + i32::from(bump_attempt);
 
+        // Starts protecting swap credits before the first venue call. Retries keep the original boundary.
+        if next == ResultStatus::InFlight {
+            diesel::sql_query(
+                "UPDATE liquidation_intents SET scope_json = json_set(scope_json, '$.swap_started_at', ?)
+                 WHERE liquidation_id = ? AND json_extract(scope_json, '$.proceeds') = 'Swap'
+                   AND json_type(scope_json, '$.supply_ingress') = 'object'
+                   AND json_type(scope_json, '$.swap_started_at') IS NULL",
+            )
+            .bind::<BigInt, _>(now)
+            .bind::<Text, _>(liq_id)
+            .execute(&mut conn)?;
+        }
+
         // A row that reaches these without an error is moving again, so its
         // strikes restart. A claim (`InFlight`) proves nothing.
         if matches!(next, ResultStatus::Enqueued | ResultStatus::Succeeded) {

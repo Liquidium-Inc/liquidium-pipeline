@@ -581,6 +581,50 @@ async fn stale_submitting_ingress_is_visible_without_restarting() {
 }
 
 #[tokio::test]
+async fn a_failed_collateral_delivery_only_guards_main_once_the_swap_can_start() {
+    use crate::{liquidation::share_position_adapter::ledger_of, persistance::resupply::PendingCredit};
+    use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
+
+    let journal = Journal::seeded();
+    let mut offer = supply_request(journal.key, 4, 10u8);
+    let owner = offer.liquidation.receiver_address;
+    let ledger = ledger_of(&offer.debt_asset).unwrap();
+    offer.collateral_asset = liquidium_pipeline_core::tokens::chain_token::ChainToken::Icp {
+        ledger: principal(93),
+        symbol: "X".into(),
+        decimals: 8,
+        fee: 1u8.into(),
+    };
+    offer.swap_args = Some(crate::swappers::model::SwapRequest {
+        pay_asset: offer.collateral_asset.asset_id(),
+        pay_amount: ChainTokenAmount::from_raw(offer.collateral_asset.clone(), 20u8.into()),
+        receive_asset: offer.debt_asset.asset_id(),
+        receive_address: Some(owner.to_text()),
+        max_slippage_bps: None,
+        venue_hint: None,
+    });
+    let store = &journal.store;
+    let incoming = || store.main_obligations(owner, ledger).unwrap().incoming;
+    journal.claim("missing", &offer, 200).unwrap();
+    let receipt = accepted(&offer, 10, 10, TransferStatus::Failed("delivery".into()));
+    store.mark_accepted("missing", "42", &receipt).await.unwrap();
+    assert_eq!(
+        store.get_result("42").await.unwrap().unwrap().status,
+        ResultStatus::WaitingCollateral
+    );
+    assert_eq!(incoming(), PendingCredit::Bounded(0u8.into()));
+    assert!(store.main_approval_allowed(ledger).await.unwrap());
+    store.update_status("42", ResultStatus::Enqueued, false).await.unwrap();
+    store.update_status("42", ResultStatus::InFlight, false).await.unwrap();
+    let started = incoming();
+    assert!(matches!(started, PendingCredit::UnknownSince(_)));
+    store.update_status("42", ResultStatus::Enqueued, false).await.unwrap();
+    assert_eq!(incoming(), started);
+    store.update_status("42", ResultStatus::Succeeded, false).await.unwrap();
+    assert_eq!(incoming(), PendingCredit::Bounded(0u8.into()));
+}
+
+#[tokio::test]
 async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refill() {
     use crate::liquidation::share_position_adapter::ledger_of;
 
