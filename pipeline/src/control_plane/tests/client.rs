@@ -37,7 +37,7 @@ async fn client_maps_error_reply() {
 
 #[tokio::test]
 async fn supply_route_prefers_the_socket_to_an_unowned_local_journal() {
-    use crate::control_plane::client::{SupplyRoute, send_supply, supply_route};
+    use crate::control_plane::client::{SupplyRoute, run_supply_command, supply_route};
 
     let tmp = TempDir::new().expect("tmp");
     if skip_if_uds_unsupported(&tmp) {
@@ -57,10 +57,10 @@ async fn supply_route_prefers_the_socket_to_an_unowned_local_journal() {
         writer.write_all(&reply).await.expect("write");
     });
 
-    let Some(SupplyRoute::Daemon(stream)) = supply_route(&path, &db_path).await.unwrap() else {
-        panic!("supply must use the selected daemon");
-    };
-    let reply = send_supply(stream, &SupplyCommand::Status { id: "saved".into() }).await;
+    let reply = run_supply_command(&path, SupplyCommand::Status { id: "saved".into() }, async {
+        panic!("daemon commands must not load local credentials")
+    })
+    .await;
     assert!(matches!(reply, Err(SupplyError::NotFound)));
     assert!(!db_dir.exists());
     server.await.unwrap();
