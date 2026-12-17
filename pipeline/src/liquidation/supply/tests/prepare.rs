@@ -34,3 +34,32 @@ fn an_invalid_amount_is_rejected_instead_of_left_pending() {
         ));
     }
 }
+
+#[test]
+fn frozen_pools_leave_old_refills_queued_and_reject_manual_requests() {
+    use crate::liquidation::supply_service::SupplyOperations;
+    use crate::persistance::resupply::{DebtProceeds, ResupplyDeposit};
+
+    let mut op = operation(SupplyPhase::Queued);
+    op.created_at = 0;
+    assert!(op.review_due());
+    let frozen = || Err(PreparationError::Frozen);
+    SupplyOperations::finish_preparation(&mut op, frozen()).unwrap();
+    assert!(matches!(op.phase, SupplyPhase::Rejected { .. }));
+
+    op.phase = SupplyPhase::Queued;
+    op.resupply = Some(ResupplyDeposit {
+        liquidation_id: "1".into(),
+        proceeds: DebtProceeds {
+            pool: pool(),
+            profile: pool(),
+            owner: op.owner,
+            token: token(),
+            received: 100u8.into(),
+        },
+    });
+    SupplyOperations::finish_preparation(&mut op, frozen()).unwrap();
+    assert!(matches!(op.phase, SupplyPhase::Queued));
+    assert!(op.can_advance());
+    assert!(SupplyOperations::finish_preparation(&mut op, Err(PreparationError::Pending("offline".into()))).is_err());
+}

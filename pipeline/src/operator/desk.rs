@@ -159,7 +159,8 @@ impl MultiVenueFinalizer {
                 ));
             }
         };
-        let report = self.describe(&row.id, row.status, row.last_error.as_deref(), &state);
+        let mut report = self.describe(&row.id, row.status, row.last_error.as_deref(), &state);
+        append_closed_payouts(&mut report, &wrapper);
         let answer = match &request.action {
             ReconcileAction::ClosePayout(_) => return Err("expected a parked share payout".into()),
             ReconcileAction::Show => return Ok(report),
@@ -410,7 +411,21 @@ fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
         }
     }
     lines.push(String::new());
-    lines.join("\n")
+    let mut report = lines.join("\n");
+    append_closed_payouts(&mut report, wrapper);
+    report
+}
+
+fn append_closed_payouts(report: &mut String, wrapper: &LiqMetaWrapper) {
+    let Some(holding) = &wrapper.share_holding else { return };
+    let token = &wrapper.receipt.request.collateral_asset;
+    for payout in &holding.unresolved_payouts {
+        let amount = ChainTokenAmount::from_raw(token.clone(), payout.amount.clone()).formatted();
+        report.push_str(&format!(
+            "  closed payout {} of {amount} without credit: {:?}\n",
+            payout.outflow_id, payout.reason
+        ));
+    }
 }
 
 /// The result of an operator action on the open withdraw of a parked share row.

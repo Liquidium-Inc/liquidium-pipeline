@@ -26,6 +26,7 @@ pub(crate) enum SupplyBackend {
 pub(crate) enum SupplyRoute {
     Daemon,
     Standalone(DaemonInstanceLock),
+    LocalBusy,
 }
 
 /// Sends a supply request without interpreting a lost reply as a refused operation.
@@ -108,10 +109,10 @@ async fn connect_supply(socket: &Path) -> Result<Option<UnixStream>, SupplyError
 }
 
 /// Uses the selected daemon socket before trying to open a local journal.
-pub(crate) async fn supply_route(socket: &Path, db_path: &Path) -> Result<Option<SupplyRoute>, SupplyError> {
+pub(crate) async fn supply_route(socket: &Path, db_path: &Path) -> Result<SupplyRoute, SupplyError> {
     match connect_supply(socket).await? {
-        Some(_) => Ok(Some(SupplyRoute::Daemon)),
-        None => Ok(supply_lease_or_daemon(try_acquire_db_lock(db_path))?.map(SupplyRoute::Standalone)),
+        Some(_) => Ok(SupplyRoute::Daemon),
+        None => supply_lease_or_daemon(try_acquire_db_lock(db_path)),
     }
 }
 
@@ -157,16 +158,20 @@ async fn read_supply_history(stream: UnixStream, tracked_ids: &[String]) -> Resu
         .map_err(|error| SupplyError::Unavailable(format!("unreadable supply history: {error}")))?
 }
 
-pub(super) fn supply_lease_or_daemon<T>(lease: anyhow::Result<Option<T>>) -> Result<Option<T>, SupplyError> {
+pub(super) fn supply_lease_or_daemon(
+    lease: anyhow::Result<Option<DaemonInstanceLock>>,
+) -> Result<SupplyRoute, SupplyError> {
     match lease {
+        Ok(Some(lease)) => Ok(SupplyRoute::Standalone(lease)),
+        Ok(None) => Ok(SupplyRoute::LocalBusy),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) =>
         {
-            Ok(None)
+            Ok(SupplyRoute::Daemon)
         }
-        result => result.map_err(|error| SupplyError::Storage(error.to_string())),
+        Err(error) => Err(SupplyError::Storage(error.to_string())),
     }
 }
 
@@ -195,7 +200,7 @@ pub(crate) async fn run_supply_command(
     let Some(stream) = stream else {
         let ctx = local_context.await.map_err(SupplyError::Unavailable)?;
         let path = Path::new(&ctx.config.db_path);
-        let Some(_lease) = supply_lease_or_daemon(try_acquire_db_lock(path))? else {
+        let SupplyRoute::Standalone(_lease) = supply_lease_or_daemon(try_acquire_db_lock(path))? else {
             return Err(SupplyError::Unavailable(format!(
                 "database lease unavailable and no daemon at {}",
                 socket.display()
