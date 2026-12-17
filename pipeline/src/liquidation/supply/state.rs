@@ -101,7 +101,8 @@ pub enum SupplyPhase {
     /// Stores a withdrawal intent whose acceptance is still uncertain.
     Withdrawing {
         profile: Principal,
-        shares_before: Nat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shares_before: Option<Nat>,
         amount: Nat,
         expiry: u64,
         after_index: u64,

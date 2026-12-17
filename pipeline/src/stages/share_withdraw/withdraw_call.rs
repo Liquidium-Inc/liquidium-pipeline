@@ -184,7 +184,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 },
                 destination: self.destination(entry),
                 amount: &amount,
-                shares_before: &shares_before,
+                shares_before: Some(&shares_before),
                 token: Some(&entry.wrapper.receipt.request.collateral_asset),
                 expiry: expiry_timestamp,
             })
