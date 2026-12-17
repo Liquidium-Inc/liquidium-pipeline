@@ -1,6 +1,5 @@
-//! Looks for the payout of an accepted withdraw, and clears a withdraw with an unknown outcome.
+//! Checks accepted withdrawal payouts and parks withdrawals whose acceptance is unknown.
 use super::*;
-use crate::liquidation::share_position_adapter::ledger_of;
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub(super) async fn check_payout(
@@ -69,29 +68,13 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         self.save(entry).await
     }
 
-    /// Clears an unknown withdraw when a read that started after its expiry finds the same share count.
-    /// Parks the row when the count changed, or when the intent has no expiry.
-    pub(super) async fn resolve_unknown_withdraw(
+    /// Parks an unknown withdrawal after its signed expiry and clock margin.
+    pub(super) async fn review_unknown_withdraw(
         &self,
         entry: &mut HeldRow,
         amount: Nat,
-        shares_before: Nat,
         expiry_timestamp: Option<u64>,
     ) -> Result<(), String> {
-        let read_started_at = now_ts().max(0) as u64;
-        let ledger = ledger_of(&entry.wrapper.receipt.request.collateral_asset)?;
-        let position = self
-            .positions
-            .confirmed_position(entry.holding.profile, entry.holding.pool, ledger)
-            .await?;
-        if position.shares != shares_before {
-            let note = format!(
-                "the outcome of a withdraw of {} is not known, and the position changed; \
-                 answer `landed <withdraw id>` if it ran, or `absent` if it did not",
-                Self::shown(entry, &amount)
-            );
-            return self.park(entry, "withdraw", note).await;
-        }
         let Some(expiry_timestamp) = expiry_timestamp else {
             return self
                 .park(
@@ -102,14 +85,13 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 )
                 .await;
         };
-        // Keeps an unchanged read that began too early, even when its reply arrived after the deadline.
-        if read_started_at <= expiry_timestamp.saturating_add(CLOCK_MARGIN_SECS as u64) {
+        if now_ts().max(0) as u64 <= expiry_timestamp.saturating_add(CLOCK_MARGIN_SECS as u64) {
             return Ok(());
         }
-        entry.holding.open = None;
-        entry.holding.last_note = Some("a withdraw call did not run; it is tried again".to_string());
-        entry.holding.next_try_at = now_ts() + RETRY_SECS;
-        info!(liq_id = %entry.row.id, "[shares] withdraw call did not run; the position is unchanged");
-        self.save(entry).await
+        let note = format!(
+            "the outcome of the expired withdrawal of {} is unknown. Check Lending for its outflow before answering `landed <withdraw id>` or `absent`",
+            Self::shown(entry, &amount)
+        );
+        self.park(entry, "withdraw", note).await
     }
 }

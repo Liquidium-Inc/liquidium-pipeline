@@ -11,8 +11,7 @@ pub enum OpenWithdraw {
     Submitting {
         /// The amount that the call asks for.
         amount: Nat,
-        /// The share count of the position before the call.
-        /// The same count after the expiry proves that the call did not run.
+        /// Records the position's share count before the call for review.
         shares_before: Nat,
         /// The expiry of the signed request, in Unix seconds. None for an intent saved before this field.
         #[serde(default)]
