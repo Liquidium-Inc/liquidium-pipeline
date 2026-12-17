@@ -194,16 +194,31 @@ pub(crate) struct UnscopedHolding {
     pub(crate) liq_id: String,
 }
 
+const LOCAL_HOLDING_POOL: &str = "CASE WHEN json_valid(result.meta_json) THEN COALESCE(
+    json_extract(result.meta_json, '$.share_holding.pool'),
+    json_extract(result.meta_json, '$.receipt.request.liquidation.collateral_pool_id'),
+    json_extract(result.meta_json, '$.request.liquidation.collateral_pool_id')
+) END";
+
+const INTAKE_HOLDING_POOL: &str = "COALESCE(
+    CASE WHEN json_valid(intent.receipt_json)
+        THEN json_extract(intent.receipt_json, '$.request.liquidation.collateral_pool_id') END,
+    CASE WHEN json_valid(intent.request_json)
+        THEN json_extract(intent.request_json, '$.liquidation.collateral_pool_id') END
+)";
+
 impl SqliteWalStore {
     /// Returns one unreadable row without saved scope so recovery can advance before querying Lending.
     pub(crate) fn unscoped_holding_after(&self, cursor: i64) -> Result<Option<UnscopedHolding>> {
-        diesel::sql_query(
+        diesel::sql_query(format!(
             "SELECT result.rowid AS cursor, result.liq_id FROM liquidation_results AS result
              LEFT JOIN liquidation_holding_scope AS scope USING (liq_id)
+             LEFT JOIN liquidation_intents AS intent ON intent.liquidation_id = result.liq_id
              WHERE result.rowid > ? AND result.status != ? AND scope.liq_id IS NULL
-             AND result.meta_json != '' AND NOT json_valid(result.meta_json)
-             ORDER BY result.rowid LIMIT 1",
-        )
+             AND result.meta_json NOT IN ('', '{{}}')
+             AND ({LOCAL_HOLDING_POOL}) IS NULL AND ({INTAKE_HOLDING_POOL}) IS NULL
+             ORDER BY result.rowid LIMIT 1"
+        ))
         .bind::<BigInt, _>(cursor)
         .bind::<Integer, _>(ResultStatus::Succeeded as i32)
         .get_result::<UnscopedHolding>(&mut self.get_conn()?)

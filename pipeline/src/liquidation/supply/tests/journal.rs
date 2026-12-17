@@ -213,7 +213,12 @@ fn recovered_scope_keeps_other_pools_open_after_a_restart() {
     let path = file.path().to_str().unwrap();
     let mut connection = diesel::SqliteConnection::establish(path).unwrap();
     insert_result(&mut connection, "1", ResultStatus::Unresumable, "{ unreadable");
-    insert_result(&mut connection, "2", ResultStatus::OperatorRequired, "{ unreadable");
+    insert_result(
+        &mut connection,
+        "2",
+        ResultStatus::OperatorRequired,
+        r#"{"unknown_version": 1}"#,
+    );
     let row = wal.unscoped_holding_after(0).unwrap().unwrap();
     assert_eq!(row.liq_id, "1");
     assert_eq!(wal.unscoped_holding_after(row.cursor).unwrap().unwrap().liq_id, "2");
