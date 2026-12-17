@@ -7,7 +7,7 @@ fn each_source_is_considered_for_the_full_target_before_any_partial_offer() {
     let selection = wallet_first.select(&request).unwrap();
     assert_eq!(selection.funding, SelectedFunding::Supply { profile: profile() });
     assert_eq!(selection.repayment.value, request.target);
-    assert_eq!(selection.funding_fee, Nat::from(0u8));
+    assert_eq!(selection.funding_fee, Nat::from(4u8));
     assert!(!selection.partial);
 
     let supply_first = budget("supply,wallet", 202, 50);
@@ -57,6 +57,7 @@ fn wallet_fees_are_reserved_only_on_wallet_funding() {
 
     let mut supplied = budget("supply", 0, 200);
     let selection = supplied.select(&candidate()).unwrap();
+    assert_eq!(selection.funding_fee, Nat::from(4u8));
     supplied.reserve(&candidate(), &selection).unwrap();
     assert_eq!(supplied.select(&candidate()).unwrap().repayment.value, Nat::from(100u8));
 }
