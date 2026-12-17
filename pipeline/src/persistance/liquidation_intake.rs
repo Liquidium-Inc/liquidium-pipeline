@@ -274,6 +274,14 @@ impl SqliteWalStore {
 
 #[async_trait]
 impl LiquidationIntentStore for SqliteWalStore {
+    async fn main_approval_allowed(&self, ledger: candid::Principal) -> Result<bool> {
+        let mut conn = self.get_conn()?;
+        conn.transaction(|conn| {
+            Ok(!super::main_wallet::main_withdrawal_pending(conn, ledger)?
+                && !super::resupply::wallet_has_reserved_proceeds(conn, ledger)?)
+        })
+    }
+
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool> {
         self.supply_mutation_pending(pool)
     }
@@ -465,6 +473,29 @@ impl LiquidationIntentStore for SqliteWalStore {
         Ok(())
     }
 
+    async fn record_supply_intent_absent(&self, intent_id: &str, evidence: &str) -> Result<()> {
+        self.ensure_writable()?;
+        anyhow::ensure!(
+            !evidence.trim().is_empty(),
+            "verified absence requires Lending evidence"
+        );
+        let updated = diesel::sql_query(
+            "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
+             WHERE intent_id = ? AND status IN (?, ?) AND liquidation_id IS NULL AND receipt_json IS NULL
+             AND EXISTS (SELECT 1 FROM liquidation_supply_ingress AS ingress
+                         WHERE ingress.intent_id = liquidation_intents.intent_id)",
+        )
+        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
+        .bind::<Text, _>(format!("operator verified absence: {evidence}"))
+        .bind::<BigInt, _>(now_secs())
+        .bind::<Text, _>(intent_id)
+        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+        .execute(&mut self.get_conn()?)?;
+        anyhow::ensure!(updated == 1, "supply intent is closed or has a saved acceptance");
+        Ok(())
+    }
+
     async fn mark_ambiguous(&self, intent_id: &str, error: &str, receipt: Option<ExecutionReceipt>) -> Result<()> {
         self.ensure_writable()?;
         let liquidation_id = receipt.as_ref().and_then(|receipt| {
@@ -527,9 +558,12 @@ impl LiquidationIntentStore for SqliteWalStore {
         diesel::sql_query(
             "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
              created_at, updated_at FROM liquidation_intents \
-             JOIN liquidation_supply_ingress USING (intent_id) WHERE status = ? ORDER BY created_at ASC",
+             JOIN liquidation_supply_ingress USING (intent_id)
+             WHERE status = ? OR (status = ? AND updated_at < ?) ORDER BY created_at ASC",
         )
         .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+        .bind::<BigInt, _>(now_secs() - 300)
         .load::<IntentSqlRow>(&mut conn)?
         .into_iter()
         .map(TryInto::try_into)

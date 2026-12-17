@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::utils::now_ts;
 
 use super::{
-    liquidation_intake::wallet_payment_pending, resupply::reserved_proceeds, sqlite::SqliteWalStore,
+    liquidation_intake::wallet_payment_pending,
+    resupply::{reserved_proceeds, wallet_receipt_pending},
+    sqlite::SqliteWalStore,
     supply_records::main_deposit_in_funding,
 };
 
@@ -21,6 +23,8 @@ pub(crate) const PREPARATION_TIMEOUT_SECS: i64 = 120;
 pub(crate) enum MainWalletHold {
     #[error("Main has a pending withdrawal on ledger {0}")]
     Withdrawal(Principal),
+    #[error("Main may receive unsettled supply proceeds on ledger {0}")]
+    UnsettledProceeds(Principal),
     #[error("Main has another payment pending on ledger {0}")]
     Payment(Principal),
     #[error(
@@ -45,6 +49,12 @@ pub(crate) struct MainWithdrawal {
     pub prepared: Option<PreparedSend>,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) enum MainWithdrawalResolution {
+    Landed { block: u64 },
+    Absent { evidence: String },
+}
+
 #[derive(QueryableByName)]
 struct SavedWithdrawal {
     #[diesel(sql_type = Text)]
@@ -58,6 +68,7 @@ impl SqliteWalStore {
         self.get_conn()?.immediate_transaction(|conn| {
             let ledger = withdrawal.ledger;
             ensure!(!main_withdrawal_pending(conn, ledger)?, MainWalletHold::Withdrawal(ledger));
+            ensure!(!wallet_receipt_pending(conn, ledger)?, MainWalletHold::UnsettledProceeds(ledger));
             if wallet_payment_pending(conn, ledger)? || main_deposit_in_funding(conn, withdrawal.owner, ledger)? {
                 return Err(MainWalletHold::Payment(ledger).into());
             }
@@ -84,6 +95,10 @@ impl SqliteWalStore {
             "Main withdrawal has no prepared transfer"
         );
         self.get_conn()?.immediate_transaction(|conn| {
+            ensure!(
+                !wallet_receipt_pending(conn, withdrawal.ledger)?,
+                MainWalletHold::UnsettledProceeds(withdrawal.ledger)
+            );
             let reserved = reserved_proceeds(conn, withdrawal.ledger, withdrawal.owner, None)?;
             let available = crate::utils::nat_saturating_sub(balance, &reserved);
             if required > &available {
@@ -97,6 +112,40 @@ impl SqliteWalStore {
                 .bind::<Text, _>(&withdrawal.id)
                 .execute(conn)?;
             ensure!(changed == 1, "Main withdrawal preparation expired");
+            Ok(())
+        })
+    }
+
+    pub(crate) fn prepared_main_withdrawal(&self, id: &str) -> Result<Option<MainWithdrawal>> {
+        diesel::sql_query("SELECT state_json FROM main_wallet_withdrawals WHERE id = ? AND prepared = 1")
+            .bind::<Text, _>(id)
+            .get_result::<SavedWithdrawal>(&mut self.get_conn()?)
+            .optional()?
+            .map(|row| serde_json::from_str(&row.state_json).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Records the reconciled outcome in the same transaction that releases Main.
+    pub(crate) fn resolve_main_withdrawal(
+        &self,
+        withdrawal: &MainWithdrawal,
+        resolution: MainWithdrawalResolution,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        self.get_conn()?.immediate_transaction(|conn| {
+            let removed = diesel::sql_query("DELETE FROM main_wallet_withdrawals WHERE id = ? AND prepared = 1")
+                .bind::<Text, _>(&withdrawal.id)
+                .execute(conn)?;
+            ensure!(removed == 1, "Main withdrawal is no longer pending");
+            diesel::sql_query(
+                "INSERT INTO main_wallet_withdrawal_resolutions (id, state_json, resolution_json, resolved_at)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind::<Text, _>(&withdrawal.id)
+            .bind::<Text, _>(serde_json::to_string(withdrawal)?)
+            .bind::<Text, _>(serde_json::to_string(&resolution)?)
+            .bind::<BigInt, _>(now_ts())
+            .execute(conn)?;
             Ok(())
         })
     }
@@ -154,7 +203,11 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS main_wallet_withdrawals (\
         id TEXT PRIMARY KEY NOT NULL, ledger TEXT NOT NULL UNIQUE, created_at BIGINT NOT NULL, \
         checked_at BIGINT NOT NULL DEFAULT 0, \
-        prepared INTEGER NOT NULL CHECK (prepared IN (0, 1)), state_json TEXT NOT NULL);",
+        prepared INTEGER NOT NULL CHECK (prepared IN (0, 1)), state_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS main_wallet_withdrawal_resolutions (
+            id TEXT PRIMARY KEY NOT NULL, state_json TEXT NOT NULL,
+            resolution_json TEXT NOT NULL, resolved_at BIGINT NOT NULL
+        );",
     )?;
     Ok(())
 }

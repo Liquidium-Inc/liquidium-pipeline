@@ -19,13 +19,23 @@ use crate::backend::icp_backend::IcpBackend;
 pub const NAME: &str = "icp";
 
 #[derive(Debug, Serialize, Deserialize)]
-struct IcpSend {
-    ledger: Principal,
-    to: ChainAccount,
-    amount: Nat,
+pub struct IcpSend {
+    pub ledger: Principal,
+    pub to: ChainAccount,
+    pub amount: Nat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fee: Option<Nat>,
-    created_at_time_nanos: u64,
+    pub created_at_time_nanos: u64,
+}
+
+impl IcpSend {
+    /// Returns the exact ledger transfer saved for replay or reconciliation.
+    pub fn from_prepared(prepared: &PreparedSend) -> Result<Self, String> {
+        if prepared.sender != NAME {
+            return Err("saved transfer has a different sender".into());
+        }
+        decode_payload(&prepared.payload)
+    }
 }
 
 /// Sends ICP ledger transfers from one account.
@@ -69,7 +79,7 @@ impl<B: IcpBackend> IcpSender<B> {
     /// One call serves as submit and as settle: the ledger applies the first
     /// copy and answers every later copy with that block.
     async fn send(&self, prepared: &PreparedSend) -> SendOutcome {
-        let send: IcpSend = match decode_payload(&prepared.payload) {
+        let send: IcpSend = match IcpSend::from_prepared(prepared) {
             Ok(send) => send,
             // An unreadable record proves nothing about the chain.
             Err(reason) => return SendOutcome::Open { reason },

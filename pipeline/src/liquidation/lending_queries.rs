@@ -109,7 +109,7 @@ async fn supply_payout_view<A: PipelineAgent>(
 }
 
 /// Reads the supply-funded liquidation and its funding metadata from Lending.
-async fn get_supply_funded_liquidation<A: PipelineAgent>(
+pub(crate) async fn get_supply_funded_liquidation<A: PipelineAgent>(
     agent: &A,
     lending_canister: &Principal,
     liquidation_id: u128,

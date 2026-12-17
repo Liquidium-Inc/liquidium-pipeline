@@ -1,26 +1,34 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use candid::Principal;
+use candid::{Encode, Nat, Principal};
 use ic_agent::agent::RequestStatusResponse;
 use liquidium_pipeline_connectors::{
     lending::{accepted_supply_liquidation, decode_supply_liquidation, saved_supply_authorization},
     pipeline_agent::PipelineAgent,
 };
-use liquidium_pipeline_core::types::protocol_types::SupplyFundedLiquidationResult;
+use liquidium_pipeline_core::types::{
+    lending_bindings::{ProtocolEvent, ProtocolEventType},
+    protocol_types::SupplyFundedLiquidationResult,
+};
 use tracing::{debug, info, warn};
 
 use super::{IntentRecovery, MAX_ENTRY_AGE_SECS, RecoverySummary, Resolution};
 use crate::{
     executors::executor::ExecutorRequest,
     liquidation::funding_policy::SelectedFunding,
-    persistance::{LiquidationIntentRecord, LiquidationIntentStore, WalStore},
+    persistance::{LiquidationIntentRecord, LiquidationIntentStatus, LiquidationIntentStore, WalStore},
     stages::executor::ExecutionReceipt,
     utils::now_ts,
     watchdog::WatchdogEvent,
 };
 
 const INGRESS_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) enum SupplyIntentDecision {
+    Landed { event: u128 },
+    Absent { evidence: String },
+}
 
 impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D> {
     /// Reconciles supply-funded intents using saved receipts or the original certified ingress reply.
@@ -39,6 +47,116 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
             }
         }
         Ok(summary)
+    }
+
+    /// Reconciles an expired ingress with a matching Lending event or verified absence.
+    pub(crate) async fn reconcile_supply_intent(&self, id: &str, decision: SupplyIntentDecision) -> Result<()> {
+        let entry = self.store.get_intent(id).await?.context("supply intent not found")?;
+        ensure!(
+            matches!(
+                entry.status,
+                LiquidationIntentStatus::Ambiguous | LiquidationIntentStatus::Submitting
+            ),
+            "supply intent is already terminal"
+        );
+        let update = self
+            .store
+            .get_supply_ingress(id)
+            .await?
+            .context("saved supply ingress is missing")?;
+        let authorization = saved_supply_authorization(self.lending_canister, &update)?;
+        ensure!(
+            update.sender == self.liquidator,
+            "saved supply ingress has a different signer"
+        );
+        let expiry = i64::try_from(authorization.data.expiry_timestamp)?;
+        const CLOCK_MARGIN_SECS: i64 = 120;
+        ensure!(
+            now_ts() > expiry.saturating_add(CLOCK_MARGIN_SECS),
+            "saved supply ingress has not expired"
+        );
+        let request: ExecutorRequest = serde_json::from_str(&entry.request_json)?;
+        let profile = authorization.data.funding_profile;
+        ensure!(
+            request.funding == (SelectedFunding::Supply { profile })
+                && request.liquidation == authorization.data.liquidation
+                && request.min_collateral_amount == authorization.data.min_collateral_amount,
+            "saved supply ingress does not match the journaled request"
+        );
+        match decision {
+            SupplyIntentDecision::Landed { event } => {
+                let found: Option<ProtocolEvent> = self
+                    .agent
+                    .call_query(&self.lending_canister, "get_event", Encode!(&Nat::from(event))?)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                let found = found.context("Lending event was not found")?;
+                let ProtocolEventType::LiquidationExecuted {
+                    request: original,
+                    result,
+                } = found.event_type
+                else {
+                    anyhow::bail!("event does not record an executed liquidation");
+                };
+                let expected = &request.liquidation;
+                let at = i64::try_from(found.timestamp)?;
+                ensure!(
+                    found.id == Nat::from(event)
+                        && at >= entry.created_at.saturating_sub(CLOCK_MARGIN_SECS)
+                        && at <= expiry.saturating_add(CLOCK_MARGIN_SECS)
+                        && original.borrower == expected.borrower
+                        && original.debt_pool_id == expected.debt_pool_id
+                        && original.collateral_pool_id == expected.collateral_pool_id
+                        && original.debt_amount == expected.debt_amount
+                        && original.receiver_address == expected.receiver_address
+                        && original.collateral_share_receiver == expected.collateral_share_receiver
+                        && original.buy_bad_debt == expected.buy_bad_debt,
+                    "Lending event does not match the saved supply ingress"
+                );
+                let liquidation_id = result.id.to_string().parse::<u128>()?;
+                let result = crate::liquidation::lending_queries::get_supply_funded_liquidation(
+                    self.agent.as_ref(),
+                    &self.lending_canister,
+                    liquidation_id,
+                )
+                .await
+                .map_err(anyhow::Error::msg)?
+                .map_err(|error| anyhow::anyhow!("Lending could not read the supply-funded result: {error:?}"))?;
+                ensure!(
+                    result.liquidation.id == liquidation_id,
+                    "Lending returned a different liquidation ID"
+                );
+                self.finish_supply_intent(&entry, request, profile, result).await?;
+            }
+            SupplyIntentDecision::Absent { evidence } => {
+                ensure!(
+                    !evidence.trim().is_empty(),
+                    "verified absence requires Lending evidence"
+                );
+                ensure!(
+                    entry.receipt_json.is_none() && entry.liquidation_id.is_none(),
+                    "intent already has an acceptance"
+                );
+                let status = tokio::time::timeout(
+                    INGRESS_STATUS_TIMEOUT,
+                    self.agent
+                        .read_ingress_status(self.lending_canister, &update.request_id),
+                )
+                .await
+                .context("supply ingress status check timed out")??;
+                ensure!(
+                    matches!(
+                        status,
+                        RequestStatusResponse::Unknown
+                            | RequestStatusResponse::Done
+                            | RequestStatusResponse::Rejected(_)
+                    ),
+                    "saved ingress has a reply or is still processing"
+                );
+                self.store.record_supply_intent_absent(id, &evidence).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn resolve_supply_intent(&self, entry: &LiquidationIntentRecord) -> Result<Resolution> {

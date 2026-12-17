@@ -12,7 +12,7 @@ use crate::{
     persistance::{
         LiqMetaWrapper, LiqResultRecord, LiquidationIntentStore, ResultStatus, WalProfitSnapshot, WalStore,
         liquidation_intake::tests::receipt,
-        main_wallet::{MainWalletHold, MainWithdrawal},
+        main_wallet::{MainWalletHold, MainWithdrawal, MainWithdrawalResolution},
     },
     utils::now_ts,
 };
@@ -316,4 +316,57 @@ async fn confirmed_resupply_transfer_releases_the_wallet_while_credit_is_pending
         0u8
     );
     store.create_submitting("wallet", &receipt(77).request).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_capped_refill_releases_excess_proceeds_when_its_transfer_is_prepared() {
+    let file = NamedTempFile::new().unwrap();
+    let store = store(&file);
+    let (proceeds, mut operation, _) = prepared_resupply(&store).await;
+    operation.resupply_wallet_debit = Some(60_000u32.into());
+    store.save_supply_operation(&operation).unwrap();
+    assert_eq!(
+        store
+            .reserved_resupply_proceeds(ledger_of(&proceeds.token).unwrap(), proceeds.owner, None)
+            .unwrap(),
+        Nat::from(60_000u32)
+    );
+}
+
+#[test]
+fn operator_resolution_releases_main_and_keeps_the_saved_evidence() {
+    let file = NamedTempFile::new().unwrap();
+    let store = store(&file);
+    let mut withdrawal = MainWithdrawal {
+        id: "operator".into(),
+        owner: Principal::from_slice(&[42]),
+        ledger: Principal::from_slice(&[11]),
+        lending: Principal::management_canister(),
+        network: "https://icp0.io".into(),
+        created_at: now_ts(),
+        prepared: None,
+    };
+    store.begin_main_withdrawal(&withdrawal).unwrap();
+    withdrawal.prepared = Some(PreparedSend {
+        sender: "icp".into(),
+        identity: "fixed".into(),
+        payload: "saved".into(),
+        replay_safe: true,
+    });
+    store
+        .prepare_main_withdrawal(&withdrawal, &100u32.into(), &100u32.into())
+        .unwrap();
+    store
+        .resolve_main_withdrawal(&withdrawal, MainWithdrawalResolution::Landed { block: 6 })
+        .unwrap();
+    assert!(store.prepared_main_withdrawal("operator").unwrap().is_none());
+    assert!(
+        store
+            .resolve_main_withdrawal(&withdrawal, MainWithdrawalResolution::Landed { block: 7 })
+            .is_err()
+    );
+    let mut next = withdrawal;
+    next.id = "next".into();
+    next.prepared = None;
+    store.begin_main_withdrawal(&next).unwrap();
 }

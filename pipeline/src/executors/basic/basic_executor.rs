@@ -115,7 +115,13 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         let mut allowance_after = allowance_before.clone();
         let mut approval_attempted = false;
 
-        if allowance_before < threshold {
+        if allowance_before < threshold
+            && self
+                .intents
+                .main_approval_allowed(ledger)
+                .await
+                .map_err(|error| error.to_string())?
+        {
             approval_attempted = true;
             let approved_amount = max_for_ledger(&ledger);
             let approve_result = self.approve(&ledger, spender_account, approved_amount.clone()).await?;
@@ -376,7 +382,8 @@ mod tests {
     }
 
     fn make_executor(agent: MockPipelineAgent) -> BasicExecutor<MockPipelineAgent, MockLiquidationIntentStore> {
-        let intents = MockLiquidationIntentStore::new();
+        let mut intents = MockLiquidationIntentStore::new();
+        intents.expect_main_approval_allowed().returning(|_| Ok(true));
         BasicExecutor::new(
             Arc::new(agent),
             Account {

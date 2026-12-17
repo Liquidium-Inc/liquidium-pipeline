@@ -16,7 +16,7 @@ use candid::Principal;
 use diesel::{
     Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
-    sql_types::{BigInt, Integer, Nullable, Text},
+    sql_types::{BigInt, Bool, Integer, Nullable, Text},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -170,10 +170,13 @@ impl SqliteWalStore {
         self.ensure_writable()?;
         self.get_conn()?.immediate_transaction(|conn| {
             payout::verify_payout_attribution(conn, operation)?;
-            if let Some(ledger) = main_deposit_ledger(operation)
-                && main_withdrawal_pending(conn, ledger)?
-            {
-                return Err(MainWalletHold::Withdrawal(ledger).into());
+            if let Some(ledger) = main_deposit_ledger(operation) {
+                if main_withdrawal_pending(conn, ledger)? {
+                    return Err(MainWalletHold::Withdrawal(ledger).into());
+                }
+                if operation.resupply.is_none() && super::resupply::wallet_receipt_pending(conn, ledger)? {
+                    return Err(MainWalletHold::UnsettledProceeds(ledger).into());
+                }
             }
             let changed =
                 diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
@@ -527,31 +530,48 @@ pub(super) fn initialize_holding_index(conn: &mut SqliteConnection) -> Result<()
     Ok(())
 }
 
-fn any_pool_holding(
-    conn: &mut SqliteConnection,
-    pool: Principal,
-    matches: impl Fn(LiqMetaWrapper) -> bool,
-) -> Result<bool> {
-    let rows = diesel::sql_query(format!(
-        "SELECT meta_json AS state_json FROM liquidation_results \
-        WHERE ({ACTIVE_HOLDING_POOL}) = ? OR ({ACTIVE_HOLDING_POOL}) IS NULL"
-    ))
-    .bind::<Text, _>(pool.to_text())
-    .load::<JsonRow>(conn)?;
-    for row in rows {
-        if row.state_json.is_empty() || row.state_json == "{}" {
-            continue;
-        }
-        if matches(liquidation_metadata(&row.state_json)?) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
+const INTAKE_SHARE_PROFILE: &str = "COALESCE(
+    CASE WHEN json_valid(intent.receipt_json) THEN COALESCE(
+        json_extract(intent.receipt_json, '$.liquidation_result.collateral_share_receiver'),
+        json_extract(intent.receipt_json, '$.request.liquidation.collateral_share_receiver')
+    ) END,
+    CASE WHEN json_valid(intent.request_json)
+        THEN json_extract(intent.request_json, '$.liquidation.collateral_share_receiver') END
+)";
 
-/// Guards collateral whose share count has yet to be reconciled, including older receipts.
+/// Guards collateral in this position even if the remaining execution metadata is unreadable.
 pub(super) fn has_unattributed_collateral(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<bool> {
-    any_pool_holding(conn, key.pool, |meta| {
+    #[derive(QueryableByName)]
+    struct ScopedHolding {
+        #[diesel(sql_type = Text)]
+        meta_json: String,
+        #[diesel(sql_type = Bool)]
+        fallback_scope: bool,
+    }
+
+    let rows = diesel::sql_query(format!(
+        "SELECT result.meta_json, ({ACTIVE_HOLDING_POOL}) IS NULL AS fallback_scope
+         FROM liquidation_results AS result
+         LEFT JOIN liquidation_holding_scope AS scope ON scope.liq_id = result.liq_id
+         LEFT JOIN liquidation_intents AS intent ON intent.liquidation_id = result.liq_id
+         WHERE result.status != ? AND (({ACTIVE_HOLDING_POOL}) = ?
+           OR (({ACTIVE_HOLDING_POOL}) IS NULL AND (scope.pool = ? AND scope.profile = ?
+             OR (scope.liq_id IS NULL AND ({INTAKE_HOLDING_POOL}) = ? AND ({INTAKE_SHARE_PROFILE}) = ?))))"
+    ))
+    .bind::<Integer, _>(ResultStatus::Succeeded as i32)
+    .bind::<Text, _>(key.pool.to_text())
+    .bind::<Text, _>(key.pool.to_text())
+    .bind::<Text, _>(key.profile.to_text())
+    .bind::<Text, _>(key.pool.to_text())
+    .bind::<Text, _>(key.profile.to_text())
+    .load::<ScopedHolding>(conn)?;
+    Ok(rows.into_iter().any(|row| {
+        if row.fallback_scope {
+            return true;
+        }
+        let Ok(meta) = liquidation_metadata(&row.meta_json) else {
+            return true;
+        };
         if let Some(holding) = meta.share_holding {
             return holding.profile == key.profile
                 && holding.pool == key.pool
@@ -563,7 +583,12 @@ pub(super) fn has_unattributed_collateral(conn: &mut SqliteConnection, key: Supp
                 result.collateral_share_receiver == Some(key.profile)
                     || (request.collateral_share_receiver == Some(key.profile) && !result.amounts.paid_nothing())
             })
-    })
+    }))
+}
+
+/// Keeps a fresh position balance from adopting shares whose liquidation is still unscoped.
+pub(super) fn has_unscoped_holding(conn: &mut SqliteConnection) -> Result<bool> {
+    Ok(find_unscoped_holding(conn, 0, None)?.is_some())
 }
 
 /// Reserves pools where an unresolved liquidation may burn or credit shares.

@@ -57,8 +57,9 @@ pub struct LiquidationIntentRecord {
 #[allow(dead_code)]
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
-pub trait LiquidationIntentStore: Send + Sync {
+pub trait LiquidationIntentStore: Send + Sync + 'static {
     /// Returns true while a manual supply operation owns this pool.
+    async fn main_approval_allowed(&self, ledger: candid::Principal) -> Result<bool>;
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
     async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool>;
     /// Saves a consensus-backed position balance while the pool lock excludes new mutations.
@@ -91,12 +92,14 @@ pub trait LiquidationIntentStore: Send + Sync {
         receipt: Option<ExecutionReceipt>,
         error: &str,
     ) -> Result<()>;
+    /// Closes a supply ingress with verified absence only while no acceptance is saved.
+    async fn record_supply_intent_absent(&self, intent_id: &str, evidence: &str) -> Result<()>;
     /// Marks a submission ambiguous or keeps a recovered receipt on an open intent for that liquidation.
     async fn mark_ambiguous(&self, intent_id: &str, error: &str, receipt: Option<ExecutionReceipt>) -> Result<()>;
     async fn recover_submitting_as_ambiguous(&self, reason: &str) -> Result<usize>;
     /// Returns the entries whose call outcome the bot does not know, oldest first.
     async fn list_ambiguous(&self) -> Result<Vec<LiquidationIntentRecord>>;
-    /// Returns ambiguous intents with saved supply ingress for certified status checks.
+    /// Returns ambiguous or timed-out supply intents with saved ingress for certified status checks.
     async fn list_ambiguous_supply(&self) -> Result<Vec<LiquidationIntentRecord>>;
     async fn get_intent(&self, intent_id: &str) -> Result<Option<LiquidationIntentRecord>>;
     /// Returns the entry that holds `liquidation_id`, in any status.

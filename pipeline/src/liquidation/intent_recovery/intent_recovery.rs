@@ -22,6 +22,7 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 mod offer_matching;
 #[path = "supply_ingress.rs"]
 mod supply_ingress;
+pub(crate) use supply_ingress::SupplyIntentDecision;
 use offer_matching::{OfferQuery, OfferTransfer, choose_offer, confirms, offer_candidates, shared_ids};
 
 /// How many of the newest transactions of the liquidator one search reads.
