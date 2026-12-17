@@ -274,7 +274,7 @@ pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal)
     Ok(active.count != 0)
 }
 
-/// Allows liquidations while automatic replenishment is waiting to prepare its deposit.
+/// Lets the watcher withdraw held shares before a queued deposit can claim Main funds.
 pub(super) fn manual_supply_reserves_pool(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {
     let active = diesel::sql_query(format!(
         "SELECT state_json FROM supply_operations WHERE pool = ? AND {SUPPLY_POOL_RESERVATION}"
@@ -286,7 +286,7 @@ pub(super) fn manual_supply_reserves_pool(conn: &mut SqliteConnection, pool: Pri
         return Ok(false);
     };
     let operation = active.operation()?;
-    if operation.resupply.is_none() {
+    if matches!(operation.request.action, SupplyAction::Withdraw) {
         return Ok(true);
     }
     let phase = match &operation.phase {

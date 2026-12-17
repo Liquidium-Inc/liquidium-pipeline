@@ -195,9 +195,9 @@ async fn quote(
             wallet_fee += debt_token.fee();
         }
         if let Some(wal) = &reservations.0
-            && wal.reserved_resupply_proceeds(ledger, caller, None)? != 0u8
+            && wal.wallet_funding_is_held(ledger)?
         {
-            println!("Wallet funding for this ledger waits for reserved replenishment proceeds");
+            println!("Wallet funding for this ledger waits for a Main withdrawal or liquidation proceeds");
         } else {
             wallet.insert(ledger, balance);
         }
