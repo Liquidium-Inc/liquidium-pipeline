@@ -230,7 +230,12 @@ fn recovered_scope_keeps_other_pools_open_after_a_restart() {
         },
     )
     .unwrap();
-    wal.record_holding_scope("2", HoldingScope::NoShares).unwrap();
+    wal.reconcile_holding_scope("2", HoldingScope::NoShares, "Lending payout receipt")
+        .unwrap();
+    assert!(
+        wal.reconcile_holding_scope("2", HoldingScope::NoShares, "different evidence")
+            .is_err()
+    );
     drop(wal);
 
     let reopened = SqliteWalStore::new(path).unwrap();

@@ -33,6 +33,11 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
                 pool TEXT,
                 profile TEXT,
                 CHECK ((pool IS NULL) = (profile IS NULL))
+             );
+             CREATE TABLE IF NOT EXISTS liquidation_holding_scope_evidence (
+                liq_id TEXT PRIMARY KEY NOT NULL,
+                evidence TEXT NOT NULL,
+                recorded_at BIGINT NOT NULL
              );"
         ))?;
         Ok(())
@@ -207,23 +212,58 @@ const INTAKE_HOLDING_POOL: &str = "COALESCE(
         THEN json_extract(intent.request_json, '$.liquidation.collateral_pool_id') END
 )";
 
+fn find_unscoped_holding(
+    conn: &mut SqliteConnection,
+    cursor: i64,
+    id: Option<&str>,
+) -> Result<Option<UnscopedHolding>> {
+    diesel::sql_query(format!(
+        "SELECT result.rowid AS cursor, result.liq_id FROM liquidation_results AS result
+         LEFT JOIN liquidation_holding_scope AS scope USING (liq_id)
+         LEFT JOIN liquidation_intents AS intent ON intent.liquidation_id = result.liq_id
+         WHERE result.rowid > ? AND result.status != ? AND scope.liq_id IS NULL
+         AND (? IS NULL OR result.liq_id = ?)
+         AND result.meta_json NOT IN ('', '{{}}')
+         AND ({LOCAL_HOLDING_POOL}) IS NULL AND ({INTAKE_HOLDING_POOL}) IS NULL
+         ORDER BY result.rowid LIMIT 1"
+    ))
+    .bind::<BigInt, _>(cursor)
+    .bind::<Integer, _>(ResultStatus::Succeeded as i32)
+    .bind::<Nullable<Text>, _>(id)
+    .bind::<Nullable<Text>, _>(id)
+    .get_result::<UnscopedHolding>(conn)
+    .optional()
+    .map_err(Into::into)
+}
+
 impl SqliteWalStore {
     /// Returns one unreadable row without saved scope so recovery can advance before querying Lending.
     pub(crate) fn unscoped_holding_after(&self, cursor: i64) -> Result<Option<UnscopedHolding>> {
-        diesel::sql_query(format!(
-            "SELECT result.rowid AS cursor, result.liq_id FROM liquidation_results AS result
-             LEFT JOIN liquidation_holding_scope AS scope USING (liq_id)
-             LEFT JOIN liquidation_intents AS intent ON intent.liquidation_id = result.liq_id
-             WHERE result.rowid > ? AND result.status != ? AND scope.liq_id IS NULL
-             AND result.meta_json NOT IN ('', '{{}}')
-             AND ({LOCAL_HOLDING_POOL}) IS NULL AND ({INTAKE_HOLDING_POOL}) IS NULL
-             ORDER BY result.rowid LIMIT 1"
-        ))
-        .bind::<BigInt, _>(cursor)
-        .bind::<Integer, _>(ResultStatus::Succeeded as i32)
-        .get_result::<UnscopedHolding>(&mut self.get_conn()?)
-        .optional()
-        .map_err(Into::into)
+        let mut conn = self.get_conn()?;
+        find_unscoped_holding(&mut conn, cursor, None)
+    }
+
+    /// Records operator-verified scope and evidence for a row that still lacks attribution.
+    pub(crate) fn reconcile_holding_scope(&self, id: &str, scope: HoldingScope, evidence: &str) -> Result<()> {
+        use diesel::Connection;
+
+        self.ensure_writable()?;
+        anyhow::ensure!(!evidence.trim().is_empty(), "holding scope requires Lending evidence");
+        self.get_conn()?.immediate_transaction(|conn| {
+            anyhow::ensure!(
+                find_unscoped_holding(conn, 0, Some(id))?.is_some(),
+                "liquidation has no unscoped holding"
+            );
+            record_holding_scope(conn, id, scope)?;
+            diesel::sql_query(
+                "INSERT INTO liquidation_holding_scope_evidence (liq_id, evidence, recorded_at) VALUES (?, ?, ?)",
+            )
+            .bind::<Text, _>(id)
+            .bind::<Text, _>(evidence)
+            .bind::<BigInt, _>(crate::utils::now_ts())
+            .execute(conn)?;
+            Ok(())
+        })
     }
 
     pub(crate) fn record_holding_scope(&self, id: &str, scope: HoldingScope) -> Result<()> {

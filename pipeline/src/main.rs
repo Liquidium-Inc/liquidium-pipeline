@@ -234,6 +234,19 @@ enum Commands {
         action: Option<SupplyReconcileAction>,
     },
 
+    /// Records verified share-payout scope for an unreadable historical liquidation.
+    SupplyHoldingReconcile {
+        id: u128,
+        /// Existing execution journal containing the liquidation.
+        #[arg(long)]
+        db_path: PathBuf,
+        /// Reference to the evidence used to verify the payout.
+        #[arg(long)]
+        evidence: String,
+        #[command(subcommand)]
+        action: SupplyHoldingAction,
+    },
+
     // Account management commands
     Account {
         #[command(subcommand)]
@@ -251,6 +264,17 @@ enum SupplyReconcileAction {
     Absent,
     /// Records the refund receipt for a deposit awaiting credit.
     Refunded { receipt: String },
+}
+
+#[derive(Subcommand)]
+enum SupplyHoldingAction {
+    /// Records a share payout to this pool and profile.
+    Shares {
+        pool: candid::Principal,
+        profile: candid::Principal,
+    },
+    /// Records a liquidation that credited no supply shares.
+    NoShares,
 }
 
 #[derive(Subcommand)]
@@ -523,6 +547,36 @@ async fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("Reconcile failed: {}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::SupplyHoldingReconcile {
+            id,
+            db_path,
+            evidence,
+            action,
+        } => {
+            use persistance::{sqlite::SqliteWalStore, supply_records::HoldingScope};
+
+            let scope = match action {
+                SupplyHoldingAction::Shares { pool, profile } => HoldingScope::Shares { pool, profile },
+                SupplyHoldingAction::NoShares => HoldingScope::NoShares,
+            };
+            let result = (|| {
+                anyhow::ensure!(db_path.is_file(), "execution journal does not exist");
+                let path = db_path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid journal path"))?;
+                SqliteWalStore::new(path)?.reconcile_holding_scope(&id.to_string(), scope, &evidence)
+            })();
+            match result {
+                Ok(()) => {
+                    println!("Reconciled holding scope for liquidation {id}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Holding scope reconciliation failed: {error:#}");
                     ExitCode::FAILURE
                 }
             }
