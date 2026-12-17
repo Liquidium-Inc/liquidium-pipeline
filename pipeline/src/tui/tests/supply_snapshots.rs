@@ -62,6 +62,29 @@ fn address_app() -> App {
 }
 
 #[test]
+fn short_terminal_can_scroll_to_the_complete_pool_address() {
+    let mut app = address_app();
+    app.tab = Tab::Balances;
+    let SupplyDepositAddress::Available(account) = &app.supplies.as_ref().unwrap().positions[0].deposit_address else {
+        panic!("missing account")
+    };
+    let address = account.to_string();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    let mut found = false;
+    for offset in 0..32 {
+        app.address_scroll.set(offset);
+        terminal.draw(|frame| crate::tui::views::draw_ui(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("PgUp/PgDn"));
+        let compact: String = text.chars().filter(|c| !c.is_whitespace() && *c != '│').collect();
+        found |= compact.contains(&address);
+    }
+    assert!(found);
+    assert!(app.address_scroll.get() < 31);
+}
+
+#[test]
 fn short_assets_table_scrolls_to_the_selected_balance() {
     let mut app = address_app();
     app.balances.as_mut().unwrap().rows = (1..=24)

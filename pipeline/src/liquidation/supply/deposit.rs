@@ -48,6 +48,7 @@ pub(crate) async fn send_deposit_funding(
     }
     match attempt.send(sender, prepared).await {
         SendOutcome::Landed { receipt } => {
+            operation.restart_review();
             operation.phase = SupplyPhase::Crediting {
                 profile,
                 transfer: receipt,
@@ -92,6 +93,20 @@ pub(super) fn resupply_transfer_amount(
 }
 
 impl SupplyOperations {
+    /// Reads the pool again before the first refill send because a freeze can follow preparation.
+    async fn refill_pool(&self, pool: Principal) -> Result<Pool, String> {
+        let state: Option<Pool> = self
+            .ctx
+            .agent
+            .call_query(
+                &self.ctx.config.lending_canister,
+                "get_pool",
+                Encode!(&pool).map_err(|error| error.to_string())?,
+            )
+            .await?;
+        state.ok_or_else(|| "resupply pool is unavailable".into())
+    }
+
     /// Builds a fixed transfer intent for the worker to save before funding.
     pub(super) async fn prepare_deposit(
         &self,
@@ -131,17 +146,10 @@ impl SupplyOperations {
         // Leaves the sending fee in the source wallet when depositing all available funds.
         let available = crate::utils::nat_saturating_sub(&spendable, &fee);
         let amount = if let Some(resupply) = &operation.resupply {
-            let pool_state: Option<Pool> = self
-                .ctx
-                .agent
-                .call_query(
-                    &self.ctx.config.lending_canister,
-                    "get_pool",
-                    Encode!(&pool).map_err(|error| error.to_string())?,
-                )
-                .await?;
-            let pool_state =
-                pool_state.ok_or_else(|| PreparationError::Pending("resupply pool is unavailable".into()))?;
+            let pool_state = self.refill_pool(pool).await?;
+            if pool_state.frozen {
+                return Err(PreparationError::Frozen);
+            }
             let Some(amount) = resupply_transfer_amount(
                 &resupply.proceeds.received,
                 &fee,
@@ -242,6 +250,15 @@ impl SupplyOperations {
         .map_err(|e| e.to_string())?;
         let subaccount = self.deposit_subaccount(profile, pool).await?;
         let sender = self.sender(source, &operation.request.id).await?;
+=======
+        let sender = self.sender(source).await?;
+        if operation.resupply.is_some()
+            && operation.funding_attempt == LedgerTransferAttempt::First
+            && self.refill_pool(pool).await?.frozen
+        {
+            return Self::finish_preparation(operation, Err(PreparationError::Frozen));
+        }
+>>>>>>> feat/independent-collateral
         send_deposit_funding(&self.wal, operation, &sender, subaccount).await
     }
 

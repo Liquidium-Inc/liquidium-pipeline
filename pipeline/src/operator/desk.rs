@@ -257,11 +257,15 @@ impl MultiVenueFinalizer {
                     after_index,
                     reason: reason.clone(),
                 });
-                row.status = if holding.remaining() == 0u8 && holding.arrived == 0u8 {
-                    ResultStatus::Unresumable
+                let rest = holding.remaining();
+                let fee = wrapper.receipt.request.collateral_asset.fee();
+                if holding.arrived == 0u8 && rest <= crate::stages::share_withdraw_watcher::withdrawal_threshold(fee) {
+                    holding.written_off += rest;
+                    row.status = ResultStatus::Unresumable;
                 } else {
-                    ResultStatus::HeldAsShares
-                };
+                    holding.next_try_at = 0;
+                    row.status = ResultStatus::HeldAsShares;
+                }
                 "payout closed without credit"
             }
             Some(holding) => {

@@ -51,9 +51,17 @@ impl SupplyOperations {
         result: Result<(), PreparationError>,
     ) -> Result<(), String> {
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if matches!(operation.phase, SupplyPhase::Funding { .. }) {
+                    operation.restart_review();
+                }
+                Ok(())
+            }
             Err(PreparationError::Frozen) => {
                 if operation.resupply.is_some() {
+                    operation.phase = SupplyPhase::Queued;
+                    operation.resupply_wallet_debit = None;
+                    operation.restart_review();
                     operation.note = Some("waiting for the pool to unfreeze before refilling".into());
                 } else {
                     operation.phase = SupplyPhase::Rejected {
