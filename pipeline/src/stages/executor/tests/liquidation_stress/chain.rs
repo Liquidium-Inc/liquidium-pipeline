@@ -21,6 +21,7 @@ pub(super) enum Outcome {
     Paid,
     Refused,
     LostReply,
+    FailedCollateral,
 }
 
 pub(super) struct Call {
@@ -114,6 +115,10 @@ impl Chain {
                 result.amounts.collateral_received_as_shares_native = Some(credit.into());
             } else {
                 result.amounts.collateral_received = credit.into();
+                if outcome == Outcome::FailedCollateral {
+                    result.collateral_tx.status = TransferStatus::Failed("delivery delayed".into());
+                    result.status = LiquidationStatus::CollateralTransferFailed("delivery delayed".into());
+                }
             }
             if call.mode.supply() {
                 let funded = SupplyFundedLiquidationResult {

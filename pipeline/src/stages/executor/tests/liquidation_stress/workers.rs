@@ -12,7 +12,9 @@ use liquidium_pipeline_connectors::{
     backend::ledger_history_backend::{AccountEntry, LedgerParty, LedgerTransfer},
     outbound::IcpSend,
 };
-use liquidium_pipeline_core::{account::model::ChainAccount, outbound::PreparedSend};
+use liquidium_pipeline_core::{
+    account::model::ChainAccount, outbound::PreparedSend, tokens::chain_token_amount::ChainTokenAmount,
+};
 use std::sync::atomic::AtomicUsize;
 
 fn prepared(id: u64, amount: u64) -> PreparedSend {
@@ -209,6 +211,56 @@ async fn manual_deposit_withdrawal_and_main_send_compete_with_live_liquidations(
 }
 
 #[tokio::test]
+async fn failed_collateral_does_not_freeze_later_wallet_or_supply_repayments() {
+    let mut fixture = Fixture::new();
+    let owner = fixture.chain.owner();
+    let mut requests = Vec::new();
+    for id in 0..24 {
+        let mut req = request(id, Mode::SupplyTokens, 0, 1, CREDIT);
+        req.swap_args.as_mut().unwrap().receive_address = Some(owner.to_text());
+        requests.push(req);
+    }
+    let mut direct = request(24, Mode::SupplyTokens, 0, 0, CREDIT);
+    direct.liquidation.receiver_address = owner;
+    requests.push(direct);
+    fixture
+        .batch(&requests, |calls| {
+            assert_eq!(calls.len(), requests.len());
+            for call in calls {
+                fixture.chain.complete(call, Outcome::FailedCollateral);
+            }
+        })
+        .await;
+    fixture.reopen();
+    assert_eq!(
+        fixture
+            .wal
+            .list_by_status(ResultStatus::WaitingCollateral, 26)
+            .await
+            .unwrap()
+            .len(),
+        25
+    );
+    assert_eq!(fixture.main(0).available(), START - CREDIT);
+    assert_eq!(fixture.supply(0), START - 25 * CREDIT);
+    fixture
+        .accepted(
+            vec![
+                request(25, Mode::WalletTokens, 0, 1, CREDIT),
+                request(26, Mode::SupplyTokens, 0, 1, CREDIT),
+                request(27, Mode::WalletShares, 0, 2, CREDIT),
+                request(28, Mode::SupplyShares, 0, 2, CREDIT),
+            ],
+            4,
+        )
+        .await;
+    assert_eq!(fixture.chain.payments(), 29);
+    assert_eq!(fixture.main(0).available(), START - CREDIT - 2 * (CREDIT + FEE));
+    assert_eq!(fixture.supply(0), START - 27 * CREDIT);
+    assert!(fixture.wal.pending_debts().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn delayed_equal_payouts_settle_manual_and_watcher_withdrawals_exactly_once() {
     let mut fixture = Fixture::new();
     let count = 20;
@@ -302,7 +354,20 @@ async fn delayed_equal_payouts_settle_manual_and_watcher_withdrawals_exactly_onc
             .active()
     );
     assert!(settle(false));
+    let reload = || fixture.wal.supply_operation(&manual.request.id).unwrap().unwrap();
+    let paid = reload();
+    assert!(matches!(&paid.phase, SupplyPhase::Completed { receipt } if receipt == "100"));
+    assert_eq!(
+        paid.withdrawal_payout.as_ref().map(|p| p.outflow_id.as_str()),
+        Some(manual.request.id.as_str())
+    );
+    let net = ChainTokenAmount::from_raw(token(0), (CREDIT - FEE - 1).into());
+    assert_eq!(paid.note.as_deref(), Some(net.formatted().as_str()));
     assert!(!settle(false));
+    assert_eq!(
+        serde_json::to_value(reload()).unwrap(),
+        serde_json::to_value(paid).unwrap()
+    );
     resumed.tick().await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), count);
     assert!(fixture.wal.active_supply_operations().unwrap().is_empty());
