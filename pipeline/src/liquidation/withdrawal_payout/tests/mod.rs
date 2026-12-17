@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use liquidium_pipeline_connectors::{
-    backend::ledger_history_backend::MockLedgerHistoryBackend, pipeline_agent::MockPipelineAgent,
+    backend::ledger_history_backend::{AccountEntry, MockLedgerHistoryBackend, OtherMovement},
+    pipeline_agent::MockPipelineAgent,
 };
 
 use super::*;
@@ -51,6 +52,14 @@ fn history(
         })
     });
     history
+}
+
+fn entry(tx: LedgerTransfer) -> AccountEntry {
+    AccountEntry {
+        index: tx.index,
+        transfer: Some((tx, Some(Nat::from(2u8)))),
+        other: None,
+    }
 }
 
 #[tokio::test]
@@ -167,14 +176,9 @@ async fn an_icp_payout_requires_the_correct_block_window_sender_and_memo() {
 
 #[test]
 fn sweep_carries_dust_and_excludes_a_credit_after_the_snapshot() {
-    use liquidium_pipeline_connectors::backend::ledger_history_backend::AccountEntry;
     let q = query("withdraw_1");
     let source = sweep::source(q.pool, q.destination);
     let payout = transfer(15, source, q.destination.into(), 100, None);
-    let entry = |tx: LedgerTransfer| AccountEntry {
-        index: tx.index,
-        transfer: Some((tx, Some(Nat::from(2u8)))),
-    };
     let mut history = vec![
         entry(payout.clone()),
         entry(transfer(14, q.pool.into(), source, 80, Some("later"))),
@@ -187,4 +191,35 @@ fn sweep_carries_dust_and_excludes_a_credit_after_the_snapshot() {
     assert_eq!(parts[1].net, 99u8);
     history.pop();
     assert!(sweep::prove(q.pool, q.destination, &payout, history).is_none());
+}
+
+#[test]
+fn foreign_credits_pay_their_fee_without_claiming_an_outflow() {
+    let q = query("withdraw_1");
+    let source = sweep::source(q.pool, q.destination);
+    let payout = transfer(15, source, q.destination.into(), 100, None);
+    let mut mint = entry(transfer(10, q.pool.into(), source, 4, None));
+    mint.transfer = None;
+    mint.other = Some(OtherMovement::Credit(LedgerParty::Account(source), 4u8.into()));
+    let mut approval = mint.clone();
+    approval.index = 11;
+    approval.other = Some(OtherMovement::Debit(LedgerParty::Account(source), Some(1u8.into())));
+    let history = vec![
+        entry(payout.clone()),
+        entry(transfer(14, q.pool.into(), source, 101, Some("withdraw_1"))),
+        entry(transfer(
+            13,
+            Principal::anonymous().into(),
+            source,
+            1,
+            Some("withdraw_1"),
+        )),
+        entry(transfer(12, source, q.destination.into(), 1, None)),
+        approval,
+        mint,
+    ];
+    let parts = sweep::prove(q.pool, q.destination, &payout, history).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].input.index, 14);
+    assert_eq!(parts[0].net, 99u8);
 }
