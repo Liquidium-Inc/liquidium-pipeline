@@ -1,10 +1,12 @@
 //! Calculates spendable Main funds from a fresh ledger read and outstanding journal entries.
 use std::sync::Arc;
-use anyhow::{Result, ensure};
-use candid::{CandidType, Encode, Nat, Principal};
-use serde::Deserialize;
+use anyhow::{Context, Result, ensure};
+use candid::{Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::{backend::ledger_history_backend::IndexLedgerHistory, pipeline_agent::PipelineAgent};
+use liquidium_pipeline_connectors::{
+    backend::ledger_history_backend::{IndexLedgerHistory, LedgerHistoryBackend},
+    pipeline_agent::PipelineAgent,
+};
 use crate::{
     liquidation::ledger_party_utils::is_default_account,
     persistance::{
@@ -113,69 +115,22 @@ async fn unmatched_credits<A: PipelineAgent>(
     ledger: Principal,
     start: i64,
 ) -> Result<Nat> {
-    #[derive(CandidType, Deserialize)]
-    struct Tip {
-        log_length: Nat,
-    }
-    #[derive(CandidType)]
-    struct Range {
-        start: Nat,
-        length: Nat,
-    }
-    #[derive(CandidType, Deserialize)]
-    struct IndexStatus {
-        num_blocks_synced: Nat,
-    }
     let history = IndexLedgerHistory::new(agent.clone());
-    let index = history.index_of(ledger).await.map_err(anyhow::Error::msg)?;
-    let ranges = vec![Range {
-        start: Nat::default(),
-        length: Nat::default(),
-    }];
-    let tip: Tip = agent
-        .call_update(&ledger, "icrc3_get_blocks", Encode!(&ranges)?)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let status: IndexStatus = agent
-        .call_query(&index, "status", Encode!()?)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    ensure!(
-        status.num_blocks_synced >= tip.log_length,
-        MainWalletHold::Unverified(ledger)
-    );
     let since = (start.saturating_sub(120).max(0) as u64).saturating_mul(1_000_000_000);
-    let mut before = None;
     let mut pending = Nat::default();
-    for _ in 0..10 {
-        let page = history
-            .evidence_page(ledger, owner.into(), before, 100)
-            .await
-            .map_err(anyhow::Error::msg)?;
-        if page.is_empty() {
-            return Ok(pending);
-        }
-        for entry in page {
-            ensure!(
-                before.is_none_or(|cursor| entry.index < cursor),
-                MainWalletHold::Unverified(ledger)
-            );
-            before = Some(entry.index);
-            if entry.debit_only {
-                continue;
-            }
-            let (tx, _) = entry.transfer.ok_or(MainWalletHold::Unverified(ledger))?;
-            if tx.timestamp_nanos.ok_or(MainWalletHold::Unverified(ledger))? < since {
-                return Ok(pending);
-            }
-            if is_default_account(&tx.to, owner)
-                && !is_default_account(&tx.from, owner)
-                && !(tx.memo.as_deref() == Some(b"liquidium-topup")
-                    && store.verified_topup(ledger, tx.index, &tx.amount)?)
-            {
-                pending += tx.amount;
-            }
+    let transfers = history
+        .verified_transfers_since(ledger, owner.into(), since)
+        .await
+        .map_err(anyhow::Error::msg)
+        .context(MainWalletHold::Unverified(ledger))?;
+    for tx in transfers {
+        if is_default_account(&tx.to, owner)
+            && !is_default_account(&tx.from, owner)
+            && !(tx.memo.as_deref() == Some(b"liquidium-topup")
+                && store.verified_topup(ledger, tx.index, &tx.amount)?)
+        {
+            pending += tx.amount;
         }
     }
-    Err(MainWalletHold::Unverified(ledger).into())
+    Ok(pending)
 }

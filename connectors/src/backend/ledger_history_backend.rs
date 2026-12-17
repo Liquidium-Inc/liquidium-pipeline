@@ -52,6 +52,14 @@ pub trait LedgerHistoryBackend: Send + Sync {
         account: Account,
         max_results: u64,
     ) -> Result<Vec<LedgerTransfer>, String>;
+    /// Returns all transfers since the cutoff or fails if the index cannot prove coverage.
+    async fn verified_transfers_since(
+        &self,
+        ledger: Principal,
+        account: Account,
+        since_nanos: u64,
+    ) -> Result<Vec<LedgerTransfer>, String>;
+
     /// Returns the index of the newest transaction of `account`, of any kind, or 0 when it has none.
     async fn newest_index(&self, ledger: Principal, account: Account) -> Result<u64, String>;
 }
@@ -83,6 +91,28 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         Ok(index)
     }
 
+    /// Checks that the account index covers the ledger tip observed after a balance read.
+    async fn ensure_synced(&self, ledger: Principal) -> Result<(), String> {
+        #[derive(CandidType)]
+        struct Range {
+            start: Nat,
+            length: Nat,
+        }
+        let index = self.index_of(ledger).await?;
+        let ranges = vec![Range {
+            start: Nat::default(),
+            length: Nat::default(),
+        }];
+        let args = Encode!(&ranges).map_err(|error| error.to_string())?;
+        let tip: LedgerTip = self.agent.call_update(&ledger, "icrc3_get_blocks", args).await?;
+        let args = Encode!().map_err(|error| error.to_string())?;
+        let status: IndexStatus = self.agent.call_query(&index, "status", args).await?;
+        if status.num_blocks_synced < tip.log_length {
+            return Err(format!("index has not caught up with ledger {ledger}"));
+        }
+        Ok(())
+    }
+
     async fn icp_transactions(
         &self,
         account: Account,
@@ -102,6 +132,16 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             .map_err(|error| format!("ICP index did not list {account}: {}", error.message))?
             .transactions)
     }
+}
+
+#[derive(CandidType, Deserialize)]
+struct LedgerTip {
+    log_length: Nat,
+}
+
+#[derive(CandidType, Deserialize)]
+struct IndexStatus {
+    num_blocks_synced: Nat,
 }
 
 fn is_icp_ledger(ledger: Principal) -> bool {
@@ -291,6 +331,44 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
         self.transfers_before(ledger, account, None, max_results).await
     }
 
+    async fn verified_transfers_since(
+        &self,
+        ledger: Principal,
+        account: Account,
+        since_nanos: u64,
+    ) -> Result<Vec<LedgerTransfer>, String> {
+        self.ensure_synced(ledger).await?;
+        let mut transfers = Vec::new();
+        let mut before = None;
+        let mut previous_time = u64::MAX;
+        for _ in 0..10 {
+            let page = self.evidence_page(ledger, account, before, 100).await?;
+            if page.is_empty() {
+                return Ok(transfers);
+            }
+            for entry in page {
+                if before.is_some_and(|cursor| entry.index >= cursor) {
+                    return Err("account history did not advance".into());
+                }
+                before = Some(entry.index);
+                if entry.debit_only {
+                    continue;
+                }
+                let (transfer, _) = entry.transfer.ok_or("unidentified account movement")?;
+                let at = transfer.timestamp_nanos.ok_or("missing transfer time")?;
+                if at == 0 || at > previous_time {
+                    return Err("account history is out of order".into());
+                }
+                if at < since_nanos {
+                    return Ok(transfers);
+                }
+                previous_time = at;
+                transfers.push(transfer);
+            }
+        }
+        Err("account history exceeds the verification window".into())
+    }
+
     async fn newest_index(&self, ledger: Principal, account: Account) -> Result<u64, String> {
         if is_icp_ledger(ledger) {
             let transactions = self.icp_transactions(account, None, 1).await?;
@@ -301,3 +379,7 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
         Ok(transactions.iter().map(|(id, _)| *id).max().unwrap_or(0))
     }
 }
+
+#[cfg(test)]
+#[path = "tests/ledger_history.rs"]
+mod tests;
