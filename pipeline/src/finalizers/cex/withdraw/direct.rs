@@ -232,7 +232,7 @@ where
                 let waited = waited_secs(&mut state.withdraw.withdraw_accepted_at_ts);
                 if waited > WITHDRAW_DELIVERY_TIMEOUT_SECS {
                     return Err(format!(
-                        "cex withdrawal missing delivery or fee evidence after {waited}s for liq_id {} withdraw_id={withdraw_id} status={:?}",
+                        "cex withdrawal not delivered or fee unconfirmed after {waited}s for liq_id {} withdraw_id={withdraw_id} status={:?}",
                         state.liq_id, snapshot.status
                     ));
                 }
