@@ -30,10 +30,8 @@ mod withdraw_call;
 #[path = "withdraw_rules.rs"]
 mod withdraw_rules;
 
-/// The number of held rows that one tick reads. The next ticks take a larger backlog, oldest first.
+/// Limits the rows visited before the next tick resumes in ID order.
 const HELD_ROWS_PER_TICK: usize = 500;
-/// The number of operator rows that one tick reads, to find parked share rows.
-const PARKED_ROWS_PER_TICK: usize = 2_000;
 /// One tick starts no new row after this time. It is half of the worker's limit for the step.
 const TICK_BUDGET: Duration = Duration::from_secs(60);
 /// The step sends no withdraw below this many ledger fees. The pool cannot pay an amount that is not more than its fee.
@@ -59,6 +57,7 @@ pub struct ShareWithdrawWatcher<D: WalStore> {
     liquidator: Principal,
     watchdog: Arc<dyn Watchdog>,
     announced: Mutex<HashSet<String>>,
+    after_id: Mutex<Option<String>>,
     totals_logged_at: Mutex<i64>,
 }
 
@@ -67,17 +66,6 @@ struct HeldRow {
     row: LiqResultRecord,
     wrapper: LiqMetaWrapper,
     holding: ShareHolding,
-}
-
-/// The pools of one tick: the rows with shares left in each pool, and the pools with an open withdraw.
-struct PoolSlots {
-    /// Protects older withdrawals that have no isolated share claim.
-    busy: HashSet<Principal>,
-}
-
-/// The share state of the rows that wait for an operator.
-struct ParkedHoldings {
-    holdings: Vec<ShareHolding>,
 }
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
@@ -90,6 +78,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             liquidator,
             watchdog: noop_watchdog(),
             announced: Mutex::new(HashSet::new()),
+            after_id: Mutex::new(None),
             totals_logged_at: Mutex::new(0),
         }
     }
@@ -104,32 +93,42 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         self
     }
 
-    /// Moves every held row one step: checks an open payout, or starts a withdraw when the pool has liquidity.
+    /// Resumes after the last attempted row, including when a worker timeout interrupted the tick.
     pub async fn tick(&self) -> Result<(), String> {
         let started = Instant::now();
-        let rows = self
-            .wal
-            .list_by_status(ResultStatus::HeldAsShares, HELD_ROWS_PER_TICK)
-            .await
-            .map_err(|error| error.to_string())?;
+        let after = self.after_id.lock().expect("share cursor").clone();
+        let mut rows = self.held_page(after.clone()).await?;
+        if rows.is_empty() && after.is_some() {
+            rows = self.held_page(None).await?;
+        }
+        let full = rows.len() == HELD_ROWS_PER_TICK;
+        let last = rows.last().map(|row| row.id.clone());
         if rows.is_empty() {
+            *self.after_id.lock().expect("share cursor") = None;
             return Ok(());
         }
         let held = self.decode_held(rows).await;
         self.log_totals(&held);
-        let mut pools = self.pool_slots(&held).await?;
-
+        let mut busy = self.wal.guarded_share_pools().await.map_err(|e| e.to_string())?;
         for mut entry in held {
-            // The worker stops this step at its time limit. Thus the step stops between rows, and not during a withdraw call.
             if started.elapsed() > TICK_BUDGET {
-                break;
+                return Ok(());
             }
+            *self.after_id.lock().expect("share cursor") = Some(entry.row.id.clone());
             self.announce(&entry).await;
-            if let Err(error) = self.step(&mut entry, &mut pools).await {
+            if let Err(error) = self.step(&mut entry, &mut busy).await {
                 warn!(liq_id = %entry.row.id, "[shares] step failed: {error}");
             }
         }
+        *self.after_id.lock().expect("share cursor") = if full { last } else { None };
         Ok(())
+    }
+
+    async fn held_page(&self, after: Option<String>) -> Result<Vec<LiqResultRecord>, String> {
+        self.wal
+            .list_by_status_after(ResultStatus::HeldAsShares, after, HELD_ROWS_PER_TICK)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Returns the held rows with their decoded state. A row without a readable share state goes to an operator.
@@ -148,29 +147,15 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         held
     }
 
-    /// Returns the pool slots of this tick, from the held rows and the parked rows.
-    async fn pool_slots(&self, held: &[HeldRow]) -> Result<PoolSlots, String> {
-        let parked = self.parked_holdings().await?;
-        // Reserves the position only until Lending settles the debit.
-        let mut busy: HashSet<Principal> = parked
-            .holdings
-            .iter()
-            .filter(|holding| holding.needs_pool_guard())
-            .map(|holding| holding.pool)
-            .collect();
-        busy.extend(
-            held.iter()
-                .filter(|entry| entry.holding.needs_pool_guard())
-                .map(|entry| entry.holding.pool),
-        );
-        Ok(PoolSlots {
-            busy,
-        })
+    /// Skips a busy pool so the watcher can reach other positions.
+    async fn try_lock_pool(pool: Principal) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        tokio::time::timeout(Duration::from_secs(1), crate::liquidation::supply_lock::acquire(pool))
+            .await
+            .ok()
     }
 
-    /// Moves one held row one step, by the state of its open withdraw.
-    /// A row without an open withdraw starts one only when no other row of its pool has one.
-    async fn step(&self, entry: &mut HeldRow, pools: &mut PoolSlots) -> Result<(), String> {
+    /// Advances a payout or starts a withdrawal when no unbounded debit can consume its shares.
+    async fn step(&self, entry: &mut HeldRow, busy: &mut HashSet<Principal>) -> Result<(), String> {
         let pool = entry.holding.pool;
         match entry.holding.open.clone() {
             Some(OpenWithdraw::Accepted {
@@ -179,7 +164,9 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 after_index,
                 at,
             }) => {
-                let _guard = crate::liquidation::supply_lock::acquire(pool).await;
+                let Some(_guard) = Self::try_lock_pool(pool).await else {
+                    return Ok(());
+                };
                 let current = self
                     .wal
                     .get_result(&entry.row.id)
@@ -200,9 +187,11 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             None if entry.holding.arrived != 0u8 && entry.holding.remaining() <= Self::min_withdraw(entry) => {
                 self.release(entry).await
             }
-            None if pools.busy.contains(&pool) => Ok(()),
+            None if busy.contains(&pool) => Ok(()),
             None => {
-                let _guard = crate::liquidation::supply_lock::acquire(pool).await;
+                let Some(_guard) = Self::try_lock_pool(pool).await else {
+                    return Ok(());
+                };
                 if self.payouts.is_none()
                     && entry.holding.earmarked_shares.is_none()
                     && self
@@ -217,30 +206,11 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 // Only a row whose withdraw started takes the pool.
                 // A row that waits leaves the pool to the next row.
                 if entry.holding.needs_pool_guard() {
-                    pools.busy.insert(pool);
+                    busy.insert(pool);
                 }
                 started
             }
         }
-    }
-
-    /// Returns the share state of every row that waits for an operator.
-    async fn parked_holdings(&self) -> Result<ParkedHoldings, String> {
-        let parked = self
-            .wal
-            .list_by_status(ResultStatus::OperatorRequired, PARKED_ROWS_PER_TICK)
-            .await
-            .map_err(|error| error.to_string())?;
-        let page_is_full = parked.len() >= PARKED_ROWS_PER_TICK;
-        if page_is_full {
-            warn!("[shares] more than {PARKED_ROWS_PER_TICK} operator rows; a parked share row may be missed");
-        }
-        let holdings = parked
-            .iter()
-            .filter_map(|row| decode_receipt_wrapper(row).ok().flatten())
-            .filter_map(|wrapper| wrapper.share_holding)
-            .collect();
-        Ok(ParkedHoldings { holdings })
     }
 }
 

@@ -181,6 +181,10 @@ pub struct LiqResultRecord {
 pub trait WalStore: Send + Sync {
     /// Returns true while an unresolved supply-funded liquidation can change the pool's shares.
     async fn pending_supply_share_change(&self, pool: candid::Principal) -> Result<bool>;
+    /// Returns pools with an unbounded withdrawal on any page of held or parked rows.
+    async fn guarded_share_pools(&self) -> Result<std::collections::HashSet<candid::Principal>> {
+        anyhow::bail!("share withdrawal guards are unavailable in this store")
+    }
 
     async fn upsert_result(&self, row: LiqResultRecord) -> Result<()>;
     async fn get_result(&self, liq_id: &str) -> Result<Option<LiqResultRecord>>;

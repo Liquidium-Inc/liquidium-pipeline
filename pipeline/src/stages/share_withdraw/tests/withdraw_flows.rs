@@ -537,3 +537,32 @@ async fn a_queued_deposit_allows_the_automatic_withdrawal() {
     fixture.tick(positions).await;
     assert!(fixture.holding("7").await.open.is_some());
 }
+
+#[tokio::test]
+async fn waiting_rows_do_not_starve_the_next_page_or_hide_an_unbounded_withdrawal() {
+    let mut rows = Vec::new();
+    for index in 0..HELD_ROWS_PER_TICK {
+        let mut row = held_record(&(1000 + index).to_string(), SEIZED, 100, true);
+        let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+        wrapper.share_holding.as_mut().unwrap().next_try_at = now_ts() + 3_600;
+        encode_meta(&mut row, &wrapper).unwrap();
+        rows.push(row);
+    }
+    rows.push(held_record("7", SEIZED, 200, true));
+    let fixture = Fixture::with_rows(rows).await;
+    let mut positions = liquid_pool(1_000_000, SEIZED);
+    accept(&mut positions, SEIZED, SEIZED, "last");
+    let watcher = ShareWithdrawWatcher::new(fixture.wal.clone(), Arc::new(positions), trader(), liquidator());
+    watcher.tick().await.unwrap();
+    assert!(fixture.holding("7").await.open.is_none());
+    watcher.tick().await.unwrap();
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Accepted { .. })
+    ));
+
+    with_submitting_withdraw(&fixture, Some((now_ts() + 120) as u64), now_ts()).await;
+    fixture.make_due("1000").await;
+    watcher.tick().await.unwrap();
+    assert!(fixture.holding("1000").await.open.is_none());
+}

@@ -188,6 +188,21 @@ impl WalStore for SqliteWalStore {
         SqliteWalStore::pending_supply_share_change(self, pool)
     }
 
+    async fn guarded_share_pools(&self) -> Result<std::collections::HashSet<candid::Principal>> {
+        let rows = tbl::table
+            .filter(tbl::status.eq_any([ResultStatus::HeldAsShares as i32, ResultStatus::OperatorRequired as i32]))
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "CASE WHEN json_valid(meta_json) THEN json_type(meta_json, '$.share_holding.open.Submitting') = 'object' END",
+            ))
+            .select(tbl::meta_json)
+            .load::<String>(&mut self.get_conn()?)?;
+        Ok(rows.into_iter()
+            .filter_map(|json| serde_json::from_str::<crate::persistance::LiqMetaWrapper>(&json).ok()?.share_holding)
+            .filter(|holding| holding.needs_pool_guard())
+            .map(|holding| holding.pool)
+            .collect())
+    }
+
     async fn get_pending(&self, limit: usize) -> Result<Vec<LiqResultRecord>> {
         self.ensure_writable()?;
         let mut conn = self.get_conn()?;
