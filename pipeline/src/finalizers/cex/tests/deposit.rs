@@ -832,8 +832,8 @@ async fn mexc_withdraw_is_idempotent_when_already_recorded() {
     let mut backend = MockCexBackend::new();
     let transfers = MockTransferActions::new();
 
-    // No withdraw should be executed if we already have identifiers.
     backend.expect_withdraw().times(0);
+    confirm_saved_withdrawal(&mut backend, "internal-1");
 
     let backend = Arc::new(backend);
     let transfer_service = Arc::new(transfers);
@@ -844,6 +844,10 @@ async fn mexc_withdraw_is_idempotent_when_already_recorded() {
     let mut state = finalizer.prepare("42", &receipt).await.expect("prepare should succeed");
 
     state.step = CexStep::Withdraw;
+    state.withdraw.size_out = Some(ChainTokenAmount::from_formatted(
+        state.withdraw.withdraw_asset.clone(),
+        1.0,
+    ));
     state.withdraw.withdraw_id = Some("internal-1".to_string());
     state.withdraw.withdraw_txid = Some("tx-1".to_string());
 
@@ -851,6 +855,9 @@ async fn mexc_withdraw_is_idempotent_when_already_recorded() {
         .withdraw(&mut state)
         .await
         .expect("withdraw should succeed idempotently");
+    let net = state.withdraw.size_out.clone().unwrap();
+    finalizer.withdraw(&mut state).await.unwrap();
+    assert_eq!(state.withdraw.size_out.as_ref().unwrap().value, net.value);
 
     assert!(matches!(state.step, CexStep::Completed));
 }
