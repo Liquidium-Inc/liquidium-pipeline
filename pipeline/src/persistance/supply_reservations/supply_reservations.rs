@@ -98,6 +98,17 @@ pub(super) fn validate_request(request: &ExecutorRequest, update: &SignedUpdate)
     Ok(key)
 }
 
+/// Returns false only when the dry-run journal predates all supply reservations.
+fn has_supply_journal(conn: &mut SqliteConnection) -> Result<bool> {
+    use diesel::dsl::sql;
+
+    Ok(diesel::select(sql::<Bool>(
+        "EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN
+            ('liquidation_supply_positions', 'liquidation_supply_ingress', 'liquidation_supply_reservations'))",
+    ))
+    .get_result(conn)?)
+}
+
 impl SqliteWalStore {
     /// Returns advisory capacity for strategy sizing and leaves authorization to the intake transaction.
     pub(crate) fn funding_position_snapshot(
@@ -106,6 +117,9 @@ impl SqliteWalStore {
         mut position: SharePosition,
     ) -> Result<SharePosition> {
         self.get_conn()?.transaction(|conn| {
+            if self.is_read_only() && !has_supply_journal(conn)? {
+                return Ok(position);
+            }
             check_unattributed_changes(conn, key)?;
             let ceiling = load_ceiling(conn, key)?;
             let needs_read = ceiling.as_ref().is_none_or(|row| row.needs_reconciliation);

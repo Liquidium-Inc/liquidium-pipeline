@@ -252,6 +252,19 @@ enum Commands {
         action: Option<SupplyReconcileAction>,
     },
 
+    /// Records an operator's verified absence of a wallet liquidation while the daemon is stopped.
+    WalletIntentAbsent {
+        id: String,
+        #[arg(long)]
+        db_path: PathBuf,
+        /// Identifies the complete Lending history checked for this borrower and debt pool.
+        #[arg(long)]
+        lending_evidence: String,
+        /// Identifies the synced Main ledger history checked for the missing offer debit.
+        #[arg(long)]
+        ledger_evidence: String,
+    },
+
     /// Records verified share-payout scope for an unreadable historical liquidation.
     SupplyHoldingReconcile {
         id: u128,
@@ -639,6 +652,35 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Commands::WalletIntentAbsent {
+            id,
+            db_path,
+            lending_evidence,
+            ledger_evidence,
+        } => {
+            let result: anyhow::Result<()> = (|| {
+                anyhow::ensure!(db_path.is_file(), "execution journal does not exist");
+                let Some(_lease) = control_plane::try_acquire_db_lock(&db_path)? else {
+                    anyhow::bail!("stop the daemon before reconciling a wallet intent");
+                };
+                let path = db_path.to_str().ok_or_else(|| anyhow::anyhow!("invalid journal path"))?;
+                persistance::sqlite::SqliteWalStore::new(path)?.record_wallet_absence(
+                    &id,
+                    &lending_evidence,
+                    &ledger_evidence,
+                )
+            })();
+            match result {
+                Ok(()) => {
+                    println!("Recorded verified absence of wallet intent {id}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Wallet intent reconciliation failed: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::SupplyHoldingReconcile {
             id,
             db_path,
@@ -726,10 +768,11 @@ async fn main() -> ExitCode {
             };
             let socket = sock_path.unwrap_or_else(control_plane::default_sock_path);
             let report = async {
-                let ctx = context::init_context_best_effort().await?;
-                let operation = run_supply_command(std::sync::Arc::new(ctx), &socket, command)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let operation = run_supply_command(&socket, command, async {
+                    context::init_context_best_effort().await.map(std::sync::Arc::new)
+                })
+                .await
+                .map_err(|error| error.to_string())?;
                 serde_json::to_string_pretty(&operation)
                     .map_err(|error| format!("could not format the saved supply operation: {error}"))
             }
