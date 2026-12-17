@@ -145,6 +145,19 @@ async fn run_execution_worker(
     // Checks ingress independently of venue settlement because replicas can discard the reply.
     tokio::spawn(poll_interrupted_supply_liquidations(intent_recovery.clone()));
     let mut next_intent_recovery = Instant::now();
+    let fees = exporter.clone();
+    tokio::spawn(async move {
+        loop {
+            let fees = fees.clone();
+            let wal = wal.clone();
+            match tokio::task::spawn_blocking(move || fees.export_refill_fees(&wal)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!("Refill fee export failed: {error:#}"),
+                Err(error) => warn!("Refill fee export task failed: {error}"),
+            }
+            sleep(Duration::from_secs(60)).await;
+        }
+    });
     loop {
         // A recovered row is ready before the steps below run, so they take it in the same cycle.
         if Instant::now() >= next_intent_recovery {

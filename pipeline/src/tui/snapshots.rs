@@ -161,7 +161,7 @@ struct ExecutionCsvRow {
     expected_profit: i128,
     realized_profit: i128,
     #[serde(default)]
-    status: Option<String>,
+    status: Option<crate::stages::export::ExportKind>,
 }
 
 pub(super) fn compute_profits_snapshot(export_path: &str, registry: &TokenRegistry) -> Result<ProfitsSnapshot, String> {
@@ -185,11 +185,6 @@ pub(super) fn compute_profits_snapshot(export_path: &str, registry: &TokenRegist
 
     for rec in rdr.deserialize::<ExecutionCsvRow>() {
         let row = rec.map_err(|e| format!("csv parse failed: {e}"))?;
-        // Only count finalized rows; keep it simple.
-        let status = row.status.unwrap_or_default();
-        if status.is_empty() {
-            // Backward compatibility: older exports might omit status; include them.
-        }
         let Some(sym) = row
             .receive_symbol
             .map(|value| value.trim().to_string())
@@ -198,7 +193,9 @@ pub(super) fn compute_profits_snapshot(export_path: &str, registry: &TokenRegist
             continue;
         };
         let entry = totals.entry(sym).or_insert((0, 0, 0));
-        entry.0 += 1;
+        if row.status != Some(crate::stages::export::ExportKind::ResupplyFee) {
+            entry.0 += 1;
+        }
         entry.1 += row.realized_profit;
         entry.2 += row.expected_profit;
     }
@@ -222,3 +219,7 @@ pub(super) fn compute_profits_snapshot(export_path: &str, registry: &TokenRegist
 
     Ok(ProfitsSnapshot { rows, at: Local::now() })
 }
+
+#[cfg(test)]
+#[path = "tests/profits.rs"]
+mod profit_tests;
