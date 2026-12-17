@@ -117,8 +117,9 @@ async fn prepare(
             Encode!(&Account::from(withdrawal.owner)).map_err(|error| error.to_string())?,
         )
         .await?;
+    let cutoff = crate::persistance::main_wallet::capacity::ledger_cutoff(ctx.agent.as_ref(), withdrawal.ledger).await;
     store
-        .finish_main_read(withdrawal.ledger, revision, &balance, None)
+        .finish_main_read(withdrawal.ledger, revision, &balance, cutoff)
         .map_err(|error| error.to_string())?;
     let intent = OutboundIntent {
         token,

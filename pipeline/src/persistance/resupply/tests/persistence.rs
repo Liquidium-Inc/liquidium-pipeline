@@ -408,3 +408,24 @@ fn operator_resolution_releases_main_and_keeps_the_saved_evidence() {
     next.prepared = None;
     store.begin_main_withdrawal(&next).unwrap();
 }
+
+#[tokio::test]
+async fn a_refill_invalidates_a_balance_read_started_before_its_debit() {
+    let file = NamedTempFile::new().unwrap();
+    let store = store(&file);
+    let (proceeds, mut operation, _) = prepared_resupply(&store).await;
+    let ledger = ledger_of(&proceeds.token).unwrap();
+    let revision = store.begin_main_read("test", proceeds.owner, ledger).unwrap();
+    operation.phase = SupplyPhase::Crediting {
+        profile: proceeds.profile,
+        transfer: "42".into(),
+        subaccount: vec![0; 32],
+    };
+    store.save_supply_operation(&operation).unwrap();
+    assert_eq!(
+        store
+            .finish_main_read(ledger, revision, &100_000u32.into(), None)
+            .unwrap(),
+        0u8
+    );
+}

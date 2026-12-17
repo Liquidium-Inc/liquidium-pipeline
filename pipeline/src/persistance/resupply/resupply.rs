@@ -179,7 +179,7 @@ impl SqliteWalStore {
 }
 
 /// Checks which reservations exist in an older read-only journal.
-fn table_exists(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
+pub(super) fn table_exists(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
     #[derive(QueryableByName)]
     struct Table {
         #[diesel(sql_type = Text)]

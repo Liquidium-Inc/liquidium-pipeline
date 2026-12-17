@@ -133,12 +133,13 @@ pub(in crate::persistance) fn settle(conn: &mut SqliteConnection, id: &str, outc
 
 pub(in crate::persistance) fn deposit(conn: &mut SqliteConnection, op: &SupplyOperation) -> Result<()> {
     let id = &op.request.id;
+    if let Some(refill) = &op.resupply {
+        let ledger = ledger_of(&refill.proceeds.token).map_err(anyhow::Error::msg)?;
+        return changed(conn, ledger);
+    }
     if let Some(ledger) = main_deposit_ledger(op) {
         if claims(conn, ledger)?.iter().any(|claim| claim.id == *id) {
             return Ok(());
-        }
-        if op.resupply.is_some() {
-            return changed(conn, ledger);
         }
         if let Some(amount) = &op.main_debit {
             return reserve(conn, ledger, id, amount, None);
@@ -169,16 +170,42 @@ fn spendable(previous: Nat, observed: &Nat, reserved: &Nat, claimed: &Nat, incom
 }
 
 impl SqliteWalStore {
-    pub(crate) fn reserve_fee(&self, ledger: Principal, id: &str, fee: &Nat) -> Result<()> {
+    pub(crate) fn reserve_fee(&self, ledger: Principal, id: &str, fee: &Nat, update: &SignedUpdate) -> Result<()> {
         self.ensure_writable()?;
         self.get_conn()?
-            .immediate_transaction(|conn| reserve(conn, ledger, id, fee, None))
+            .immediate_transaction(|conn| reserve(conn, ledger, id, fee, Some(update)))
     }
 
     pub(crate) fn finish_fee(&self, id: &str, debited: bool) -> Result<()> {
         self.ensure_writable()?;
         let outcome = if debited { Outcome::Debited } else { Outcome::Refused };
         self.get_conn()?.immediate_transaction(|conn| settle(conn, id, outcome))
+    }
+
+    /// Retires expired approvals as spent before a fresh balance can restore any unused fee.
+    fn expire_approvals(conn: &mut SqliteConnection, ledger: Principal) -> Result<()> {
+        #[derive(QueryableByName)]
+        struct Approval {
+            #[diesel(sql_type = Text)]
+            id: String,
+            #[diesel(sql_type = Text)]
+            ingress: String,
+        }
+        let horizon = now_ts()
+            .saturating_sub(crate::liquidation::supply_service::CLOCK_MARGIN_SECS)
+            .max(0) as u64;
+        let approvals = diesel::sql_query(
+            "SELECT id, ingress FROM main_claims WHERE ledger = ? AND id GLOB 'approval/*' AND ingress IS NOT NULL",
+        )
+        .bind::<Text, _>(ledger.to_text())
+        .load::<Approval>(conn)?;
+        for approval in approvals {
+            let update: SignedUpdate = serde_json::from_str(&approval.ingress)?;
+            if update.ingress_expiry < horizon.saturating_mul(1_000_000_000) {
+                settle(conn, &approval.id, Outcome::Debited)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn begin_main_read(&self, network: &str, owner: Principal, ledger: Principal) -> Result<i64> {
@@ -189,6 +216,7 @@ impl SqliteWalStore {
                 .bind::<Text, _>(owner.to_text())
                 .bind::<Text, _>(network)
                 .execute(conn)?;
+            Self::expire_approvals(conn, ledger)?;
             let row = balance(conn, ledger)?.ok_or(MainWalletHold::Unverified(ledger))?;
             ensure!(
                 row.network == network && row.owner == owner.to_text(),
@@ -268,6 +296,14 @@ impl SqliteWalStore {
 
     pub(crate) fn main_preview(&self, ledger: Principal, owner: Principal, observed: &Nat) -> Result<Nat> {
         let mut conn = self.get_conn()?;
+        if self.is_read_only() && !super::super::resupply::table_exists(&mut conn, "main_capacity")? {
+            drop(conn);
+            return Ok(if self.wallet_funding_is_held(ledger)? {
+                Nat::default()
+            } else {
+                observed.clone()
+            });
+        }
         let saved = balance(&mut conn, ledger)?;
         let Some(row) = saved else {
             if wallet_receipt_pending(&mut conn, ledger)?
@@ -287,7 +323,7 @@ impl SqliteWalStore {
 }
 
 /// Anchors later top-ups beyond every block that could already be in this balance.
-async fn ledger_cutoff<A: PipelineAgent>(agent: &A, ledger: Principal) -> Option<u64> {
+pub(crate) async fn ledger_cutoff<A: PipelineAgent>(agent: &A, ledger: Principal) -> Option<u64> {
     #[derive(candid::CandidType, Deserialize)]
     struct Tip {
         log_length: Nat,

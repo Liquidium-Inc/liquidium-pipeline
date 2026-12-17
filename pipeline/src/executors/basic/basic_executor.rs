@@ -185,19 +185,29 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
 
         let args = Encode!(&args).map_err(|e| format!("Encode error: {}", e))?;
 
-        if let Some((store, id, fee)) = &approval {
-            store.reserve_fee(*ledger, id, fee).map_err(|error| error.to_string())?;
-        }
-        let result = self
-            .agent
-            .call_update::<Result<Nat, ApproveError>>(ledger, "icrc2_approve", args)
-            .await
-            .map_err(|e| format!("Approve call error: {}", e))?;
-        if let Some((store, id, _)) = approval {
+        let result = if let Some((store, id, fee)) = approval {
+            let update = self
+                .agent
+                .agent()
+                .update(ledger, "icrc2_approve")
+                .with_arg(args)
+                .sign()
+                .map_err(|error| error.to_string())?;
+            store
+                .reserve_fee(*ledger, &id, &fee, &update)
+                .map_err(|error| error.to_string())?;
+            let reply = self.agent.call_signed_update(&update).await?;
+            let result: Result<Nat, ApproveError> = candid::decode_one(&reply).map_err(|error| error.to_string())?;
             store
                 .finish_fee(&id, result.is_ok())
                 .map_err(|error| error.to_string())?;
-        }
+            result
+        } else {
+            self.agent
+                .call_update::<Result<Nat, ApproveError>>(ledger, "icrc2_approve", args)
+                .await
+                .map_err(|e| format!("Approve call error: {}", e))?
+        };
         result.map_err(|error| format!("Approve call canister error: {error}"))
     }
 
