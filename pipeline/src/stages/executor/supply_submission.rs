@@ -12,7 +12,6 @@ use liquidium_pipeline_core::types::{
 use super::{
     ExecutionReceipt, ExecutionStatus,
     execution_error::{AcceptedHandoffError, ExecutionError, journal_failure_suffix},
-    execution_support::affected_supply_pools,
     supply_authorization::{SupplyAuthorizationError, prepare_supply_authorization},
 };
 use crate::{
@@ -107,22 +106,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
         &self,
         request: ExecutorRequest,
     ) -> Result<ExecutionReceipt, ExecutionError> {
-        let pools = affected_supply_pools(&request);
-        for &pool in &pools {
-            // Checks again in the journal transaction after the position and authorization reads.
-            if self
-                .intents
-                .manual_supply_busy(pool)
-                .await
-                .map_err(|source| ExecutionError::CheckManualSupply { pool, source })?
-            {
-                return Ok(Self::no_repayment_receipt(
-                    request,
-                    format!("pool {pool} has a manual supply operation in progress"),
-                ));
-            }
-        }
-        let error = match self.reserve_and_submit_supply(&request, &pools).await {
+        let error = match self.reserve_and_submit_supply(&request).await {
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
@@ -174,7 +158,6 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
     pub(super) async fn reserve_and_submit_supply(
         &self,
         request: &ExecutorRequest,
-        pools: &[candid::Principal],
     ) -> Result<ExecutionReceipt, SupplySubmissionError> {
         let (authorization, update) = self.sign_supply_request(request).await?;
         let key = SupplyPositionKey {
@@ -182,43 +165,42 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
             pool: request.liquidation.debt_pool_id,
         };
         let ledger = ledger_of(&request.debt_asset).map_err(SupplySubmissionError::Position)?;
-        let read = |replicated| async move {
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                read_share_position(
-                    self.agent.as_ref(),
-                    self.lending_canister,
-                    key.profile,
-                    key.pool,
-                    ledger,
-                    replicated,
-                ),
-            )
-            .await
-            .map_err(|_| SupplySubmissionError::Position("position read timed out".into()))?
-            .map_err(SupplySubmissionError::Position)
-        };
-
         let intent_id = uuid::Uuid::new_v4().to_string();
-        let mut guards = Vec::with_capacity(pools.len());
-        let position = if self
+        let reconcile = self
             .intents
             .supply_ceiling_needs_reconciliation(key)
             .await
-            .map_err(|error| supply_intake_error(&intent_id, error))?
-        {
-            for &pool in pools {
-                guards.push(supply_lock::acquire(pool).await);
-            }
-            let position = read(true).await?;
+            .map_err(|error| supply_intake_error(&intent_id, error))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let guard = if reconcile {
+            Some(
+                tokio::time::timeout_at(deadline, supply_lock::acquire(key.pool))
+                    .await
+                    .map_err(|_| SupplySubmissionError::Position("pool lock timed out".into()))?,
+            )
+        } else {
+            None
+        };
+        let position = tokio::time::timeout_at(
+            deadline,
+            read_share_position(
+                self.agent.as_ref(),
+                self.lending_canister,
+                key.profile,
+                key.pool,
+                ledger,
+                true,
+            ),
+        )
+        .await
+        .map_err(|_| SupplySubmissionError::Position("position read timed out".into()))?
+        .map_err(SupplySubmissionError::Position)?;
+        if reconcile {
             self.intents
                 .reconcile_supply_ceiling(key, &position)
                 .await
                 .map_err(|error| supply_intake_error(&intent_id, error))?;
-            position
-        } else {
-            read(true).await?
-        };
+        }
         self.intents
             .create_reserved_supply_submitting(&intent_id, request, &update, &position)
             .await
@@ -227,7 +209,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
             store: self.intents.clone(),
             intent_id: Some(intent_id.clone()),
         };
-        drop(guards);
+        drop(guard);
         let result = self
             .send_supply_ingress(intent_id, request, authorization, update)
             .await;

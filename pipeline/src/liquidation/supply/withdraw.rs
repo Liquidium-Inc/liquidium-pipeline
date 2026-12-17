@@ -48,16 +48,18 @@ impl SupplyOperations {
         let after_index = self.positions.newest_index(token, operation.owner).await?;
         let expiry = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
         let update = self.sign_withdrawal(profile, pool, amount.clone(), operation.owner, expiry)?;
-        operation.withdrawal_claim = Some((profile, claim));
-        operation.withdrawal_ingress = Some(update.request_id);
-        operation.phase = SupplyPhase::Withdrawing {
+        let mut pending = operation.clone();
+        pending.withdrawal_claim = Some((profile, claim));
+        pending.withdrawal_ingress = Some(update.request_id);
+        pending.phase = SupplyPhase::Withdrawing {
             profile,
-            amount: amount.clone(),
+            amount,
             expiry,
             after_index,
         };
-        // Keeps an uncertain call recoverable with its original amount and expiry.
-        self.wal.save_supply_operation(operation).map_err(|e| e.to_string())?;
+        // Keeps the original request queued if another claim used the available shares.
+        self.wal.save_supply_operation(&pending).map_err(|e| e.to_string())?;
+        *operation = pending;
         Self::apply_withdrawal(operation, after_index, self.send_withdrawal(&update).await);
         Ok(())
     }

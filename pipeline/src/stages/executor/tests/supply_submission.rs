@@ -15,7 +15,6 @@ use liquidium_pipeline_core::{
 };
 
 use super::super::supply_submission::{SupplyRejection, SupplySubmissionError};
-use super::super::execution_support::affected_supply_pools;
 use super::supply_authorization::{expect_link, expect_pause, funding_profile, mock_signer, supply_request};
 use super::*;
 use crate::{
@@ -61,14 +60,6 @@ fn executor<D: LiquidationIntentStore>(
         Arc::new(ApprovalState::new()),
         FundingConfig::parse(None, None, None, None).unwrap(),
     )
-}
-
-async fn submit_through_admission<D: LiquidationIntentStore>(
-    executor: &BasicExecutor<MockPipelineAgent, D>,
-    request: &ExecutorRequest,
-) -> Result<ExecutionReceipt, SupplySubmissionError> {
-    let pools = affected_supply_pools(request);
-    executor.reserve_and_submit_supply(request, &pools).await
 }
 
 fn reply(status: TransferStatus) -> SupplyFundedLiquidationResult {
@@ -240,29 +231,6 @@ async fn persists_the_exact_ingress_before_sending_and_keeps_repayment_when_payo
 }
 
 #[tokio::test]
-async fn manual_supply_holds_new_supply_liquidations_before_authorization() {
-    let mut request = supply_request();
-    for (pays_shares, busy_pool) in [
-        (false, request.liquidation.debt_pool_id),
-        (true, request.liquidation.debt_pool_id),
-    ] {
-        request.liquidation.collateral_share_receiver = pays_shares.then(funding_profile);
-        let mut store = MockLiquidationIntentStore::new();
-        store
-            .expect_manual_supply_busy()
-            .withf(move |pool| *pool == busy_pool)
-            .once()
-            .returning(|_| Ok(true));
-        let receipts = executor(MockPipelineAgent::new(), p("2vxsx-fae"), Arc::new(store))
-            .process(&vec![request.clone()])
-            .await
-            .unwrap();
-        assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
-        assert!(receipts[0].liquidation_result.is_none());
-    }
-}
-
-#[tokio::test]
 async fn held_collateral_in_the_debt_pool_blocks_supply_funding() {
     let request = supply_request();
     let db = tempfile::NamedTempFile::new().unwrap();
@@ -299,7 +267,7 @@ async fn a_failed_intent_write_prevents_any_signed_update() {
         .once()
         .returning(|_, _, _, _| Err(anyhow::anyhow!("disk full")));
     let executor = executor(agent, caller, Arc::new(store));
-    let result = submit_through_admission(&executor, &supply_request()).await;
+    let result = executor.reserve_and_submit_supply(&supply_request()).await;
     assert!(matches!(result, Err(SupplySubmissionError::SaveIntent { .. })));
 }
 
@@ -371,7 +339,8 @@ async fn unresolved_wallet_holds_supply_on_the_same_position_until_resolved() {
 
     let (agent, caller) = preflight_agent();
     let blocked_executor = executor(agent, caller, store.clone());
-    let error = submit_through_admission(&blocked_executor, &supply_request())
+    let error = blocked_executor
+        .reserve_and_submit_supply(&supply_request())
         .await
         .unwrap_err();
     assert!(matches!(
@@ -390,7 +359,7 @@ async fn unresolved_wallet_holds_supply_on_the_same_position_until_resolved() {
         .once()
         .returning(move |_| Ok(reply.clone()));
     let executor = executor(agent, caller, store);
-    submit_through_admission(&executor, &supply_request()).await.unwrap();
+    executor.reserve_and_submit_supply(&supply_request()).await.unwrap();
 }
 
 #[tokio::test]
@@ -422,7 +391,7 @@ async fn unresolved_replies_preserve_ingress_and_typed_refusals_close_the_intent
             .once()
             .returning(move |_| reply.clone());
         let executor = executor(agent, caller, store.clone());
-        let result = submit_through_admission(&executor, &supply_request()).await;
+        let result = executor.reserve_and_submit_supply(&supply_request()).await;
         let (intent_id, status) = match result.unwrap_err() {
             SupplySubmissionError::Rejected {
                 intent_id,
@@ -465,9 +434,7 @@ async fn failed_supply_queue_insert_keeps_the_accepted_receipt_for_recovery() {
         .returning(move |_| Ok(reply.clone()));
     let watchdog = Arc::new(RecordingWatchdog::default());
     let executor = executor(agent, caller, store.clone()).with_watchdog(watchdog.clone());
-    let error = submit_through_admission(&executor, &supply_request())
-        .await
-        .unwrap_err();
+    let error = executor.reserve_and_submit_supply(&supply_request()).await.unwrap_err();
     let SupplySubmissionError::AcceptedHandoffFailed(error) = error else {
         panic!("unexpected outcome: {error:?}");
     };

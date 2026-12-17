@@ -64,9 +64,8 @@ pub struct LiquidationIntentRecord {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait LiquidationIntentStore: Send + Sync + 'static {
-    /// Returns true while a manual supply operation owns this pool.
+    /// Checks allowance fees when a live Main balance is unavailable.
     async fn main_approval_allowed(&self, ledger: candid::Principal) -> Result<bool>;
-    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
     async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool>;
     /// Saves a consensus-backed position balance while the pool lock excludes new mutations.
     async fn reconcile_supply_ceiling(&self, key: SupplyPositionKey, position: &SharePosition) -> Result<()>;

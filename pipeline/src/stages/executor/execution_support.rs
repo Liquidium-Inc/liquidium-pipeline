@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use candid::Principal;
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 use liquidium_pipeline_core::types::protocol_types::TransferStatus;
 
@@ -77,14 +76,6 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         self.alert_unrecorded(intent_id, "persist-liquidation-result", details)
             .await;
         Err(error)
-    }
-}
-
-/// Returns the position that the repayment can debit.
-pub(super) fn affected_supply_pools(request: &ExecutorRequest) -> Vec<Principal> {
-    match request.funding {
-        SelectedFunding::Supply { .. } => vec![request.liquidation.debt_pool_id],
-        SelectedFunding::Wallet => Vec::new(),
     }
 }
 

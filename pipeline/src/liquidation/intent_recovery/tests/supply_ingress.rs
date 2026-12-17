@@ -422,11 +422,10 @@ async fn typed_refusals_close_supply_intents_but_unproven_outcomes_keep_the_guar
         assert_eq!(fixture.status().await, LiquidationIntentStatus::Ambiguous);
     }
     let reopened = fixture.reopen();
-    assert!(reopened.liquidation_supply_busy(debt_pool(), false).unwrap());
-    assert!(reopened.liquidation_supply_busy(debt_pool(), true).unwrap());
+    assert!(reopened.pending_supply_share_change(debt_pool()).unwrap());
     assert!(
         !reopened
-            .liquidation_supply_busy(fixture.request.liquidation.collateral_pool_id, false)
+            .pending_supply_share_change(fixture.request.liquidation.collateral_pool_id)
             .unwrap()
     );
     assert!(matches!(
@@ -445,7 +444,7 @@ async fn typed_refusals_close_supply_intents_but_unproven_outcomes_keep_the_guar
         }
     );
     assert_eq!(fixture.status().await, LiquidationIntentStatus::Failed);
-    assert!(!reopened.liquidation_supply_busy(debt_pool(), false).unwrap());
+    assert!(!reopened.pending_supply_share_change(debt_pool()).unwrap());
     assert!(fixture.store.get_result("42").await.unwrap().is_none());
     fixture
         .store

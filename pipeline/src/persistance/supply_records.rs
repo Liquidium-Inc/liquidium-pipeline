@@ -1,7 +1,6 @@
 //! Stores manual supply operations separately from liquidation results.
 use super::{
-    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, main_transfers, sqlite::SqliteWalStore,
-    supply_reservations,
+    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, main_transfers, sqlite::SqliteWalStore, supply_reservations,
 };
 use crate::liquidation::{
     share_position_adapter::ledger_of,
@@ -16,8 +15,6 @@ use diesel::{
     connection::SimpleConnection,
     sql_types::{BigInt, Bool, Integer, Nullable, Text},
 };
-use serde::Deserialize;
-use serde_json::Value;
 
 #[path = "supply_records/payout.rs"]
 mod payout;
@@ -182,11 +179,6 @@ impl SqliteWalStore {
         supply_pool_is_owned(&mut conn, pool)
     }
 
-    pub(super) fn supply_mutation_pending(&self, pool: Principal) -> Result<bool> {
-        let mut conn = self.get_conn()?;
-        manual_supply_reserves_pool(&mut conn, pool)
-    }
-
     /// Inserts a new request or returns the matching operation already stored under its id.
     pub fn insert_supply_operation(
         &self,
@@ -259,16 +251,6 @@ impl SqliteWalStore {
         })
     }
 
-    /// Returns true for pending share changes, including held collateral when `pending_changes_only` is false.
-    pub fn liquidation_supply_busy(&self, pool: Principal, pending_changes_only: bool) -> Result<bool> {
-        let mut conn = self.get_conn()?;
-        // Reads holdings and intents together because acceptance replaces the reservation with a holding.
-        conn.transaction(|conn| {
-            Ok(holdings_reserve_pool(conn, pool, pending_changes_only)?
-                || pending_liquidations_reserve_pool(conn, pool)?)
-        })
-    }
-
     /// Returns true while any liquidation may still debit or credit the pool's shares.
     pub fn pending_supply_share_change(&self, pool: Principal) -> Result<bool> {
         let mut conn = self.get_conn()?;
@@ -337,25 +319,6 @@ pub(super) fn deposit_pending(conn: &mut SqliteConnection, pool: Principal) -> R
         }
     }
     Ok(false)
-}
-
-/// Protects legacy withdrawals that have no fixed share claim.
-pub(super) fn manual_supply_reserves_pool(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {
-    let active = diesel::sql_query(format!(
-        "SELECT state_json FROM supply_operations WHERE pool = ? AND {SUPPLY_POOL_RESERVATION}"
-    ))
-    .bind::<Text, _>(pool.to_text())
-    .get_result::<JsonRow>(conn)
-    .optional()?;
-    let Some(active) = active else {
-        return Ok(false);
-    };
-    let operation = active.operation()?;
-    let phase = match &operation.phase {
-        SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
-        phase => phase,
-    };
-    Ok(matches!(phase, SupplyPhase::Withdrawing { .. }) && operation.withdrawal_claim.is_none())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,121 +420,6 @@ impl SqliteWalStore {
         let mut conn = self.get_conn()?;
         record_holding_scope(&mut conn, id, scope, None)
     }
-}
-
-#[derive(QueryableByName)]
-struct HoldingRow {
-    #[diesel(sql_type = Integer)]
-    status: i32,
-    #[diesel(sql_type = Text)]
-    meta_json: String,
-    #[diesel(sql_type = Nullable<Text>)]
-    receipt_json: Option<String>,
-    #[diesel(sql_type = Nullable<Text>)]
-    request_json: Option<String>,
-    #[diesel(sql_type = Nullable<Text>)]
-    scope_id: Option<String>,
-    #[diesel(sql_type = Nullable<Text>)]
-    scope_pool: Option<String>,
-}
-
-impl HoldingRow {
-    /// Checks share state directly so unreadable venue fields cannot hide a valid holding.
-    fn reserves(&self, pool: Principal, pending_changes_only: bool) -> bool {
-        let metadata = serde_json::from_str::<Value>(&self.meta_json).ok();
-        if let Some(holding) = metadata
-            .as_ref()
-            .and_then(|meta| meta.get("share_holding"))
-            .filter(|value| !value.is_null())
-        {
-            if let Some(holding_pool) = holding.get("pool").and_then(|value| Principal::deserialize(value).ok()) {
-                if holding_pool != pool {
-                    return false;
-                }
-                return ShareHolding::deserialize(holding).ok().is_none_or(|holding| {
-                    holding.debit_pending()
-                        || (!pending_changes_only && holding.released_at.is_none() && holding.remaining() != 0u8)
-                });
-            }
-        }
-        self.unreadable_holding_reserves(metadata.as_ref(), pool, pending_changes_only)
-    }
-
-    /// Uses the intake journal for scope when the result lost its share state.
-    fn unreadable_holding_reserves(
-        &self,
-        metadata: Option<&Value>,
-        pool: Principal,
-        pending_changes_only: bool,
-    ) -> bool {
-        // Allows deposits when the watcher cannot advance the parked withdrawal.
-        if pending_changes_only && self.status == ResultStatus::Unresumable as i32 {
-            return false;
-        }
-        if self.scope_id.is_some() {
-            return self
-                .scope_pool
-                .as_deref()
-                .and_then(|pool| Principal::from_text(pool).ok())
-                == Some(pool);
-        }
-        let receipt = metadata
-            .and_then(|meta| receipt_scope(meta.get("receipt").unwrap_or(meta)))
-            .or_else(|| {
-                let receipt = serde_json::from_str(self.receipt_json.as_deref()?).ok()?;
-                receipt_scope(&receipt)
-            });
-        if let Some((receipt_pool, shares_possible)) = receipt {
-            let has_holding = metadata.is_some_and(|meta| is_present(meta.get("share_holding")));
-            return receipt_pool == pool && (shares_possible || has_holding);
-        }
-        let intent_request = self
-            .request_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<Value>(json).ok());
-        if let Some((request_pool, wants_shares)) = intent_request.as_ref().and_then(request_scope) {
-            return request_pool == pool && wants_shares;
-        }
-        !pending_changes_only && !self.meta_json.is_empty() && self.meta_json != "{}"
-    }
-}
-
-fn receipt_scope(receipt: &Value) -> Option<(Principal, bool)> {
-    let (pool, wants_shares) = request_scope(receipt.get("request")?)?;
-    let shares_possible = wants_shares
-        || receipt
-            .get("liquidation_result")
-            .is_none_or(|result| !result.is_object() || is_present(result.get("collateral_share_receiver")));
-    Some((pool, shares_possible))
-}
-
-fn request_scope(request: &Value) -> Option<(Principal, bool)> {
-    let liquidation = request.get("liquidation")?;
-    let pool = Principal::deserialize(liquidation.get("collateral_pool_id")?).ok()?;
-    Some((pool, is_present(liquidation.get("collateral_share_receiver"))))
-}
-
-fn is_present(value: Option<&Value>) -> bool {
-    value.is_some_and(|value| !value.is_null())
-}
-
-/// Checks open withdrawals first and includes held shares when the caller requests them.
-pub(super) fn holdings_reserve_pool(
-    conn: &mut SqliteConnection,
-    pool: Principal,
-    pending_changes_only: bool,
-) -> Result<bool> {
-    let rows = diesel::sql_query(
-        "SELECT result.status, result.meta_json, intent.receipt_json, intent.request_json,
-                scope.liq_id AS scope_id, scope.pool AS scope_pool
-         FROM liquidation_results AS result
-         LEFT JOIN liquidation_intents AS intent ON intent.liquidation_id = result.liq_id
-         LEFT JOIN liquidation_holding_scope AS scope ON scope.liq_id = result.liq_id
-         WHERE result.status != ?",
-    )
-    .bind::<Integer, _>(ResultStatus::Succeeded as i32)
-    .load::<HoldingRow>(conn)?;
-    Ok(rows.iter().any(|row| row.reserves(pool, pending_changes_only)))
 }
 
 fn liquidation_metadata(json: &str) -> Result<LiqMetaWrapper> {

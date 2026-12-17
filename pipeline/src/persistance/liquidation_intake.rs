@@ -402,10 +402,6 @@ impl LiquidationIntentStore for SqliteWalStore {
         })
     }
 
-    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool> {
-        self.supply_mutation_pending(pool)
-    }
-
     async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool> {
         let mut conn = self.get_conn()?;
         supply_reservations::needs_reconciliation(&mut conn, key)

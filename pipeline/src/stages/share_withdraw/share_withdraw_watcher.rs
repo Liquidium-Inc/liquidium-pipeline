@@ -200,9 +200,6 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             None if pools.busy.contains(&pool) => Ok(()),
             None => {
                 let _guard = crate::liquidation::supply_lock::acquire(pool).await;
-                if self.wal.manual_supply_busy(pool).await.map_err(|e| e.to_string())? {
-                    return Ok(());
-                }
                 if self.payouts.is_none()
                     && entry.holding.earmarked_shares.is_none()
                     && self

@@ -467,20 +467,26 @@ async fn a_row_that_waits_leaves_the_pool_to_the_next_row() {
 }
 
 #[tokio::test]
-async fn manual_withdrawals_refuse_reserved_shares_but_deposits_can_add_supply() {
-    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
-    assert!(fixture.wal.liquidation_supply_busy(pool(), false).unwrap());
-    assert!(!fixture.wal.liquidation_supply_busy(pool(), true).unwrap());
-    with_accepted_withdraw(&fixture, 10).await;
-    assert!(!fixture.wal.liquidation_supply_busy(pool(), true).unwrap());
-}
+async fn manual_withdrawals_can_only_use_shares_outside_active_and_parked_holdings() {
+    use crate::liquidation::supply_reservations::SupplyPositionKey;
 
-#[tokio::test]
-async fn parked_liquidation_shares_remain_reserved_for_manual_withdrawals() {
-    let mut row = held_record("7", SEIZED, 100, true);
-    row.status = ResultStatus::OperatorRequired;
-    let fixture = Fixture::with_rows(vec![row]).await;
-    assert!(fixture.wal.liquidation_supply_busy(pool(), false).unwrap());
+    for status in [ResultStatus::HeldAsShares, ResultStatus::OperatorRequired] {
+        let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
+        let (mut row, mut wrapper) = fixture.row("7").await;
+        row.status = status;
+        wrapper.share_holding.as_mut().unwrap().earmarked_shares = Some(30u8.into());
+        encode_meta(&mut row, &wrapper).unwrap();
+        fixture.wal.upsert_result(row).await.unwrap();
+        let key = SupplyPositionKey {
+            profile: liquidator(),
+            pool: pool(),
+        };
+        let free = fixture.wal.withdrawal_capacity(key, &position(100, 100)).unwrap();
+        assert_eq!(free.available_shares(), &70u8);
+        with_accepted_withdraw(&fixture, 10).await;
+        let free = fixture.wal.withdrawal_capacity(key, &position(70, 70)).unwrap();
+        assert_eq!(free.available_shares(), &70u8);
+    }
 }
 
 #[tokio::test]

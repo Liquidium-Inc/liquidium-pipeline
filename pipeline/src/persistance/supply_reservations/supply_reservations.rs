@@ -22,7 +22,7 @@ use crate::{
 use super::{
     liquidation_intake::{IntentScope, OpenIntent, open_intents},
     sqlite::SqliteWalStore,
-    supply_records::{earmarked_shares, has_unscoped_holding, manual_supply_reserves_pool},
+    supply_records::{earmarked_shares, has_unscoped_holding},
 };
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -42,7 +42,9 @@ pub(crate) enum SupplyJournalBlock {
         position: SupplyPositionKey,
         intent_id: String,
     },
-    #[error("a manual supply operation owns the pool for supply position {position:?}")]
+    #[error("withdrawal has no matching share claim for {position:?}")]
+    InvalidWithdrawalClaim { position: SupplyPositionKey },
+    #[error("a deposit is still pending for supply position {position:?}")]
     ManualOperation { position: SupplyPositionKey },
     #[error("supply position {position:?} has collateral whose share count has not been reconciled")]
     UnattributedCollateral { position: SupplyPositionKey },
@@ -117,7 +119,6 @@ impl SqliteWalStore {
         mut position: SharePosition,
     ) -> Result<SharePosition> {
         self.get_conn()?.transaction(|conn| {
-            check_legacy_debit(conn, key)?;
             let ceiling = load_ceiling(conn, key)?;
             let needs_read = ceiling.as_ref().is_none_or(|row| row.needs_reconciliation);
             if needs_read && has_unscoped_holding(conn)? {
@@ -173,7 +174,6 @@ impl SqliteWalStore {
                     .into());
                 }
             }
-            check_legacy_debit(conn, key)?;
             let shares = attributable(conn, key, shares)?;
             if has_unscoped_holding(conn)? {
                 return Err(SupplyJournalBlock::UnattributedCollateral { position: key }.into());
@@ -195,13 +195,6 @@ impl SqliteWalStore {
 
 pub(super) fn needs_reconciliation(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<bool> {
     Ok(load_ceiling(conn, key)?.is_none_or(|ceiling| ceiling.needs_reconciliation))
-}
-
-fn check_legacy_debit(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<()> {
-    if manual_supply_reserves_pool(conn, key.pool)? {
-        return Err(SupplyJournalBlock::ManualOperation { position: key }.into());
-    }
-    Ok(())
 }
 
 fn attributable(conn: &mut SqliteConnection, key: SupplyPositionKey, observed: &Nat) -> Result<Nat> {
@@ -260,19 +253,21 @@ pub(super) fn apply_manual_change(
     use crate::liquidation::supply_service::SupplyPhase;
     let pool = operation.request.pool;
     let (profile, amount, debit) = match &operation.phase {
-        SupplyPhase::Withdrawing { profile, .. } if operation.withdrawal_claim.is_none() => {
-            diesel::sql_query(
-                "UPDATE liquidation_supply_positions SET needs_reconciliation = 1 WHERE pool = ? AND profile = ?",
-            )
-            .bind::<Text, _>(pool.to_text())
-            .bind::<Text, _>(profile.to_text())
-            .execute(conn)?;
-            return Ok(());
-        }
-        SupplyPhase::Withdrawing { .. } if saved.withdrawal_claim.is_none() => {
-            let Some((profile, amount)) = &operation.withdrawal_claim else {
-                return Ok(());
+        SupplyPhase::Withdrawing { profile, .. } => {
+            let position = SupplyPositionKey {
+                profile: *profile,
+                pool,
             };
+            let invalid = || SupplyJournalBlock::InvalidWithdrawalClaim { position };
+            let (_, amount) = operation
+                .withdrawal_claim
+                .as_ref()
+                .filter(|(owner, shares)| owner == profile && shares != &0u8)
+                .ok_or_else(invalid)?;
+            if saved.withdrawal_claim.is_some() {
+                anyhow::ensure!(saved.withdrawal_claim == operation.withdrawal_claim, invalid());
+                return Ok(());
+            }
             (*profile, amount, true)
         }
         SupplyPhase::Rejected { .. } if saved.active() => {
@@ -354,7 +349,6 @@ pub(super) fn claim_for_offer(
     position: &SharePosition,
     offered_native: &Nat,
 ) -> Result<SupplyClaim> {
-    check_legacy_debit(conn, key)?;
     let ceiling = read_ceiling(conn, key)?;
     if ceiling.needs_reconciliation {
         return Err(SupplyJournalBlock::UnreconciledDebit { position: key }.into());

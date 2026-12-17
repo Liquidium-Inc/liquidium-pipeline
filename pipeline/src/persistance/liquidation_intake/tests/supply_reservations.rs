@@ -32,6 +32,7 @@ use crate::{
         intent_recovery::IntentRecovery,
         share_position_adapter::SharePosition,
         supply_reservations::{SupplyPositionKey, SupplyReservationError},
+        supply_service::{SupplyAction, SupplyPhase, SupplyRequest},
     },
     persistance::{WalStore, supply_reservations::SupplyJournalBlock},
 };
@@ -155,6 +156,43 @@ impl Journal {
     fn offer(&self, id: &str, borrower: u8, amount: u8) -> anyhow::Result<()> {
         self.claim(id, &supply_request(self.key, borrower, amount), 100)
     }
+}
+
+#[test]
+fn an_unresolved_manual_withdrawal_leaves_the_remaining_shares_for_liquidation() {
+    let journal = Journal::seeded();
+    let mut withdrawal = journal
+        .store
+        .insert_supply_operation(
+            SupplyRequest {
+                id: "withdraw".into(),
+                pool: journal.key.pool,
+                action: SupplyAction::Withdraw,
+                amount: "30".into(),
+            },
+            principal(7),
+            principal(9),
+            "http://localhost:8000".into(),
+        )
+        .unwrap();
+    withdrawal.withdrawal_claim = Some((journal.key.profile, 30u8.into()));
+    withdrawal.phase = SupplyPhase::Withdrawing {
+        profile: journal.key.profile,
+        amount: 30u8.into(),
+        expiry: 100,
+        after_index: 41,
+    };
+    journal.store.save_supply_operation(&withdrawal).unwrap();
+
+    let error = journal.offer("too-large", 5, 71).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SupplyReservationError>(),
+        Some(&SupplyReservationError::InsufficientShares {
+            required: 71u8.into(),
+            available: 70u8.into(),
+        })
+    );
+    journal.offer("fits", 6, 70).unwrap();
 }
 
 #[test]
@@ -447,8 +485,17 @@ async fn unreadable_holding_does_not_block_an_unrelated_pool() {
         .batch_execute("UPDATE liquidation_results SET meta_json = '{ unreadable' WHERE liq_id = '42'")
         .unwrap();
 
-    assert!(journal.store.liquidation_supply_busy(other_pool, false).unwrap());
-    assert!(!journal.store.liquidation_supply_busy(journal.key.pool, false).unwrap());
+    let other = SupplyPositionKey {
+        pool: other_pool,
+        ..journal.key
+    };
+    let blocked = journal
+        .store
+        .withdrawal_capacity(other, &observation(100u8))
+        .err()
+        .expect("unknown collateral shares");
+    assert!(matches!(blocked.downcast_ref::<SupplyJournalBlock>(),
+        Some(SupplyJournalBlock::UnattributedCollateral { position }) if *position == other));
     let debit = supply_request(journal.key, 4, 50u8);
     journal.claim("unrelated", &debit, 200).unwrap();
 }

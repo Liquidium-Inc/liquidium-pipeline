@@ -179,8 +179,6 @@ pub struct LiqResultRecord {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait WalStore: Send + Sync {
-    /// Returns true while a manual supply operation owns this pool.
-    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
     /// Returns true while an unresolved supply-funded liquidation can change the pool's shares.
     async fn pending_supply_share_change(&self, pool: candid::Principal) -> Result<bool>;
 

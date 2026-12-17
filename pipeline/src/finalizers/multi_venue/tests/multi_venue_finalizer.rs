@@ -168,10 +168,6 @@ impl TestWal {
 
 #[async_trait]
 impl WalStore for TestWal {
-    async fn manual_supply_busy(&self, _pool: Principal) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
     async fn pending_supply_share_change(&self, _pool: Principal) -> anyhow::Result<bool> {
         Ok(false)
     }
@@ -289,10 +285,6 @@ impl BatchWal {
 
 #[async_trait]
 impl WalStore for BatchWal {
-    async fn manual_supply_busy(&self, _pool: Principal) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
     async fn pending_supply_share_change(&self, _pool: Principal) -> anyhow::Result<bool> {
         Ok(false)
     }
