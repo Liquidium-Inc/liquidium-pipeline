@@ -235,7 +235,7 @@ async fn mexc_direct_withdraw_waits_for_delivery_and_deducts_fee_once() {
     });
     let mut poll = 0;
     cex.expect_get_withdraw_status_snapshot_by_id()
-        .times(2)
+        .times(3)
         .returning(move |_, id| {
             assert_eq!(id, "pending-direct");
             poll += 1;
@@ -246,7 +246,7 @@ async fn mexc_direct_withdraw_waits_for_delivery_and_deducts_fee_once() {
                     WithdrawStatus::Completed
                 },
                 txid: if poll == 1 { None } else { Some("ledger:42".to_string()) },
-                transaction_fee: Some(0.02),
+                transaction_fee: (poll != 2).then_some(0.02),
             })
         });
     let finalizer = test_finalizer(Arc::new(cex), Arc::new(MockTransferActions::new()));
@@ -260,7 +260,7 @@ async fn mexc_direct_withdraw_waits_for_delivery_and_deducts_fee_once() {
         1.0,
     ));
     finalizer.withdraw(&mut state).await.expect("the first cycle saves the withdrawal request");
-    for _ in 0..2 {
+    for _ in 0..3 {
         finalizer.withdraw(&mut state).await.unwrap();
         assert!(matches!(state.step, CexStep::WithdrawPending));
         assert_eq!(state.withdraw.size_out.as_ref().unwrap().to_f64(), 1.0);
@@ -297,6 +297,16 @@ async fn mexc_native_icp_non_bridge_withdraw_uses_liquidator_account_id_hex() {
             })
         });
 
+    cex.expect_get_withdraw_status_snapshot_by_id()
+        .times(1)
+        .returning(|_, _| {
+            use liquidium_pipeline_connectors::backend::cex_backend::{WithdrawStatus, WithdrawStatusSnapshot};
+            Ok(WithdrawStatusSnapshot {
+                status: WithdrawStatus::Completed,
+                txid: Some("tx-native-icp-withdraw".into()),
+                transaction_fee: Some(0.0),
+            })
+        });
     let finalizer = CexVenueFinalizer::new(
         Arc::new(cex),
         Arc::new(transfers),
@@ -318,10 +328,10 @@ async fn mexc_native_icp_non_bridge_withdraw_uses_liquidator_account_id_hex() {
     ));
 
     finalizer.withdraw(&mut state).await.expect("the first cycle saves the withdrawal request");
-    finalizer
-        .withdraw(&mut state)
-        .await
-        .expect("native ICP direct withdraw should complete in one call");
+    finalizer.withdraw(&mut state).await.unwrap();
+    assert!(matches!(state.step, CexStep::WithdrawPending));
+    finalizer.withdraw(&mut state).await.unwrap();
+    assert_eq!(state.withdraw.size_out.as_ref().unwrap().to_f64(), 1.0);
 
     assert!(matches!(state.step, CexStep::Completed));
     assert_eq!(state.withdraw.withdraw_id.as_deref(), Some("withdraw-native-icp"));

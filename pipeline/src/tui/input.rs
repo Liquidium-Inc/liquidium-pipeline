@@ -173,6 +173,7 @@ pub(super) fn step_withdraw_choice(app: &mut App, step: isize) {
         WithdrawField::Asset if !app.withdraw_assets.is_empty() => {
             let count = app.withdraw_assets.len() as isize;
             app.withdraw.asset_idx = (app.withdraw.asset_idx as isize + step).rem_euclid(count) as usize;
+            app.address_scroll.set(0);
         }
         _ => {}
     }
@@ -326,6 +327,7 @@ pub(super) async fn handle_key(
             }
             if matches!(app.tab, Tab::Balances) && !matches!(app.balances_panel, BalancesPanel::None) {
                 app.balances_panel = BalancesPanel::None;
+                app.address_scroll.set(0);
                 return Ok(false);
             }
             return Ok(false);
@@ -385,6 +387,12 @@ pub(super) async fn handle_key(
             if matches!(app.tab, Tab::Logs) && matches!(app.ui_focus, UiFocus::Logs) && app.logs_scroll_active =>
         {
             scroll_logs_down(app, 1);
+        }
+        (KeyCode::PageUp, KeyModifiers::NONE) if matches!(app.tab, Tab::Balances) => {
+            app.address_scroll.set(app.address_scroll.get().saturating_sub(1));
+        }
+        (KeyCode::PageDown, KeyModifiers::NONE) if matches!(app.tab, Tab::Balances) => {
+            app.address_scroll.set(app.address_scroll.get().saturating_add(1));
         }
         (KeyCode::PageUp, KeyModifiers::NONE)
             if matches!(app.tab, Tab::Logs) && matches!(app.ui_focus, UiFocus::Logs) && app.logs_scroll_active =>
@@ -727,12 +735,14 @@ pub(super) async fn handle_key(
             let max = app.balances.as_ref().map(|b| b.rows.len()).unwrap_or(0);
             if max > 0 {
                 app.balances_selected = (app.balances_selected + 1).min(max - 1);
+                app.address_scroll.set(0);
             }
         }
         (KeyCode::Up, KeyModifiers::NONE)
             if matches!(app.tab, Tab::Balances) && matches!(app.balances_panel, BalancesPanel::None) =>
         {
             app.balances_selected = app.balances_selected.saturating_sub(1);
+            app.address_scroll.set(0);
         }
         (KeyCode::Down, KeyModifiers::NONE)
             if matches!(app.tab, Tab::Executions) && matches!(app.ui_focus, UiFocus::ExecutionsTable) =>

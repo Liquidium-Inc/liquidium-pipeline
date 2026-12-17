@@ -104,13 +104,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                     found.id == Nat::from(event)
                         && at >= entry.created_at.saturating_sub(CLOCK_MARGIN_SECS)
                         && at <= expiry.saturating_add(CLOCK_MARGIN_SECS)
-                        && original.borrower == expected.borrower
-                        && original.debt_pool_id == expected.debt_pool_id
-                        && original.collateral_pool_id == expected.collateral_pool_id
-                        && original.debt_amount == expected.debt_amount
-                        && original.receiver_address == expected.receiver_address
-                        && original.collateral_share_receiver == expected.collateral_share_receiver
-                        && original.buy_bad_debt == expected.buy_bad_debt,
+                        && super::offer_matching::same_offer(&original, expected),
                     "Lending event does not match the saved supply ingress"
                 );
                 let liquidation_id = u128::try_from(&result.id.0)?;

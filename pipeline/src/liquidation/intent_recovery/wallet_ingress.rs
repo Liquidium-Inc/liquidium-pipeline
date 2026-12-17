@@ -107,8 +107,9 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         let offer = &request.liquidation;
         if !window.complete
             || window.records.iter().any(|event| {
-                matches!(&event.event_type, ProtocolEventType::LiquidationExecuted { request, .. }
-                if request.borrower == offer.borrower && request.debt_pool_id == offer.debt_pool_id)
+                event.timestamp <= end
+                    && matches!(&event.event_type, ProtocolEventType::LiquidationExecuted { request, .. }
+                        if super::offer_matching::same_offer(request, offer))
             })
         {
             return Ok(Resolution::Open);
