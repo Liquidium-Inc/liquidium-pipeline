@@ -44,7 +44,6 @@ mod socket;
 pub(crate) use client::{SupplyRoute, daemon_supply_history, run_supply_command, supply_route};
 pub use client::{send_control_command, send_reconcile};
 pub use daemon::acquire_daemon_instance;
-#[cfg(test)]
 pub(crate) use daemon::try_acquire_db_lock;
 use protocol::{ClientRequest, parse_client_request, read_command_line};
 pub use socket::{bind_control_listener, default_sock_path};

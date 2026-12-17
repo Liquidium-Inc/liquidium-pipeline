@@ -38,7 +38,7 @@ pub(super) async fn submit(
     socket: &Path,
     request: SupplyRequest,
 ) -> Result<SupplyOperation, SupplyError> {
-    run_supply_command(ctx, socket, SupplyCommand::Submit(request)).await
+    run_supply_command(socket, SupplyCommand::Submit(request), std::future::ready(Ok(ctx))).await
 }
 
 /// Polls daemon supply history independently of the local execution journal.

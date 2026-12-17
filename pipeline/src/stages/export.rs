@@ -3,15 +3,17 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use csv::WriterBuilder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{finalizers::liquidation_outcome::LiquidationOutcome, stage::PipelineStage};
+
+static CSV_APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub struct ExportStage {
     pub path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct ExecutionAnalyticsRow {
     status: String,
     swapper: String,
@@ -30,6 +32,66 @@ struct ExecutionAnalyticsRow {
     swap_ts: Option<u64>,
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) enum ExportKind {
+    ResupplyFee,
+    #[serde(other)]
+    Execution,
+}
+
+#[derive(Deserialize)]
+struct ExportedFee {
+    status: ExportKind,
+    liquidation_tx_id: Option<String>,
+}
+
+impl ExportStage {
+    /// Appends each completed refill fee once, including credits saved while the worker was offline.
+    pub(crate) fn export_refill_fees(&self, wal: &crate::persistance::sqlite::SqliteWalStore) -> anyhow::Result<()> {
+        let refills = wal.completed_refills()?;
+        if refills.is_empty() || !Path::new(&self.path).try_exists()? {
+            return Ok(());
+        }
+        let mut recorded = std::collections::HashSet::new();
+        let mut reader = csv::Reader::from_path(&self.path)?;
+        for row in reader.deserialize::<ExportedFee>() {
+            let row = row?;
+            if row.status == ExportKind::ResupplyFee
+                && let Some(id) = row.liquidation_tx_id
+            {
+                recorded.insert(id);
+            }
+        }
+        let _guard = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
+        if reader.get_ref().metadata()?.len() == 0 {
+            return Ok(());
+        }
+        let mut writer = WriterBuilder::new()
+            .has_headers(false)
+            .from_writer(OpenOptions::new().append(true).open(&self.path)?);
+        for operation in refills {
+            let Some(deposit) = operation.resupply else {
+                continue;
+            };
+            let id = format!("resupply:{}", deposit.liquidation_id);
+            if !recorded.insert(id.clone()) {
+                continue;
+            }
+            let token = operation.token.as_ref().unwrap_or(&deposit.proceeds.token);
+            let fee = i128::try_from((token.fee() * 2u8).0)?;
+            writer.serialize(ExecutionAnalyticsRow {
+                status: "ResupplyFee".into(),
+                liquidation_tx_id: Some(id),
+                realized_profit: -fee,
+                receive_symbol: Some(token.symbol()),
+                ..Default::default()
+            })?;
+        }
+        writer.flush()?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl<'a> PipelineStage<'a, Vec<LiquidationOutcome>, ()> for ExportStage {
     async fn process(&self, input: &'a Vec<LiquidationOutcome>) -> Result<(), String> {
@@ -41,6 +103,7 @@ impl<'a> PipelineStage<'a, Vec<LiquidationOutcome>, ()> for ExportStage {
                 .map_err(|e| format_file_error("create export parent directory", path, &e))?;
         }
 
+        let _guard = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -94,7 +157,14 @@ impl<'a> PipelineStage<'a, Vec<LiquidationOutcome>, ()> for ExportStage {
                     .finalizer_result
                     .swap_result
                     .as_ref()
-                    .map(|s| s.receive_asset.symbol.clone()),
+                    .map(|s| s.receive_asset.symbol.clone())
+                    .or_else(|| {
+                        matches!(
+                            r.request.funding,
+                            crate::liquidation::funding_policy::SelectedFunding::Supply { .. }
+                        )
+                        .then(|| r.request.debt_asset.symbol())
+                    }),
                 receive_amount: r
                     .finalizer_result
                     .swap_result

@@ -37,6 +37,11 @@ pub struct SqliteWalStore {
 }
 
 impl SqliteWalStore {
+    /// Returns true for a journal opened without schema initialization.
+    pub(in crate::persistance) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn new(path: &str) -> Result<Self> {
         Self::new_with_busy_timeout(path, 5_000)
     }

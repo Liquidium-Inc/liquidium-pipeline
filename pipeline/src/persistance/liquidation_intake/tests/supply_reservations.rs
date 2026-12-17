@@ -598,13 +598,41 @@ async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refi
     let receipt = accepted(&supply, 10, 10, TransferStatus::Success);
     journal.store.mark_accepted("incoming", "42", &receipt).await.unwrap();
     assert!(!journal.store.main_approval_allowed(ledger).await.unwrap());
-    journal
-        .store
-        .get_conn()
-        .unwrap()
-        .batch_execute("UPDATE liquidation_results SET status = 2 WHERE liq_id = '42'")
+    for (status, released) in [
+        (ResultStatus::OperatorRequired, false),
+        (ResultStatus::FailedPermanent, true),
+        (ResultStatus::Succeeded, true),
+    ] {
+        journal
+            .store
+            .get_conn()
+            .unwrap()
+            .batch_execute(&format!(
+                "UPDATE liquidation_results SET status = {} WHERE liq_id = '42'",
+                status as i32
+            ))
+            .unwrap();
+        assert_eq!(journal.store.main_approval_allowed(ledger).await.unwrap(), released);
+    }
+}
+
+#[test]
+fn read_only_quotes_use_chain_shares_only_when_the_reservation_schema_is_absent() {
+    let journal = Journal::new();
+    let mut conn = journal.store.get_conn().unwrap();
+    let reader = SqliteWalStore::new_read_only_with_busy_timeout(journal.file.path().to_str().unwrap(), 500).unwrap();
+    let quote = || reader.funding_position_snapshot(journal.key, observation(37u8));
+    conn.batch_execute("DROP TABLE liquidation_supply_positions").unwrap();
+    assert!(quote().is_err());
+    conn.batch_execute("DROP TABLE liquidation_supply_reservations; DROP TABLE liquidation_supply_ingress")
         .unwrap();
-    assert!(journal.store.main_approval_allowed(ledger).await.unwrap());
+    assert_eq!(quote().unwrap().shares, Nat::from(37u8));
+    assert!(
+        journal
+            .store
+            .funding_position_snapshot(journal.key, observation(37u8))
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -612,6 +640,13 @@ async fn operator_absence_cannot_release_an_intent_with_a_saved_acceptance() {
     let journal = Journal::seeded();
     let request = supply_request(journal.key, 4, 10u8);
     journal.claim("recorded", &request, 200).unwrap();
+    journal
+        .store
+        .get_conn()
+        .unwrap()
+        .batch_execute("UPDATE liquidation_intents SET updated_at = 0")
+        .unwrap();
+    assert!(journal.store.record_wallet_absence("recorded", "events", "blocks").is_err());
     journal
         .store
         .mark_ambiguous(

@@ -203,6 +203,19 @@ LIQUIDATION_PREFERENCE=supply,wallet liquidator liquidation-dry-run \
 
 The command uses read-only canister calls and opens `DB_PATH` read-only if it exists. It reports the funding selection, caller and profile, payout mode, native amounts, and supply authorization lifetime. Quotes use the current on-chain price and position views. The daemon checks the reservation again before it submits.
 
+Supply quotes budget both the transfer and sweep fee. After a refill completes, the worker appends one `ResupplyFee` entry to `executions.csv` with `resupply:<liquidation-id>` in the transaction column. Sum realized profit across all entries and exclude fee entries from trade counts. The TUI does this automatically.
+
+### Reconcile a missing wallet offer
+
+Stop the daemon and check the full call window in Lending for the borrower and debt pool. Check the synced Main ledger through its latest block for the offer debit. If either history is incomplete or a match is possible, keep the intent open.
+
+Record both evidence references only after verifying that the call cannot execute and no debit landed. The command records your verification in the existing journal. It refuses intents updated within 15 minutes, supply-funded intents and saved acceptances.
+
+```bash
+liquidator wallet-intent-absent <intent-id> --db-path <journal> \
+  --lending-evidence "<checked event range>" --ledger-evidence "<checked block range>"
+```
+
 ### Attachable TUI
 
 ```bash

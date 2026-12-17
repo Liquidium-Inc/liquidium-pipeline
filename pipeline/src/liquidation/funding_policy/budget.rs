@@ -84,7 +84,12 @@ impl FundingBudget {
                     (SelectedFunding::Wallet, available, candidate.wallet_fee_budget.clone())
                 }
                 FundingSource::Supply => match self.supply_capacity(candidate, ledger) {
-                    Ok((profile, capacity)) => (SelectedFunding::Supply { profile }, capacity, Nat::from(0u8)),
+                    // Charges both refill fees to profit without reducing the available repayment.
+                    Ok((profile, capacity)) => (
+                        SelectedFunding::Supply { profile },
+                        capacity,
+                        candidate.debt_asset.fee() * 2u8,
+                    ),
                     Err(reason) => {
                         supply_block = Some(reason);
                         continue;
