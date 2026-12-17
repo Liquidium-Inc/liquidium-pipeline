@@ -634,7 +634,10 @@ impl LiquidationIntentStore for SqliteWalStore {
         diesel::sql_query(
             "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
              created_at, updated_at FROM liquidation_intents WHERE status = ? OR
-             (status = ? AND updated_at < ? AND EXISTS (SELECT 1 FROM main_claims WHERE id = intent_id)) ORDER BY created_at ASC",
+             (status = ? AND updated_at < ? AND NOT EXISTS (
+                 SELECT 1 FROM liquidation_supply_ingress AS ingress
+                 WHERE ingress.intent_id = liquidation_intents.intent_id
+             )) ORDER BY created_at ASC",
         )
         .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
         .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
@@ -831,6 +834,23 @@ pub(in crate::persistance) mod tests {
         store.create_submitting("intent-1", &receipt.request).await.unwrap();
         store.mark_accepted("intent-1", "42", &receipt).await.unwrap();
         store.get_result("42").await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wallet_submission_reaches_recovery_without_restart() {
+        use diesel::RunQueryDsl;
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
+        store.create_submitting("cancelled", &request()).await.unwrap();
+        assert!(store.list_ambiguous().await.unwrap().is_empty());
+        diesel::sql_query("UPDATE liquidation_intents SET updated_at = 0")
+            .execute(&mut store.get_conn().unwrap())
+            .unwrap();
+        let entries = store.list_ambiguous().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].intent_id, "cancelled");
+        assert!(store.list_ambiguous_supply().await.unwrap().is_empty());
     }
 
     #[tokio::test]
