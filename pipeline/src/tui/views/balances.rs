@@ -68,20 +68,29 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     let address_lines = balance_address_lines(app);
     // Keeps every panel in the same place when opening or closing a transfer.
-    let address_height = 18.min(layout[1].height.saturating_sub(10));
+    let address_height = layout[1].height.saturating_sub(10).clamp(5, 18);
     let content = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(10), Constraint::Length(address_height)])
+        .constraints([Constraint::Min(0), Constraint::Length(address_height)])
         .split(layout[1]);
     let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(content[0]);
 
+    let addresses = Paragraph::new(address_lines).wrap(Wrap { trim: false });
+    let height = content[1].height.saturating_sub(2);
+    let rows = addresses.line_count(content[1].width.saturating_sub(2));
+    let last = u16::try_from(rows).unwrap_or(u16::MAX).saturating_sub(height);
+    let offset = app.address_scroll.get().min(last);
+    app.address_scroll.set(offset);
+    let title = if last == 0 {
+        " Deposit addresses ".to_owned()
+    } else {
+        format!(" Deposit addresses · PgUp/PgDn · {}/{} ", offset + 1, last + 1)
+    };
     f.render_widget(
-        Paragraph::new(address_lines)
-            .block(super::panel_block(" Deposit addresses "))
-            .wrap(Wrap { trim: false }),
+        addresses.block(super::panel_block(title)).scroll((offset, 0)),
         content[1],
     );
 
