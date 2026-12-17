@@ -29,7 +29,9 @@ use super::withdraw::build_withdrawable_assets;
 use super::{input, withdraw};
 
 pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
-    let sock_path = opts.sock_path;
+    use crate::control_plane::SupplyBackend;
+    let explicit_socket = opts.sock_path.is_some();
+    let sock_path = opts.sock_path.unwrap_or_else(crate::control_plane::default_sock_path);
     let unit_name = opts.unit_name;
     let log_file = opts.log_file;
 
@@ -41,9 +43,16 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("init context failed: {e}"))?;
     let ctx = Arc::new(ctx);
 
-    if let Err(error) = super::supply_runtime::initialize(&ctx, &sock_path).await {
-        tracing::warn!("manual supply journal initialization failed: {error}");
-    }
+    let supply_backend = if explicit_socket {
+        SupplyBackend::Daemon
+    } else {
+        super::supply_runtime::initialize(&ctx, &sock_path)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!("manual supply journal initialization failed: {error}");
+                SupplyBackend::Daemon
+            })
+    };
 
     let _terminal_guard = TerminalGuard::enter()?;
     // Opened before the keyboard thread starts, so a hangup right after startup is still seen on the same terminal.
@@ -76,6 +85,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     tokio::spawn(super::supply_runtime::poll_history(
         ctx.clone(),
         sock_path.clone(),
+        supply_backend,
         ui_tx.clone(),
         stop.clone(),
         supply_ids,
@@ -273,6 +283,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         share_profile: ShareProfileStatus::Loading,
         low_balance_thresholds: std::env::var("LOW_BALANCE_THRESHOLDS").unwrap_or_default(),
         opportunity_filter: cfg.opportunity_account_filter.iter().map(|p| p.to_text()).collect(),
+        supply_backend,
         control_socket: sock_path.display().to_string(),
         log_source: describe_log_source(&unit_name, log_file.as_deref()),
         db_path: cfg.db_path.clone(),

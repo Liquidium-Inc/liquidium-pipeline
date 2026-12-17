@@ -62,6 +62,34 @@ fn address_app() -> App {
 }
 
 #[test]
+fn short_assets_table_scrolls_to_the_selected_balance() {
+    let mut app = address_app();
+    app.balances.as_mut().unwrap().rows = (1..=24)
+        .map(|index| BalanceRowData {
+            funding: None,
+            asset: position(index, &format!("coin{index}")).asset,
+            main: format!("balance{index}"),
+            trader: "0".into(),
+            recovery: "0".into(),
+            bridge: "0".into(),
+        })
+        .collect();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+    for index in [23, 12, 0] {
+        app.balances_selected = index;
+        terminal.draw(|frame| draw_balances(frame, frame.size(), &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains(&format!("balance{}", index + 1)));
+    }
+}
+
+#[test]
 fn a_failed_refresh_keeps_the_last_known_supply_and_a_later_success_clears_the_error() {
     let mut app = test_app();
     let position = position(1, "ckBTC");

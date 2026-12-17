@@ -88,6 +88,8 @@ use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 
 #[derive(QueryableByName)]
 struct Held {
+    #[diesel(sql_type = Integer)]
+    pending: i32,
     #[diesel(sql_type = Text)]
     liq_id: String,
     #[diesel(sql_type = Text)]
@@ -95,6 +97,7 @@ struct Held {
 }
 
 enum Recipient {
+    Closed(String),
     Manual(SupplyOperation),
     Watcher(String, LiqMetaWrapper),
 }
@@ -103,12 +106,13 @@ impl Recipient {
     fn id(&self) -> &str {
         match self {
             Self::Manual(op) => &op.request.id,
-            Self::Watcher(id, _) => id,
+            Self::Watcher(id, _) | Self::Closed(id) => id,
         }
     }
 
     fn settle(self, conn: &mut SqliteConnection, block: &str, part: Contribution, outflow: String) -> Result<()> {
         let changed = match self {
+            Self::Closed(_) => return Ok(()),
             Self::Manual(mut op) => {
                 let token = op
                     .token
@@ -178,7 +182,9 @@ impl SqliteWalStore {
                 return Ok(false);
             }
             let mut candidates = Vec::new();
-            for row in diesel::sql_query("SELECT state_json FROM supply_operations WHERE active = 1 AND pool = ?")
+            for row in diesel::sql_query("SELECT state_json FROM supply_operations WHERE pool = ?
+                AND (active = 1 OR CASE WHEN json_valid(state_json) THEN
+                    json_type(state_json, '$.phase.PayoutUnresolved') = 'object' END)")
                 .bind::<Text, _>(query.pool.to_text()).load::<JsonRow>(conn)?
             {
                 let op = row.operation()?;
@@ -191,11 +197,19 @@ impl SqliteWalStore {
                     SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
                     phase => phase,
                 };
-                if let SupplyPhase::AwaitingPayout { amount, outflow_id, after_index } = phase {
-                    candidates.push((outflow_id.clone(), amount.clone(), *after_index, Recipient::Manual(op)));
+                match phase {
+                    SupplyPhase::AwaitingPayout { amount, outflow_id, after_index } => {
+                        candidates.push((outflow_id.clone(), amount.clone(), *after_index, Recipient::Manual(op)));
+                    }
+                    SupplyPhase::PayoutUnresolved { amount, outflow_id, after_index, .. } => {
+                        candidates.push((outflow_id.clone(), amount.clone(), *after_index, Recipient::Closed(op.request.id)));
+                    }
+                    _ => {}
                 }
             }
-            for row in diesel::sql_query("SELECT liq_id, meta_json FROM liquidation_results WHERE status IN (?, ?)")
+            for row in diesel::sql_query("SELECT liq_id, meta_json, status IN (?1, ?2) AS pending FROM liquidation_results
+                WHERE status IN (?1, ?2) OR CASE WHEN json_valid(meta_json) THEN
+                    json_array_length(meta_json, '$.share_holding.unresolved_payouts') > 0 END")
                 .bind::<Integer, _>(ResultStatus::HeldAsShares as i32)
                 .bind::<Integer, _>(ResultStatus::OperatorRequired as i32).load::<Held>(conn)?
             {
@@ -205,9 +219,20 @@ impl SqliteWalStore {
                 let destination = if request.swap_args.is_some() { trader } else { main };
                 if holding.pool == query.pool && destination == query.destination
                     && request.collateral_asset.asset_id() == query.token.asset_id()
-                    && let Some(OpenWithdraw::Accepted { amount, outflow_id, after_index, .. }) = &holding.open
                 {
-                    candidates.push((outflow_id.clone(), amount.clone(), *after_index, Recipient::Watcher(row.liq_id, meta)));
+                    for closed in &holding.unresolved_payouts {
+                        candidates.push((
+                            closed.outflow_id.clone(),
+                            closed.amount.clone(),
+                            closed.after_index,
+                            Recipient::Closed(row.liq_id.clone()),
+                        ));
+                    }
+                    if row.pending != 0
+                        && let Some(OpenWithdraw::Accepted { amount, outflow_id, after_index, .. }) = &holding.open
+                    {
+                        candidates.push((outflow_id.clone(), amount.clone(), *after_index, Recipient::Watcher(row.liq_id, meta)));
+                    }
                 }
             }
             let mut members = Vec::new();
@@ -222,7 +247,7 @@ impl SqliteWalStore {
                 let (outflow, _, _, recipient) = candidates.swap_remove(index);
                 members.push((outflow, recipient, part));
             }
-            if !members.iter().any(|(id, _, _)| id == &query.outflow_id) { return Ok(false); }
+            if !members.iter().any(|(id, recipient, _)| id == &query.outflow_id && !matches!(recipient, Recipient::Closed(_))) { return Ok(false); }
             for (outflow, recipient, part) in members {
                 diesel::sql_query("INSERT INTO payout_members(network,ledger,block,pool,outflow,input,owner_id,net)
                                    VALUES (?,?,?,?,?,?,?,?)")

@@ -1,7 +1,7 @@
 //! Runs manual pool operations locally, or forwards them while the daemon owns the database.
 use crate::{
     context::PipelineContext,
-    control_plane::{SupplyRoute, daemon_supply_history, run_supply_command, supply_route},
+    control_plane::{SupplyBackend, SupplyRoute, daemon_supply_history, run_supply_command, supply_route},
     liquidation::supply_service::{
         SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyPhase, SupplyRequest,
     },
@@ -24,27 +24,38 @@ fn operations(ctx: Arc<PipelineContext>) -> Result<Arc<SupplyOperations>, Supply
     Ok(SupplyOperations::new(ctx, Arc::new(wal)))
 }
 
-/// Initializes the local journal only when no daemon is using the execution database.
-pub(super) async fn initialize(ctx: &PipelineContext, socket: &Path) -> Result<(), SupplyError> {
-    if let Some(SupplyRoute::Standalone(_lease)) = supply_route(socket, Path::new(&ctx.config.db_path)).await? {
-        SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
+/// Pins the session to the first journal, including when a selected daemon is temporarily down.
+pub(super) async fn initialize(ctx: &PipelineContext, socket: &Path) -> Result<SupplyBackend, SupplyError> {
+    match supply_route(socket, Path::new(&ctx.config.db_path)).await? {
+        Some(SupplyRoute::Standalone(_lease)) => {
+            SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
+            Ok(SupplyBackend::Standalone)
+        }
+        Some(SupplyRoute::Daemon) | None => Ok(SupplyBackend::Daemon),
     }
-    Ok(())
 }
 
 /// Journals the request locally or sends the same id to the daemon without retrying an uncertain reply.
 pub(super) async fn submit(
     ctx: Arc<PipelineContext>,
     socket: &Path,
+    backend: SupplyBackend,
     request: SupplyRequest,
 ) -> Result<SupplyOperation, SupplyError> {
-    run_supply_command(socket, SupplyCommand::Submit(request), std::future::ready(Ok(ctx))).await
+    run_supply_command(
+        socket,
+        Some(backend),
+        SupplyCommand::Submit(request),
+        std::future::ready(Ok(ctx)),
+    )
+    .await
 }
 
 /// Polls daemon supply history independently of the local execution journal.
 pub(super) async fn poll_history(
     ctx: Arc<PipelineContext>,
     socket: PathBuf,
+    backend: SupplyBackend,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     stop: Arc<AtomicBool>,
     tracked: watch::Receiver<Vec<String>>,
@@ -60,12 +71,15 @@ pub(super) async fn poll_history(
         }
         let started_at = Instant::now();
         let ids = tracked.borrow().clone();
-        let (standalone, result) = match daemon_supply_history(&socket, &ids).await {
-            Ok(Some(operations)) => (false, Ok(operations)),
-            Ok(None) => (true, local_history(&ctx.config.db_path, &mut local_store, ids).await),
-            Err(error) => (false, Err(error.to_string())),
+        let result = match backend {
+            SupplyBackend::Daemon => match daemon_supply_history(&socket, &ids).await {
+                Ok(Some(operations)) => Ok(operations),
+                Ok(None) => Err(format!("daemon unavailable at {}", socket.display())),
+                Err(error) => Err(error.to_string()),
+            },
+            SupplyBackend::Standalone => local_history(&ctx.config.db_path, &mut local_store, ids).await,
         };
-        let advance_supply = standalone
+        let advance_supply = backend == SupplyBackend::Standalone
             && result.as_ref().is_ok_and(|operations| {
                 operations
                     .iter()

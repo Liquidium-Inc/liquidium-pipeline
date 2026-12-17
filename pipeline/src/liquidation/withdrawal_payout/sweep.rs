@@ -1,6 +1,6 @@
 //! Proves which pool credits funded a sweep into one destination.
 use super::*;
-use liquidium_pipeline_connectors::backend::ledger_history_backend::AccountEntry;
+use liquidium_pipeline_connectors::backend::ledger_history_backend::{AccountEntry, OtherMovement};
 use std::collections::VecDeque;
 
 #[derive(Debug)]
@@ -23,6 +23,25 @@ pub(crate) fn source(pool: Principal, destination: Principal) -> Account {
     }
 }
 
+struct Input {
+    amount: Nat,
+    outflow: Option<(LedgerTransfer, Option<Nat>)>,
+}
+
+/// Removes prior debits and leaves any partially spent input unattributed.
+fn consume(pending: &mut VecDeque<Input>, mut amount: Nat) -> Option<()> {
+    while amount != 0u8 {
+        let input = pending.front_mut()?;
+        if input.amount > amount {
+            input.amount -= amount;
+            input.outflow = None;
+            break;
+        }
+        amount -= pending.pop_front()?.amount;
+    }
+    Some(())
+}
+
 /// Replays account history from zero and consumes only the prefix present at each sweep snapshot.
 pub(crate) fn prove(
     pool: Principal,
@@ -38,58 +57,78 @@ pub(crate) fn prove(
             return None;
         }
         last = Some(entry.index);
-        let (transfer, fee) = entry.transfer?;
-        if transfer.index != entry.index || transfer.amount == 0u8 {
-            return None;
-        }
-        if is_ledger_account(&transfer.to, account) && is_default_account(&transfer.from, pool) {
-            pending.push_back((transfer, fee));
+        let Some((transfer, fee)) = entry.transfer else {
+            match entry.other? {
+                OtherMovement::Credit(to, amount) if is_ledger_account(&to, account) && amount != 0u8 => {
+                    pending.push_back(Input { amount, outflow: None });
+                }
+                OtherMovement::Debit(from, amount) if is_ledger_account(&from, account) => consume(&mut pending, amount?)?,
+                _ => {}
+            }
             continue;
-        }
-        if !is_ledger_account(&transfer.from, account) || !is_default_account(&transfer.to, destination) {
+        };
+        if transfer.index != entry.index {
             return None;
+        }
+        let incoming = is_ledger_account(&transfer.to, account);
+        if !is_ledger_account(&transfer.from, account) {
+            if incoming && transfer.amount != 0u8 {
+                pending.push_back(Input {
+                    amount: transfer.amount.clone(),
+                    outflow: is_default_account(&transfer.from, pool).then_some((transfer, fee)),
+                });
+            }
+            continue;
         }
         let fee = fee?;
         let gross = transfer.amount.clone() + fee.clone();
+        if transfer.index != payout.index {
+            consume(&mut pending, if incoming { fee } else { gross })?;
+            continue;
+        }
+        if &transfer != payout || !is_default_account(&transfer.to, destination) || transfer.amount == 0u8 {
+            return None;
+        }
         let mut sum = Nat::from(0u8);
         let mut inputs = Vec::new();
         while sum < gross {
             let input = pending.pop_front()?;
-            sum += input.0.amount.clone();
+            sum += input.amount.clone();
             inputs.push(input);
         }
         if sum != gross {
             return None;
         }
-        if transfer.index == payout.index {
-            if &transfer != payout {
-                return None;
-            }
-            return allocate(inputs, fee, gross);
-        }
+        return allocate(inputs, fee, gross);
     }
     None
 }
 
 /// Distributes indivisible fee units by largest remainder and then by earliest input.
-fn allocate(inputs: Vec<(LedgerTransfer, Option<Nat>)>, fee: Nat, gross: Nat) -> Option<Vec<Contribution>> {
+fn allocate(inputs: Vec<Input>, fee: Nat, gross: Nat) -> Option<Vec<Contribution>> {
     let mut remainder = fee.clone();
     let mut order = Vec::new();
-    let mut parts = Vec::new();
-    for (index, (input, first_fee)) in inputs.into_iter().enumerate() {
+    let mut costs = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
         let weighted = fee.clone() * input.amount.clone();
         let cost = weighted.clone() / gross.clone();
         remainder -= cost.clone();
         order.push((std::cmp::Reverse(weighted % gross.clone()), index));
-        parts.push(Contribution {
-            net: input.amount.clone() - cost,
-            input,
-            fee: first_fee?,
-        });
+        costs.push(cost);
     }
     order.sort_unstable();
     for (_, index) in order.into_iter().take(usize::try_from(&remainder.0).ok()?) {
-        parts[index].net -= 1u8;
+        costs[index] += 1u8;
+    }
+    let mut parts = Vec::new();
+    for (credit, cost) in inputs.into_iter().zip(costs) {
+        if let Some((input, fee)) = credit.outflow {
+            parts.push(Contribution {
+                net: credit.amount - cost,
+                input,
+                fee: fee?,
+            });
+        }
     }
     parts.iter().all(|part| part.net != 0u8).then_some(parts)
 }

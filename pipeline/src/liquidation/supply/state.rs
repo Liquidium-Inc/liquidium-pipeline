@@ -112,6 +112,7 @@ pub enum SupplyPhase {
         after_index: u64,
     },
     PayoutUnresolved {
+        after_index: u64,
         outflow_id: String,
         amount: Nat,
         reason: String,

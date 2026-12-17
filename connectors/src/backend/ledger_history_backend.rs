@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use candid::{CandidType, Encode, Nat, Principal, Reserved};
+use candid::{CandidType, Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use serde::Deserialize;
 
@@ -35,8 +35,15 @@ pub struct LedgerTransfer {
 }
 
 #[derive(Debug, Clone)]
+pub enum OtherMovement {
+    Credit(LedgerParty, Nat),
+    Debit(LedgerParty, Option<Nat>),
+}
+
+#[derive(Debug, Clone)]
 pub struct AccountEntry {
     pub created_at: Option<u64>,
+    pub other: Option<OtherMovement>,
     pub index: u64,
     pub transfer: Option<(LedgerTransfer, Option<Nat>)>,
 }
@@ -144,12 +151,21 @@ struct IcpTokens {
     e8s: u64,
 }
 
-/// The operations of the ICP index. The bot uses only a transfer.
+/// Decodes the fields needed to replay changes to one ICP account.
 #[derive(CandidType, Deserialize)]
 enum IcpOperation {
-    Approve(Reserved),
-    Burn(Reserved),
-    Mint(Reserved),
+    Approve {
+        from: String,
+        fee: IcpTokens,
+    },
+    Burn {
+        from: String,
+        amount: IcpTokens,
+    },
+    Mint {
+        to: String,
+        amount: IcpTokens,
+    },
     Transfer {
         to: String,
         from: String,
@@ -172,6 +188,15 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             return Ok(entries
                 .into_iter()
                 .map(|entry| {
+                    let other = match &entry.transaction.operation {
+                        IcpOperation::Approve { from, fee: amount } | IcpOperation::Burn { from, amount } => {
+                            Some(OtherMovement::Debit(LedgerParty::AccountId(from.clone()), Some(amount.e8s.into())))
+                        }
+                        IcpOperation::Mint { to, amount } => {
+                            Some(OtherMovement::Credit(LedgerParty::AccountId(to.clone()), amount.e8s.into()))
+                        }
+                        IcpOperation::Transfer { .. } => None,
+                    };
                     let transfer = match entry.transaction.operation {
                         IcpOperation::Transfer { to, from, amount, fee } => Some((
                             LedgerTransfer {
@@ -188,6 +213,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                     };
                     AccountEntry {
                         created_at: entry.transaction.created_at_time.map(|time| time.timestamp_nanos),
+                        other,
                         index: entry.id,
                         transfer,
                     }
@@ -213,9 +239,16 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                         item.fee,
                     )
                 });
+                let other = match (tx.mint, tx.burn, tx.approve) {
+                    (Some(mint), None, None) => Some(OtherMovement::Credit(LedgerParty::Account(mint.to), mint.amount)),
+                    (None, Some(burn), None) => Some(OtherMovement::Debit(LedgerParty::Account(burn.from), Some(burn.amount))),
+                    (None, None, Some(approval)) => Some(OtherMovement::Debit(LedgerParty::Account(approval.from), approval.fee)),
+                    _ => None,
+                };
                 AccountEntry {
                     index,
                     transfer,
+                    other,
                     created_at,
                 }
             })

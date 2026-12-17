@@ -84,6 +84,29 @@ async fn a_held_row_is_withdrawn_and_enqueued_with_the_arrived_amount() {
 }
 
 #[tokio::test]
+async fn a_paid_holding_is_released_while_another_debit_is_uncertain() {
+    let fixture = Fixture::with_rows(vec![
+        held_record("7", SEIZED, 100, true),
+        held_record("8", SEIZED, 200, true),
+    ])
+    .await;
+    with_submitting_withdraw(&fixture, None, now_ts()).await;
+    let (mut parked, _) = fixture.row("7").await;
+    parked.status = ResultStatus::OperatorRequired;
+    fixture.wal.upsert_result(parked).await.unwrap();
+    let (mut paid, mut wrapper) = fixture.row("8").await;
+    let holding = wrapper.share_holding.as_mut().unwrap();
+    holding.withdrawn = SEIZED.into();
+    holding.arrived = (SEIZED - 20).into();
+    encode_meta(&mut paid, &wrapper).unwrap();
+    fixture.wal.upsert_result(paid).await.unwrap();
+
+    fixture.tick(MockSharePositions::new()).await;
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::OperatorRequired);
+    assert_eq!(fixture.row("8").await.0.status, ResultStatus::Enqueued);
+}
+
+#[tokio::test]
 async fn a_pool_without_liquidity_sends_no_withdraw() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
     let mut positions = MockSharePositions::new();

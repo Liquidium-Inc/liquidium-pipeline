@@ -81,7 +81,8 @@ impl OperatorConsole for OperatorDesk {
             None => None,
         };
         if let ReconcileAction::Answer(OperatorDecision::Landed { receipt }) = &request.action
-            && request.leg_id.is_none() && pool.is_some()
+            && request.leg_id.is_none()
+            && pool.is_some()
             && let Some(row) = wal_load(self.wal.as_ref(), &request.liq_id).await?
             && row.status == ResultStatus::OperatorRequired
             && let Some(meta) = decode_receipt_wrapper(&row)?
@@ -240,10 +241,21 @@ impl MultiVenueFinalizer {
                 if reason.trim().is_empty() || request.leg_id.is_some() {
                     return Err("provide a reason for closing the share payout".into());
                 }
-                let Some(OpenWithdraw::Accepted { outflow_id, amount, .. }) = holding.open.take() else {
+                let Some(OpenWithdraw::Accepted {
+                    outflow_id,
+                    amount,
+                    after_index,
+                    ..
+                }) = holding.open.take()
+                else {
                     return Err("expected an accepted withdrawal".into());
                 };
-                holding.unresolved_payouts.push((outflow_id, amount, reason.clone()));
+                holding.unresolved_payouts.push(crate::persistance::ClosedPayout {
+                    outflow_id,
+                    amount,
+                    after_index,
+                    reason: reason.clone(),
+                });
                 row.status = if holding.remaining() == 0u8 && holding.arrived == 0u8 {
                     ResultStatus::Unresumable
                 } else {
