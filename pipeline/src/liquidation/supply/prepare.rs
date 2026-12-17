@@ -55,7 +55,7 @@ impl SupplyOperations {
     async fn prepare_request(&self, operation: &mut SupplyOperation) -> Result<(), PreparationError> {
         let pool = operation.request.pool;
         let deposit = matches!(operation.request.action, SupplyAction::Deposit { .. });
-        let token = self.checked_pool_token(pool, deposit).await?;
+        let token = self.checked_pool_token(pool).await?;
         operation.token = Some(token.clone());
         let profile = self
             .supply_profile(operation.owner, deposit && operation.resupply.is_none())
@@ -79,17 +79,7 @@ impl SupplyOperations {
     }
 
     /// Returns a registered pool's token only when manual supply changes are allowed.
-    async fn checked_pool_token(&self, pool: Principal, deposit: bool) -> Result<ChainToken, PreparationError> {
-        // Blocks withdrawals against held liquidation shares and all actions during uncertain share changes.
-        if self
-            .wal
-            .liquidation_supply_busy(pool, deposit)
-            .map_err(|e| e.to_string())?
-        {
-            return Err(PreparationError::Rejected(
-                "pool has liquidation-owned shares or an unresolved share withdrawal/payout".into(),
-            ));
-        }
+    async fn checked_pool_token(&self, pool: Principal) -> Result<ChainToken, PreparationError> {
         let pools = list_supply_pools(self.ctx.agent.as_ref(), self.ctx.config.lending_canister).await?;
         let pool_info = pools
             .iter()

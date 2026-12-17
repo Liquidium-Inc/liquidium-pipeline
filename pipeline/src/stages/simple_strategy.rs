@@ -386,8 +386,14 @@ where
         for asset in debt_assets {
             if let ChainToken::Icp { ledger, .. } = asset {
                 if let Some(eligibility) = &self.supply_eligibility
-                    && eligibility.wallet_is_reserved(ledger)?
+                    && let Some(capacity) = eligibility.wallet_capacity(ledger).await
                 {
+                    match capacity {
+                        Ok(available) => {
+                            balances.insert(ledger, available);
+                        }
+                        Err(error) => warn!("wallet balance for {ledger} is unavailable: {error}"),
+                    }
                     continue;
                 }
                 match self.account_service.get_balance(&asset.asset_id()).await {

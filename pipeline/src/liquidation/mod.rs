@@ -5,6 +5,7 @@ pub mod funding_policy;
 pub mod intent_recovery;
 pub mod ledger_party_utils;
 pub mod lending_queries;
+mod lending_history;
 pub mod liquidation_math;
 pub mod payout_policy;
 pub(crate) mod resupply_proceeds;

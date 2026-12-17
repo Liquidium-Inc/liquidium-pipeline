@@ -140,13 +140,23 @@ pub trait IcpBackend: Send + Sync {
     async fn icrc2_approve(&self, ledger: Principal, args: ApproveArgs) -> Result<Nat, String>;
 }
 
+type SaveIngress =
+    dyn Fn(&ic_agent::agent::signed::SignedUpdate) -> Result<Option<ic_agent::RequestId>, String> + Send + Sync;
+
 pub struct IcpBackendImpl<A: PipelineAgent> {
+    journal: Option<Arc<SaveIngress>>,
     pub agent: Arc<A>,
 }
 
 impl<A: PipelineAgent> IcpBackendImpl<A> {
     pub fn new(agent: Arc<A>) -> Self {
-        Self { agent }
+        Self { agent, journal: None }
+    }
+
+    /// Saves the request ID before sending a journaled transfer.
+    pub fn with_ingress(mut self, journal: Arc<SaveIngress>) -> Self {
+        self.journal = Some(journal);
+        self
     }
 
     async fn query<R>(&self, ledger: Principal, method: &str, arg: impl CandidType) -> Result<R, String>
@@ -162,7 +172,30 @@ impl<A: PipelineAgent> IcpBackendImpl<A> {
         R: CandidType + DeserializeOwned + 'static,
     {
         let arg_blob = Encode!(&arg).map_err(|e| format!("encode args: {e}"))?;
-        self.agent.call_update::<R>(&ledger, method, arg_blob).await
+        let Some(journal) = &self.journal else {
+            return self.agent.call_update::<R>(&ledger, method, arg_blob).await;
+        };
+        let update = self
+            .agent
+            .agent()
+            .update(&ledger, method)
+            .with_arg(arg_blob)
+            .sign()
+            .map_err(|error| error.to_string())?;
+        if let Some(previous) = journal(&update)? {
+            use ic_agent::agent::RequestStatusResponse;
+            match self.agent.read_ingress_status(ledger, &previous).await {
+                Ok(RequestStatusResponse::Replied(reply)) => {
+                    return candid::decode_one(&reply.arg).map_err(|error| error.to_string());
+                }
+                Ok(RequestStatusResponse::Processing | RequestStatusResponse::Received) => {
+                    return Err("original transfer is processing".into());
+                }
+                _ => {}
+            }
+        }
+        let bytes = self.agent.call_signed_update(&update).await?;
+        candid::decode_one(&bytes).map_err(|error| error.to_string())
     }
 }
 

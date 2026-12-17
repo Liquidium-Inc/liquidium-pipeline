@@ -172,6 +172,7 @@ fn sweep_carries_dust_and_excludes_a_credit_after_the_snapshot() {
     let source = sweep::source(q.pool, q.destination);
     let payout = transfer(15, source, q.destination.into(), 100, None);
     let entry = |tx: LedgerTransfer| AccountEntry {
+        created_at: None,
         index: tx.index,
         transfer: Some((tx, Some(Nat::from(2u8)))),
     };

@@ -151,6 +151,7 @@ impl Tab {
 pub(super) struct BalanceRowData {
     pub(super) asset: AssetId,
     pub(super) main: String,
+    pub(super) funding: Option<String>,
     pub(super) trader: String,
     pub(super) recovery: String,
     pub(super) bridge: String,
@@ -173,6 +174,7 @@ pub(super) struct SupplyBalance {
     pub(super) pool: LendingSupplyPool,
     pub(super) supplied: Result<ChainTokenAmount, SupplyQueryError>,
     pub(super) deposit_address: SupplyDepositAddress,
+    pub(super) claims: Option<String>,
 }
 
 #[derive(Clone, Debug)]

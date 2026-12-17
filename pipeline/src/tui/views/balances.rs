@@ -15,6 +15,9 @@ use crate::liquidation::supply_service::SupplyPhase;
 pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     if let Some(b) = &app.balances {
+        if let Some(details) = b.rows.get(app.balances_selected).and_then(|row| row.funding.as_ref()) {
+            lines.push(Line::from(details.clone()));
+        }
         lines.push(Line::from(format!("Updated @ {}", b.at.format("%H:%M:%S"))));
         lines.push(Line::from(
             "Keys: ↑/↓ select · w transfer · d MEXC address · b refresh",
@@ -242,6 +245,9 @@ fn balance_address_lines(app: &App) -> Vec<Line<'static>> {
                     Style::default().fg(Color::Green),
                 )));
                 append_pool_deposit_address(&mut pools, entry);
+                if let Some(claims) = &entry.claims {
+                    pools.push(Line::from(claims.clone()));
+                }
                 pools.push(Line::from(""));
             }
         }

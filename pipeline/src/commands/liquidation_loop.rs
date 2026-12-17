@@ -260,6 +260,7 @@ async fn init(
         ctx.approval_state.clone(),
         config.get_liquidation_funding(),
     )
+    .with_wallet_journal(db.clone(), config.ic_url.clone())
     .with_watchdog(slack_watchdog.clone());
 
     if config
@@ -386,6 +387,7 @@ async fn init(
     let positions = share_positions(&ctx);
     let funding = config.get_liquidation_funding();
     let supply_eligibility = Arc::new(LiveSupplyEligibility {
+        network: config.ic_url.clone(),
         agent: agent.clone(),
         positions: positions.clone(),
         reservations: db.clone(),

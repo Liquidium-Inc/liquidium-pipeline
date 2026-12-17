@@ -87,12 +87,13 @@ pub trait SupplyEligibilityReader: Send + Sync {
         Ok(Default::default())
     }
 
-    fn wallet_is_reserved(&self, _ledger: Principal) -> Result<bool, String> {
-        Ok(false)
+    async fn wallet_capacity(&self, _ledger: Principal) -> Option<Result<Nat, String>> {
+        None
     }
 }
 
 pub struct LiveSupplyEligibility<A> {
+    pub network: String,
     pub agent: Arc<A>,
     pub positions: Arc<dyn SharePositions>,
     pub reservations: Arc<SqliteWalStore>,
@@ -120,10 +121,13 @@ impl<A: PipelineAgent> SupplyEligibilityReader for LiveSupplyEligibility<A> {
         self.reservations.pending_debts().map_err(|error| error.to_string())
     }
 
-    fn wallet_is_reserved(&self, ledger: Principal) -> Result<bool, String> {
-        self.reservations
-            .wallet_funding_is_held(ledger)
-            .map_err(|error| error.to_string())
+    async fn wallet_capacity(&self, ledger: Principal) -> Option<Result<Nat, String>> {
+        Some(
+            self.reservations
+                .refresh_main(self.agent.as_ref(), &self.network, self.caller, ledger)
+                .await
+                .map_err(|error| error.to_string()),
+        )
     }
 }
 

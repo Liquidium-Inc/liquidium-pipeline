@@ -80,6 +80,9 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         amount: Nat,
         expiry_timestamp: Option<u64>,
     ) -> Result<(), String> {
+        if self.recover_withdrawal(entry).await? {
+            return Ok(());
+        }
         let Some(expiry_timestamp) = expiry_timestamp else {
             return self
                 .park(

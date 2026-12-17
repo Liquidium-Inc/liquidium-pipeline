@@ -107,16 +107,23 @@ impl SupplyOperations {
             SupplyWallet::Recovery => &self.ctx.recovery_service,
             SupplyWallet::Bridge => &self.ctx.bridge_service,
         };
-        let balance = balance_service.get_balance(&token.asset_id()).await?;
-        let reserved = if source == SupplyWallet::Main {
-            let ledger = ledger_of(&token)?;
+        let spendable = if source == SupplyWallet::Main && operation.resupply.is_none() {
             self.wal
-                .reserved_resupply_proceeds(ledger, operation.owner, Some(&operation.request.id))
+                .refresh_main(
+                    self.ctx.agent.as_ref(),
+                    &operation.ic_url,
+                    operation.owner,
+                    ledger_of(&token)?,
+                )
+                .await
                 .map_err(|error| error.to_string())?
         } else {
-            Nat::from(0u8)
+            let balance = balance_service.get_balance(&token.asset_id()).await?;
+            match &operation.resupply {
+                Some(deposit) => balance.value.min(deposit.proceeds.received.clone()),
+                None => balance.value,
+            }
         };
-        let spendable = crate::utils::nat_saturating_sub(&balance.value, &reserved);
         let fee = token.fee();
         // Leaves the sending fee in the source wallet when depositing all available funds.
         let available = crate::utils::nat_saturating_sub(&spendable, &fee);
@@ -167,14 +174,18 @@ impl SupplyOperations {
                     .map_err(|_| "invalid pool subaccount length".to_string())?,
             ),
         });
-        let sender = self.sender(source).await?;
-        let prepared = sender
-            .prepare(&OutboundIntent {
+        let sender = self.sender(source, &operation.request.id).await?;
+        let prepared = sender.prepare_with_fee(
+            &OutboundIntent {
                 token,
                 to,
                 amount_native: amount.clone(),
-            })
-            .await?;
+            },
+            fee.clone(),
+        )?;
+        if source == SupplyWallet::Main && operation.resupply.is_none() {
+            operation.main_debit = Some(amount.clone() + fee.clone());
+        }
         operation.resupply_wallet_debit = operation.resupply.as_ref().map(|_| amount + fee);
         operation.phase = SupplyPhase::Funding {
             prepared,
@@ -229,7 +240,7 @@ impl SupplyOperations {
         .await
         .map_err(|e| e.to_string())?;
         let subaccount = self.deposit_subaccount(profile, pool).await?;
-        let sender = self.sender(source).await?;
+        let sender = self.sender(source, &operation.request.id).await?;
         send_deposit_funding(&self.wal, operation, &sender, subaccount).await
     }
 
@@ -263,15 +274,23 @@ impl SupplyOperations {
     }
 
     /// Uses the selected wallet's signing identity and source account.
-    async fn sender(&self, wallet: SupplyWallet) -> Result<IcpSender<IcpBackendImpl<ic_agent::Agent>>, String> {
+    async fn sender(
+        &self,
+        wallet: SupplyWallet,
+        id: &str,
+    ) -> Result<IcpSender<IcpBackendImpl<ic_agent::Agent>>, String> {
         let identity = match wallet {
             SupplyWallet::Main => self.ctx.config.liquidator_identity.clone(),
             SupplyWallet::Trader | SupplyWallet::Recovery => self.ctx.config.trader_identity.clone(),
             SupplyWallet::Bridge => self.ctx.config.bridge_ic_identity.clone(),
         };
         let agent = Arc::new(build_ic_agent(&self.ctx.config.ic_url, identity)?);
+        let wal = self.wal.clone();
+        let id = id.to_owned();
         Ok(IcpSender::new(
-            Arc::new(IcpBackendImpl::new(agent)),
+            Arc::new(IcpBackendImpl::new(agent).with_ingress(Arc::new(move |update| {
+                wal.track_transfer(&id, update).map_err(|error| error.to_string())
+            }))),
             wallet.account(&self.ctx),
         ))
     }

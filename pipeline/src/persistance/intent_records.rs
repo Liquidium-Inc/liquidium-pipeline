@@ -83,6 +83,8 @@ pub trait LiquidationIntentStore: Send + Sync + 'static {
         position: &SharePosition,
     ) -> Result<()>;
     /// Reads the original signed request and ingress request ID for reconciliation.
+    async fn wallet_ingress(&self, id: &str) -> Result<Option<SignedUpdate>>;
+    async fn supply_read_checkpoint(&self, intent_id: &str) -> Result<Option<(candid::Nat, i64)>>;
     async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>>;
     async fn mark_accepted(&self, intent_id: &str, liquidation_id: &str, receipt: &ExecutionReceipt) -> Result<()>;
     async fn mark_failed(

@@ -252,6 +252,12 @@ async fn withdrawal_admission_protects_new_resupply_proceeds_and_persists_the_ex
     };
     store.begin_main_withdrawal(&withdrawal).unwrap();
     store.finish_with_resupply("42", proceeds).await.unwrap();
+    let revision = store
+        .begin_main_read(&withdrawal.network, withdrawal.owner, ledger)
+        .unwrap();
+    store
+        .finish_main_read(ledger, revision, &150_000u32.into(), None)
+        .unwrap();
     withdrawal.prepared = Some(PreparedSend {
         sender: "icp".into(),
         identity: "transfer-id".into(),
@@ -275,7 +281,7 @@ async fn withdrawal_admission_protects_new_resupply_proceeds_and_persists_the_ex
     reopened
         .start_resupply(queued, withdrawal.lending, &withdrawal.network)
         .unwrap();
-    assert!(reopened.active_supply_operations().unwrap().is_empty());
+    assert_eq!(reopened.active_supply_operations().unwrap().len(), 1);
     assert_eq!(
         reopened.pending_main_withdrawals().unwrap().pop().unwrap().prepared,
         withdrawal.prepared
@@ -347,6 +353,12 @@ fn operator_resolution_releases_main_and_keeps_the_saved_evidence() {
         prepared: None,
     };
     store.begin_main_withdrawal(&withdrawal).unwrap();
+    let revision = store
+        .begin_main_read(&withdrawal.network, withdrawal.owner, withdrawal.ledger)
+        .unwrap();
+    store
+        .finish_main_read(withdrawal.ledger, revision, &100u32.into(), None)
+        .unwrap();
     withdrawal.prepared = Some(PreparedSend {
         sender: "icp".into(),
         identity: "fixed".into(),

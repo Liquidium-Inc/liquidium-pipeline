@@ -67,8 +67,21 @@ impl OperatorConsole for OperatorDesk {
     async fn reconcile(&self, request: ReconcileRequest) -> Result<String, String> {
         // One action at a time, so two operators cannot release one leg twice.
         let _guard = self.lock.lock().await;
+        let pool = if let Some(row) = wal_load(self.wal.as_ref(), &request.liq_id).await?
+            && row.status == ResultStatus::OperatorRequired
+            && let Some(meta) = decode_receipt_wrapper(&row)?
+            && let Some(holding) = meta.share_holding
+        {
+            Some(holding.pool)
+        } else {
+            None
+        };
+        let _pool_guard = match pool {
+            Some(pool) => Some(crate::liquidation::supply_lock::acquire(pool).await),
+            None => None,
+        };
         if let ReconcileAction::Answer(OperatorDecision::Landed { receipt }) = &request.action
-            && request.leg_id.is_none()
+            && request.leg_id.is_none() && pool.is_some()
             && let Some(row) = wal_load(self.wal.as_ref(), &request.liq_id).await?
             && row.status == ResultStatus::OperatorRequired
             && let Some(meta) = decode_receipt_wrapper(&row)?
@@ -81,7 +94,6 @@ impl OperatorConsole for OperatorDesk {
             }) = holding.open
         {
             let service = self.supply.as_ref().ok_or("supply operations unavailable")?;
-            let _guard = crate::liquidation::supply_lock::acquire(holding.pool).await;
             let block = receipt.parse::<u64>().map_err(|_| "expected a ledger block")?;
             let query = crate::liquidation::withdrawal_payout::PayoutQuery::for_withdrawal(
                 meta.receipt.request.collateral_asset,
@@ -249,7 +261,9 @@ impl MultiVenueFinalizer {
                     holding.written_off += rest;
                 }
                 holding.open = release.open;
-                holding.withdrawn += release.newly_withdrawn;
+                if release.newly_withdrawn != 0u8 {
+                    holding.accept_debit(&release.newly_withdrawn);
+                }
                 holding.next_try_at = 0;
                 holding.last_note = None;
                 row.status = ResultStatus::HeldAsShares;

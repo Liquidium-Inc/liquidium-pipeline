@@ -23,7 +23,19 @@ impl SupplyOperations {
         position: SharePosition,
     ) -> Result<(), PreparationError> {
         let pool = operation.request.pool;
-        let amount = requested_amount(token.clone(), &operation.request.amount, position.native.clone())?.value;
+        let key = crate::liquidation::supply_reservations::SupplyPositionKey { profile, pool };
+        let capacity = self
+            .wal
+            .withdrawal_capacity(key, &position)
+            .map_err(|error| error.to_string())?;
+        let index = position
+            .normalized_lending_index()
+            .ok_or("missing lending index".to_string())?;
+        let free = capacity.available_shares().clone() * index / liquidium_pipeline_core::ray_math::RAY;
+        let amount = requested_amount(token.clone(), &operation.request.amount, free)?.value;
+        let claim = capacity
+            .shares_for_offer(&amount)
+            .map_err(|e| PreparationError::Rejected(e.to_string()))?;
         // Checks liquidity here because this request redeems shares for actual tokens.
         if amount <= token.fee()
             || amount > position.native
@@ -35,6 +47,9 @@ impl SupplyOperations {
         }
         let after_index = self.positions.newest_index(token, operation.owner).await?;
         let expiry = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
+        let update = self.sign_withdrawal(profile, pool, amount.clone(), operation.owner, expiry)?;
+        operation.withdrawal_claim = Some((profile, claim));
+        operation.withdrawal_ingress = Some(update.request_id);
         operation.phase = SupplyPhase::Withdrawing {
             profile,
             amount: amount.clone(),
@@ -43,11 +58,16 @@ impl SupplyOperations {
         };
         // Keeps an uncertain call recoverable with its original amount and expiry.
         self.wal.save_supply_operation(operation).map_err(|e| e.to_string())?;
-        match self
-            .positions
-            .withdraw(profile, pool, amount, operation.owner, expiry)
-            .await
-        {
+        Self::apply_withdrawal(operation, after_index, self.send_withdrawal(&update).await);
+        Ok(())
+    }
+
+    fn apply_withdrawal(
+        operation: &mut SupplyOperation,
+        after_index: u64,
+        result: Result<crate::liquidation::share_position_adapter::WithdrawAccepted, WithdrawFailure>,
+    ) {
+        match result {
             Ok(accepted) => {
                 operation.phase = SupplyPhase::AwaitingPayout {
                     amount: accepted.amount,
@@ -64,13 +84,36 @@ impl SupplyOperations {
             // Keeps the saved intent pending when the pool may already have executed it.
             Err(WithdrawFailure::Ambiguous(reason)) => operation.note = Some(reason),
         }
-        Ok(())
     }
 
     /// Reads the outcome of an existing withdrawal without submitting it again.
     pub(super) async fn step_withdrawal(&self, operation: &mut SupplyOperation) -> Result<(), String> {
         match operation.phase.clone() {
-            SupplyPhase::Withdrawing { .. } => {
+            SupplyPhase::Withdrawing {
+                profile,
+                amount,
+                expiry,
+                after_index,
+            } => {
+                if let Some(id) = &operation.withdrawal_ingress {
+                    let result = match self.withdrawal_status(id).await {
+                        Some(result) => Some(result),
+                        None => {
+                            self.expired_withdrawal(
+                                profile,
+                                operation.request.pool,
+                                operation.owner,
+                                &amount,
+                                operation.created_at,
+                                expiry,
+                            )
+                            .await?
+                        }
+                    };
+                    if let Some(result) = result {
+                        Self::apply_withdrawal(operation, after_index, result);
+                    }
+                }
                 operation.review_expired_withdrawal(now_ts());
                 Ok(())
             }

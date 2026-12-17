@@ -293,16 +293,13 @@ async fn keeps_legacy_intents_conservative_after_migration_and_restart() {
     let other = supply_request(other_pool, 5, 50u8);
     let create =
         || store.create_supply_submitting_with_reservation("next", &other, &signed_update(&other), &observation(100u8));
-    let error = create().unwrap_err();
-    assert!(
-        matches!(error.downcast_ref::<LiquidationIntentConflict>(), Some(LiquidationIntentConflict::FundingProfile { intent_id, .. }) if intent_id == "legacy")
-    );
+    create().unwrap();
+    assert!(store.get_intent("next").await.unwrap().is_some());
 
     store
         .mark_failed("legacy", None, None, "confirmed Lending refusal")
         .await
         .unwrap();
-    create().unwrap();
 }
 
 #[tokio::test]
@@ -444,14 +441,8 @@ async fn pending_and_unattributed_share_credits_do_not_create_capacity() {
     wallet.liquidation.collateral_share_receiver = Some(journal.key.profile);
     journal.store.create_submitting("credit", &wallet).await.unwrap();
     let debit = supply_request(journal.key, 4, 110u8);
-    let error = journal.claim("blocked", &debit, 200).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<SupplyJournalBlock>(),
-        Some(&SupplyJournalBlock::PendingShareChange {
-            position: journal.key,
-            intent_id: "credit".into(),
-        })
-    );
+    assert!(journal.claim("blocked", &debit, 200).is_err());
+    journal.offer("free", 6, 40).unwrap();
 
     let mut credit = tests::receipt(42).liquidation_result.unwrap();
     credit.collateral_share_receiver = Some(journal.key.profile);
@@ -459,11 +450,8 @@ async fn pending_and_unattributed_share_credits_do_not_create_capacity() {
     credit.amounts.collateral_received_as_shares_native = Some(100u8.into());
     let receipt = ExecutionReceipt::from_result(wallet, credit);
     journal.store.mark_accepted("credit", "42", &receipt).await.unwrap();
-    let error = journal.claim("still-blocked", &debit, 200).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<SupplyJournalBlock>(),
-        Some(&SupplyJournalBlock::UnattributedCollateral { position: journal.key })
-    );
+    assert!(journal.claim("still-blocked", &debit, 200).is_err());
+    journal.offer("remaining", 7, 60).unwrap();
 }
 
 #[tokio::test]
@@ -575,7 +563,7 @@ async fn stale_submitting_ingress_is_visible_without_restarting() {
 #[tokio::test]
 async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refill() {
     use crate::liquidation::share_position_adapter::ledger_of;
-    use crate::persistance::main_wallet::{MainWalletHold, MainWithdrawal};
+    use crate::persistance::main_wallet::MainWithdrawal;
 
     let journal = Journal::seeded();
     let mut supply = supply_request(journal.key, 4, 10u8);
@@ -598,11 +586,8 @@ async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refi
     assert!(journal.store.main_approval_allowed(principal(77)).await.unwrap());
     journal.store.finish_main_withdrawal(&withdrawal.id).unwrap();
 
-    let error = journal.store.begin_main_withdrawal(&withdrawal).unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<MainWalletHold>(),
-        Some(MainWalletHold::UnsettledProceeds(_))
-    ));
+    journal.store.begin_main_withdrawal(&withdrawal).unwrap();
+    journal.store.finish_main_withdrawal(&withdrawal.id).unwrap();
     let wallet = tests::request();
     let error = journal.store.create_submitting("wallet", &wallet).await.unwrap_err();
     assert!(matches!(

@@ -55,7 +55,40 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             return Ok(Self::no_repayment_receipt(request, reason));
         }
         let intent_id = uuid::Uuid::new_v4().to_string();
-        if let Err(source) = self.intents.create_submitting(&intent_id, &request).await {
+        let mut signed = None;
+        let admitted = if let Some((store, _)) = &self.wallet {
+            let ledger =
+                crate::liquidation::share_position_adapter::ledger_of(&request.debt_asset).map_err(|reason| {
+                    ExecutionError::SaveWalletIntent {
+                        intent_id: intent_id.clone(),
+                        source: anyhow::anyhow!(reason),
+                    }
+                })?;
+            let fee = self
+                .agent
+                .call_update::<candid::Nat>(&ledger, "icrc1_fee", Encode!()?)
+                .await
+                .map_err(|reason| ExecutionError::SaveWalletIntent {
+                    intent_id: intent_id.clone(),
+                    source: anyhow::anyhow!(reason),
+                })?;
+            let update = self
+                .agent
+                .agent()
+                .update(&self.lending_canister, "liquidate_with_slippage")
+                .with_arg(args.clone())
+                .sign()
+                .map_err(|source| ExecutionError::SaveWalletIntent {
+                    intent_id: intent_id.clone(),
+                    source: source.into(),
+                })?;
+            let result = store.admit_wallet(&intent_id, &request, &update, &fee);
+            signed = Some(update);
+            result
+        } else {
+            self.intents.create_submitting(&intent_id, &request).await
+        };
+        if let Err(source) = admitted {
             if let Some(conflict) = source.downcast_ref::<LiquidationIntentConflict>() {
                 return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
             }
@@ -75,14 +108,20 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 .await;
         }
 
-        let reply = self
-            .agent
-            .call_update::<Result<LiquidationResult, ProtocolError>>(
-                &self.lending_canister,
-                "liquidate_with_slippage",
-                args,
-            )
-            .await;
+        let reply = if let Some(update) = signed {
+            self.agent.call_signed_update(&update).await.and_then(|bytes| {
+                candid::decode_one::<Result<LiquidationResult, ProtocolError>>(&bytes)
+                    .map_err(|error| error.to_string())
+            })
+        } else {
+            self.agent
+                .call_update::<Result<LiquidationResult, ProtocolError>>(
+                    &self.lending_canister,
+                    "liquidate_with_slippage",
+                    args,
+                )
+                .await
+        };
         match reply {
             // No answer: the call may have run on chain.
             Err(error) => self.on_unanswered_call(&intent_id, request, error, summary).await,

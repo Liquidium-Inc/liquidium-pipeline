@@ -3,7 +3,7 @@ use candid::{Nat, Principal};
 use diesel::{
     connection::SimpleConnection,
     prelude::*,
-    sql_types::{Bool, Integer, Nullable, Text},
+    sql_types::{Bool, Integer, Text},
 };
 use ic_agent::agent::signed::SignedUpdate;
 use liquidium_pipeline_connectors::lending::saved_supply_authorization;
@@ -23,7 +23,7 @@ use super::{
     LiquidationIntentStatus,
     liquidation_intake::open_intents,
     sqlite::SqliteWalStore,
-    supply_records::{has_unattributed_collateral, has_unscoped_holding, manual_supply_reserves_pool},
+    supply_records::{earmarked_shares, has_unscoped_holding, manual_supply_reserves_pool},
 };
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -99,6 +99,41 @@ pub(super) fn validate_request(request: &ExecutorRequest, update: &SignedUpdate)
 }
 
 impl SqliteWalStore {
+    /// Lists the free ceiling, held collateral and claims in share units for operator review.
+    pub(crate) fn position_details(&self, key: SupplyPositionKey) -> Result<Option<String>> {
+        #[derive(QueryableByName)]
+        struct Pending {
+            #[diesel(sql_type = Text)]
+            intent_id: String,
+            #[diesel(sql_type = Text)]
+            reserved_shares: String,
+        }
+        let mut conn = self.get_conn()?;
+        let Some(row) = load_ceiling(&mut conn, key)? else {
+            return Ok(None);
+        };
+        let held = earmarked_shares(&mut conn, key)?
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let mut details = format!("Share ceiling {} · held {held}", row.shares);
+        if row.needs_reconciliation {
+            details.push_str(" · requires verification")
+        }
+        let pending = diesel::sql_query(
+            "SELECT intent_id, reserved_shares FROM liquidation_supply_reservations
+            JOIN liquidation_intents USING(intent_id) WHERE profile=? AND pool=? AND status IN (?,?)",
+        )
+        .bind::<Text, _>(key.profile.to_text())
+        .bind::<Text, _>(key.pool.to_text())
+        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+        .load::<Pending>(&mut conn)?;
+        for claim in pending {
+            details.push_str(&format!(" · claimed {} by {}", claim.reserved_shares, claim.intent_id));
+        }
+        Ok(Some(details))
+    }
+
     /// Returns advisory capacity for strategy sizing and leaves authorization to the intake transaction.
     pub(crate) fn funding_position_snapshot(
         &self,
@@ -106,17 +141,16 @@ impl SqliteWalStore {
         mut position: SharePosition,
     ) -> Result<SharePosition> {
         self.get_conn()?.transaction(|conn| {
-            check_unattributed_changes(conn, key)?;
+            check_legacy_debit(conn, key)?;
             let ceiling = load_ceiling(conn, key)?;
             let needs_read = ceiling.as_ref().is_none_or(|row| row.needs_reconciliation);
             if needs_read && has_unscoped_holding(conn)? {
                 return Err(SupplyJournalBlock::UnattributedCollateral { position: key }.into());
             }
             for entry in open_intents(conn, true)? {
-                let untracked_debit = funding_position(&entry.request).is_some_and(|other| {
-                    other.profile == key.profile && (!entry.has_reservation || (needs_read && other.pool == key.pool))
-                });
-                if untracked_debit || credits_position(&entry.request, key) {
+                let untracked_debit = funding_position(&entry.request)
+                    .is_some_and(|other| other == key && (!entry.has_reservation || needs_read));
+                if untracked_debit || (needs_read && credits_position(&entry.request, key)) {
                     return Err(SupplyJournalBlock::PendingShareChange {
                         position: key,
                         intent_id: entry.id,
@@ -125,6 +159,7 @@ impl SqliteWalStore {
                 }
             }
             let Some(ceiling) = ceiling.filter(|row| !row.needs_reconciliation) else {
+                position.shares = attributable(conn, key, &position.shares)?;
                 return Ok(position);
             };
             let shares = Nat::parse(ceiling.shares.as_bytes()).context("decode supply balance ceiling")?;
@@ -149,6 +184,10 @@ impl SqliteWalStore {
     ) -> Result<()> {
         self.ensure_writable()?;
         self.get_conn()?.immediate_transaction(|conn| {
+            // Keeps the first verified ceiling if another request initialized it during the read.
+            if refresh && !needs_reconciliation(conn, key)? {
+                return Ok(());
+            }
             for entry in open_intents(conn, true)? {
                 if funding_position(&entry.request) == Some(key) || credits_position(&entry.request, key) {
                     return Err(SupplyJournalBlock::PendingShareChange {
@@ -158,7 +197,8 @@ impl SqliteWalStore {
                     .into());
                 }
             }
-            check_unattributed_changes(conn, key)?;
+            check_legacy_debit(conn, key)?;
+            let shares = attributable(conn, key, shares)?;
             if has_unscoped_holding(conn)? {
                 return Err(SupplyJournalBlock::UnattributedCollateral { position: key }.into());
             }
@@ -181,14 +221,19 @@ pub(super) fn needs_reconciliation(conn: &mut SqliteConnection, key: SupplyPosit
     Ok(load_ceiling(conn, key)?.is_none_or(|ceiling| ceiling.needs_reconciliation))
 }
 
-fn check_unattributed_changes(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<()> {
+fn check_legacy_debit(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<()> {
     if manual_supply_reserves_pool(conn, key.pool)? {
         return Err(SupplyJournalBlock::ManualOperation { position: key }.into());
     }
-    if has_unattributed_collateral(conn, key)? {
-        return Err(SupplyJournalBlock::UnattributedCollateral { position: key }.into());
-    }
     Ok(())
+}
+
+fn attributable(conn: &mut SqliteConnection, key: SupplyPositionKey, observed: &Nat) -> Result<Nat> {
+    if super::supply_records::deposit_pending(conn, key.pool)? {
+        return Err(SupplyJournalBlock::ManualOperation { position: key }.into());
+    }
+    let held = earmarked_shares(conn, key)?.ok_or(SupplyJournalBlock::UnattributedCollateral { position: key })?;
+    Ok(nat_saturating_sub(observed, &held))
 }
 
 fn load_ceiling(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<Option<CeilingRow>> {
@@ -205,16 +250,118 @@ fn read_ceiling(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<C
     load_ceiling(conn, key)?.ok_or_else(|| SupplyJournalBlock::Uninitialized { position: key }.into())
 }
 
-pub(super) fn dirty_ceiling(conn: &mut SqliteConnection, pool: Principal, profile: Option<Principal>) -> Result<()> {
-    let profile = profile.map(|id| id.to_text());
-    diesel::sql_query(
-        "UPDATE liquidation_supply_positions SET needs_reconciliation = 1 WHERE pool = ? AND (? IS NULL OR profile = ?)",
-    )
-    .bind::<Text, _>(pool.to_text())
-    .bind::<Nullable<Text>, _>(profile.as_deref())
-    .bind::<Nullable<Text>, _>(profile.as_deref())
-    .execute(conn)?;
+impl SqliteWalStore {
+    /// Seeds a manual withdrawal from the same free balance used for liquidation offers.
+    pub(crate) fn withdrawal_capacity(
+        &self,
+        key: SupplyPositionKey,
+        position: &SharePosition,
+    ) -> Result<SupplyCapacity> {
+        let mut conn = self.get_conn()?;
+        if needs_reconciliation(&mut conn, key)? {
+            self.save_reconciled_supply_ceiling(key, &position.shares, true)?;
+        }
+        conn.transaction(|conn| {
+            let ceiling = read_ceiling(conn, key)?;
+            anyhow::ensure!(!ceiling.needs_reconciliation, "unverified supply balance");
+            let shares = Nat::parse(ceiling.shares.as_bytes())?;
+            Ok(SupplyCapacity::from_position(
+                key,
+                position,
+                &shares,
+                &active_claims(conn, key)?,
+            )?)
+        })
+    }
+}
+
+/// Posts a withdrawal bound before sending and credits each confirmed deposit sweep once.
+pub(super) fn apply_manual_change(
+    conn: &mut SqliteConnection,
+    operation: &crate::liquidation::supply_service::SupplyOperation,
+) -> Result<()> {
+    use crate::liquidation::supply_service::SupplyPhase;
+    let pool = operation.request.pool;
+    let (profile, amount, evidence, debit) = match &operation.phase {
+        SupplyPhase::Withdrawing { profile, .. } if operation.withdrawal_claim.is_none() => {
+            diesel::sql_query(
+                "UPDATE liquidation_supply_positions SET needs_reconciliation = 1 WHERE pool = ? AND profile = ?",
+            )
+            .bind::<Text, _>(pool.to_text())
+            .bind::<Text, _>(profile.to_text())
+            .execute(conn)?;
+            return Ok(());
+        }
+        SupplyPhase::Withdrawing { .. } => {
+            let (profile, amount) = operation.withdrawal_claim.as_ref().unwrap();
+            (*profile, amount, format!("withdraw/{}", operation.request.id), true)
+        }
+        SupplyPhase::Rejected { .. } => {
+            let Some((profile, amount)) = &operation.withdrawal_claim else {
+                return Ok(());
+            };
+            let old = format!("withdraw/{}", operation.request.id);
+            let posted = diesel::sql_query("SELECT COUNT(*) AS count FROM supply_movements WHERE evidence = ?")
+                .bind::<Text, _>(old)
+                .get_result::<MovementCount>(conn)?;
+            if posted.count == 0 {
+                return Ok(());
+            }
+            (*profile, amount, format!("release/{}", operation.request.id), false)
+        }
+        SupplyPhase::Completed { .. } => {
+            let Some((profile, sweep, amount)) = &operation.deposit_credit else {
+                return Ok(());
+            };
+            (
+                *profile,
+                amount,
+                format!("deposit/{}/{pool}/{sweep}", operation.ic_url),
+                false,
+            )
+        }
+        _ => return Ok(()),
+    };
+    let key = SupplyPositionKey { profile, pool };
+    if diesel::sql_query("INSERT OR IGNORE INTO supply_movements(evidence, profile, pool, amount) VALUES(?,?,?,?)")
+        .bind::<Text, _>(evidence)
+        .bind::<Text, _>(profile.to_text())
+        .bind::<Text, _>(pool.to_text())
+        .bind::<Text, _>(amount.0.to_string())
+        .execute(conn)?
+        == 0
+    {
+        return Ok(());
+    }
+    let Some(ceiling) = load_ceiling(conn, key)? else {
+        anyhow::ensure!(!debit, "missing supply ceiling");
+        return Ok(());
+    };
+    let shares = Nat::parse(ceiling.shares.as_bytes())?;
+    let next = if debit {
+        let claimed = active_claims(conn, key)?
+            .into_iter()
+            .fold(Nat::from(0u8), |sum, claim| sum + claim.shares);
+        anyhow::ensure!(
+            !ceiling.needs_reconciliation && amount.clone() + claimed <= shares,
+            "insufficient free shares"
+        );
+        shares - amount.clone()
+    } else {
+        shares + amount.clone()
+    };
+    diesel::sql_query("UPDATE liquidation_supply_positions SET shares = ? WHERE profile = ? AND pool = ?")
+        .bind::<Text, _>(next.0.to_string())
+        .bind::<Text, _>(profile.to_text())
+        .bind::<Text, _>(pool.to_text())
+        .execute(conn)?;
     Ok(())
+}
+
+#[derive(QueryableByName)]
+struct MovementCount {
+    #[diesel(sql_type = Integer)]
+    count: i32,
 }
 
 fn active_claims(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<Vec<ShareClaim>> {
@@ -244,13 +391,17 @@ pub(super) fn insert_claim(
     position: &SharePosition,
     offered_native: &Nat,
 ) -> Result<()> {
-    check_unattributed_changes(conn, key)?;
+    check_legacy_debit(conn, key)?;
     let ceiling = read_ceiling(conn, key)?;
     if ceiling.needs_reconciliation {
         return Err(SupplyJournalBlock::UnreconciledDebit { position: key }.into());
     }
     let shares = Nat::parse(ceiling.shares.as_bytes()).context("decode supply balance ceiling")?;
     let claims = active_claims(conn, key)?;
+    diesel::sql_query("INSERT INTO supply_read_baselines VALUES (?,?)")
+        .bind::<Text, _>(intent_id)
+        .bind::<Text, _>(position.shares.0.to_string())
+        .execute(conn)?;
     let required = SupplyCapacity::from_position(key, position, &shares, &claims)?.shares_for_offer(offered_native)?;
     diesel::sql_query(
         "INSERT INTO liquidation_supply_reservations (intent_id, profile, pool, offered_native, reserved_shares) \
@@ -334,6 +485,12 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
     // Stores arbitrary-precision share counts as decimal text and derives claim status from the intent.
     conn.batch_execute(
         r#"
+        CREATE TABLE IF NOT EXISTS supply_read_baselines (
+            intent_id TEXT PRIMARY KEY NOT NULL, observed TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS supply_movements (
+            evidence TEXT PRIMARY KEY NOT NULL, profile TEXT NOT NULL, pool TEXT NOT NULL, amount TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS liquidation_supply_positions (
             profile TEXT NOT NULL,
             pool TEXT NOT NULL,

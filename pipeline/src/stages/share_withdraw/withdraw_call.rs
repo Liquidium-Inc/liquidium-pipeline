@@ -5,6 +5,7 @@ use crate::liquidation::share_position_adapter::{SharePosition, ledger_of};
 
 /// A withdraw whose intent is saved, ready for the call.
 struct SavedIntent {
+    update: Option<ic_agent::agent::signed::SignedUpdate>,
     amount: Nat,
     destination: Principal,
     expiry_timestamp: u64,
@@ -42,6 +43,16 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             WithdrawStep::ParkShortPosition => return self.park_short_position(entry, &position.native).await,
             WithdrawStep::Withdraw(amount) => amount,
         };
+        if let Some(held) = &entry.holding.earmarked_shares {
+            let index = position.normalized_lending_index().ok_or("missing lending index")?;
+            let bound = crate::liquidation::supply_reservations::native_to_shares_ceil(&amount, &index);
+            if bound > *held {
+                return self
+                    .park(entry, "withdraw", "withdrawal exceeds this holding's shares".into())
+                    .await;
+            }
+            entry.holding.withdrawal_bound = Some(bound);
+        }
         let intent = self.save_intent(entry, amount, position.shares, now).await?;
         self.call_withdraw(entry, intent).await
     }
@@ -87,6 +98,20 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
         let after_index = self.positions.newest_index(token, destination).await?;
         let expiry_timestamp = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
+        let update = self
+            .payouts
+            .as_ref()
+            .map(|service| {
+                service.sign_withdrawal(
+                    entry.holding.profile,
+                    entry.holding.pool,
+                    amount.clone(),
+                    destination,
+                    expiry_timestamp,
+                )
+            })
+            .transpose()?;
+        entry.holding.withdrawal_ingress = update.as_ref().map(|update| update.request_id);
         entry.holding.open = Some(OpenWithdraw::Submitting {
             amount: amount.clone(),
             shares_before,
@@ -96,6 +121,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         });
         self.save(entry).await?;
         Ok(SavedIntent {
+            update,
             amount,
             destination,
             expiry_timestamp,
@@ -106,20 +132,76 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
 
     /// Calls the canister, and records the withdraw or its failure.
     async fn call_withdraw(&self, entry: &mut HeldRow, intent: SavedIntent) -> Result<(), String> {
-        let call = self
-            .positions
-            .withdraw(
-                entry.holding.profile,
-                entry.holding.pool,
-                intent.amount.clone(),
-                intent.destination,
-                intent.expiry_timestamp,
-            )
-            .await;
+        let call = if let (Some(service), Some(update)) = (&self.payouts, &intent.update) {
+            service.send_withdrawal(update).await
+        } else {
+            self.positions
+                .withdraw(
+                    entry.holding.profile,
+                    entry.holding.pool,
+                    intent.amount.clone(),
+                    intent.destination,
+                    intent.expiry_timestamp,
+                )
+                .await
+        };
         match call {
             Ok(accepted) => self.record_accepted(entry, accepted, &intent).await,
             Err(failure) => self.record_failure(entry, failure).await,
         }
+    }
+
+    pub(super) async fn recover_withdrawal(&self, entry: &mut HeldRow) -> Result<bool, String> {
+        let Some(OpenWithdraw::Submitting {
+            amount,
+            expiry_timestamp,
+            after_index,
+            at,
+            ..
+        }) = entry.holding.open.clone()
+        else {
+            return Ok(false);
+        };
+        let Some(service) = &self.payouts else { return Ok(false) };
+        let Some(id) = &entry.holding.withdrawal_ingress else {
+            return Ok(false);
+        };
+        let result = match service.withdrawal_status(id).await {
+            Some(result) => result,
+            None => {
+                let Some(expiry) = expiry_timestamp else {
+                    return Ok(false);
+                };
+                let Some(result) = service
+                    .expired_withdrawal(
+                        entry.holding.profile,
+                        entry.holding.pool,
+                        self.destination(entry),
+                        &amount,
+                        at,
+                        expiry,
+                    )
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                result
+            }
+        };
+        let intent = SavedIntent {
+            amount,
+            destination: self.destination(entry),
+            expiry_timestamp: expiry_timestamp.unwrap_or_default(),
+            after_index,
+            at,
+            update: None,
+        };
+        match result {
+            Ok(accepted) => self.record_accepted(entry, accepted, &intent).await?,
+            Err(WithdrawFailure::Ambiguous(_)) => return Ok(false),
+            Err(error) => self.record_failure(entry, error).await?,
+        }
+        Ok(true)
     }
 
     /// Saves a withdraw that the canister accepted, with its id. The next ticks look for its payout.
@@ -129,7 +211,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         accepted: WithdrawAccepted,
         intent: &SavedIntent,
     ) -> Result<(), String> {
-        entry.holding.withdrawn += accepted.amount.clone();
+        entry.holding.accept_debit(&accepted.amount);
         entry.holding.open = Some(OpenWithdraw::Accepted {
             outflow_id: accepted.outflow_id.clone(),
             amount: accepted.amount.clone(),

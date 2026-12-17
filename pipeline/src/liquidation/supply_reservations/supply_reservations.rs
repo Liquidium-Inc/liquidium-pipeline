@@ -47,14 +47,14 @@ impl SupplyCapacity {
         &self.available_shares
     }
 
-    /// Computes free shares for one position, capped by both the position read and the durable ceiling.
+    /// Computes free shares for one position, subtracting claims before capping by the observation.
     pub fn from_position(
         key: SupplyPositionKey,
         position: &SharePosition,
         durable_ceiling: &Nat,
         claims: &[ShareClaim],
     ) -> Result<Self, SupplyReservationError> {
-        let balance = (&position.shares).min(durable_ceiling);
+        let balance = durable_ceiling;
         let mut committed = Nat::from(0u8);
         for claim in claims.iter().filter(|claim| claim.position == key) {
             committed += claim.shares.clone();
@@ -67,7 +67,7 @@ impl SupplyCapacity {
         }
 
         Ok(Self {
-            available_shares: balance.clone() - committed,
+            available_shares: (balance.clone() - committed).min(position.shares.clone()),
             lending_index: position.normalized_lending_index(),
         })
     }

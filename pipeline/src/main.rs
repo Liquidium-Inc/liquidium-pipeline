@@ -265,6 +265,12 @@ enum Commands {
         action: SupplyHoldingAction,
     },
 
+    /// Verifies an incoming Main transfer with the memo liquidium-topup.
+    MainTopup {
+        ledger: candid::Principal,
+        block: u64,
+    },
+
     /// Reconciles a saved Main wallet withdrawal against ledger evidence.
     MainWithdrawalReconcile {
         id: String,
@@ -668,6 +674,14 @@ async fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Commands::MainTopup { ledger, block } => {
+            let result = async {
+                let ctx = context::init_context_best_effort().await.map_err(anyhow::Error::msg)?;
+                outbound::main_wallet::confirm_topup(&ctx, ledger, block).await
+            }
+            .await;
+            report_operator_resolution(result, &block.to_string())
         }
         Commands::MainWithdrawalReconcile { id, action } => {
             use persistance::main_wallet::MainWithdrawalResolution;

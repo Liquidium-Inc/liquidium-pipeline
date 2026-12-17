@@ -140,22 +140,16 @@ fn stale_position_read_cannot_restore_shares_after_a_partial_burn() {
 }
 
 #[test]
-fn lower_observed_balance_limits_capacity_and_detects_overcommitment() {
+fn an_observation_that_already_reflects_a_claim_does_not_subtract_it_twice() {
     let claims = [ShareClaim {
         position: key(1, 2),
         shares: 20u8.into(),
     }];
-    let capacity = capacity(25, 100, Some(RAY), &claims);
-    assert_eq!(offer(&capacity, 5), Ok(Nat::from(5u8)));
-    assert_eq!(
-        offer(&capacity, 6),
-        Err(SupplyReservationError::InsufficientShares {
-            required: 6u8.into(),
-            available: 5u8.into()
-        })
-    );
+    let capacity = capacity(80, 100, Some(RAY), &claims);
+    assert_eq!(offer(&capacity, 80), Ok(Nat::from(80u8)));
+    assert!(offer(&capacity, 81).is_err());
 
-    let overcommitted = SupplyCapacity::from_position(key(1, 2), &position(19u32, Some(RAY)), &100u8.into(), &claims);
+    let overcommitted = SupplyCapacity::from_position(key(1, 2), &position(100u32, Some(RAY)), &19u8.into(), &claims);
     assert_eq!(
         overcommitted.err(),
         Some(SupplyReservationError::SharesOvercommitted {

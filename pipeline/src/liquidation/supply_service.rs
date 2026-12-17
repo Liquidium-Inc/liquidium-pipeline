@@ -19,8 +19,11 @@ mod commands;
 mod deposit;
 #[path = "supply/deposit_credit.rs"]
 mod deposit_credit;
+pub(crate) use deposit_credit::first_event_at_or_after;
 #[path = "supply/holding_recovery.rs"]
 mod holding_recovery;
+#[path = "supply/ingress.rs"]
+mod ingress;
 #[path = "supply/payout.rs"]
 mod payout;
 #[path = "supply/prepare.rs"]
@@ -138,9 +141,7 @@ impl SupplyOperations {
             else {
                 continue;
             };
-            if deposit.proceeds.owner == self.ctx.config.liquidator_principal
-                && !self.wal.liquidation_supply_busy(pool, true)?
-            {
+            if deposit.proceeds.owner == self.ctx.config.liquidator_principal {
                 self.wal
                     .start_resupply(deposit, self.ctx.config.lending_canister, &self.ctx.config.ic_url)?;
             }

@@ -16,10 +16,7 @@ use crate::{
     utils::nat_saturating_sub,
 };
 
-use super::{
-    LiqMetaWrapper, ResultStatus, liquidation_intake::wallet_payment_pending, now_secs, sqlite::SqliteWalStore,
-    supply_records::supply_pool_is_owned,
-};
+use super::{LiqMetaWrapper, ResultStatus, now_secs, sqlite::SqliteWalStore, supply_records::supply_pool_is_owned};
 
 #[cfg(test)]
 #[path = "tests/mod.rs"]
@@ -78,6 +75,7 @@ impl SqliteWalStore {
             ).bind::<Integer, _>(ResultStatus::Succeeded as i32)
                 .bind::<BigInt, _>(now_secs()).bind::<Text, _>(liq_id).execute(conn)?;
             ensure!(changed == 1, "liquidation {liq_id} is missing");
+            super::main_wallet::capacity::changed(conn, ledger)?;
             diesel::sql_query(
                 "INSERT INTO liquidation_resupply (liq_id, operation_id, ledger, active, proceeds_json) VALUES (?, ?, ?, ?, ?)",
             ).bind::<Text, _>(liq_id).bind::<Text, _>(uuid::Uuid::new_v4().to_string())
@@ -113,14 +111,8 @@ impl SqliteWalStore {
     /// Creates the fixed supply operation once its pool is available.
     pub(crate) fn start_resupply(&self, deposit: ResupplyDeposit, lending: Principal, ic_url: &str) -> Result<()> {
         self.ensure_writable()?;
-        let ledger = ledger_of(&deposit.proceeds.token).map_err(anyhow::Error::msg)?;
         self.get_conn()?.immediate_transaction(|conn| {
-            if supply_pool_is_owned(conn, deposit.proceeds.pool)?
-                || super::main_wallet::main_withdrawal_pending(conn, ledger)?
-            {
-                return Ok(());
-            }
-            if wallet_payment_pending(conn, ledger)? {
+            if supply_pool_is_owned(conn, deposit.proceeds.pool)? {
                 return Ok(());
             }
             let row = diesel::sql_query(
@@ -209,15 +201,24 @@ pub(super) fn wallet_has_reserved_proceeds(conn: &mut SqliteConnection, ledger: 
 
 /// Protects debt tokens that can arrive in Main before a refill is queued.
 pub(super) fn wallet_receipt_pending(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
+    Ok(wallet_receipt_bound(conn, ledger)?.is_none_or(|amount| amount != 0u8))
+}
+
+/// Returns the most a pending liquidation can pay into Main, or None for unknown proceeds.
+pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principal) -> Result<Option<Nat>> {
     #[derive(QueryableByName)]
     struct PendingReceipt {
         #[diesel(sql_type = Text)]
         request_json: String,
+        #[diesel(sql_type = Nullable<Text>)]
+        receipt_json: Option<String>,
     }
 
+    let mut limit = Nat::default();
     let rows = diesel::sql_query(
-        "SELECT intent.request_json FROM liquidation_intents AS intent
+        "SELECT COALESCE(admission.request_json, intent.request_json) AS request_json, intent.receipt_json FROM liquidation_intents AS intent
          JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = intent.intent_id
+         LEFT JOIN liquidation_admission AS admission ON admission.intent_id = intent.intent_id
          LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
          WHERE intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ?)",
     )
@@ -234,10 +235,28 @@ pub(super) fn wallet_receipt_pending(conn: &mut SqliteConnection, ledger: Princi
             None => request.collateral_asset.asset_id() == debt,
         };
         if pays_main && ledger_of(&request.debt_asset).ok() == Some(ledger) {
-            return Ok(true);
+            if request.swap_args.is_some() {
+                return Ok(None);
+            }
+            let Some(receipt) = row.receipt_json else {
+                return Ok(None);
+            };
+            let receipt: crate::stages::executor::ExecutionReceipt = serde_json::from_str(&receipt)?;
+            let Some(result) = receipt.liquidation_result else {
+                return Ok(None);
+            };
+            let amounts = result.amounts;
+            let upper = amounts
+                .collateral_received_as_shares_native
+                .unwrap_or_default()
+                .max(amounts.collateral_received);
+            if upper == 0u8 {
+                return Ok(None);
+            }
+            limit += upper;
         }
     }
-    Ok(false)
+    Ok(Some(limit))
 }
 
 pub(super) fn reserved_proceeds(

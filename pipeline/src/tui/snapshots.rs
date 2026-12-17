@@ -53,6 +53,8 @@ pub(super) async fn fetch_balances_snapshot(
         ctx.bridge_service.sync_assets(&asset_ids),
     );
 
+    let wallet =
+        crate::persistance::sqlite::SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 500).ok();
     let mut rows = Vec::with_capacity(asset_ids.len());
     for (idx, asset_id) in asset_ids.iter().enumerate() {
         let main_cell = format::format_balance_result(main_results.get(idx));
@@ -63,6 +65,12 @@ pub(super) async fn fetch_balances_snapshot(
         rows.push(BalanceRowData {
             asset: asset_id.clone(),
             main: main_cell,
+            funding: wallet.as_ref().and_then(|store| {
+                store
+                    .wallet_details(candid::Principal::from_text(&asset_id.address).ok()?)
+                    .ok()
+                    .flatten()
+            }),
             trader: trader_cell,
             recovery: recovery_cell,
             bridge: bridge_cell,
@@ -104,12 +112,15 @@ pub(super) async fn fetch_supplies_snapshot(
         ctx.config.lending_canister,
         ctx.config.liquidator_principal,
     );
+    let journal =
+        crate::persistance::sqlite::SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 500).ok();
     let pool_tokens = account.pools.iter().filter_map(|pool| {
         let AssetType::CkAsset(ledger) = &pool.asset_type else { return None; };
         let token = token_for_ledger(&ctx.registry, *ledger)?;
         Some((pool.clone(), *ledger, token))
     });
     let mut entries = futures::future::join_all(pool_tokens.map(|(pool, ledger, token)| {
+        let journal = journal.as_ref();
         let positions = &positions;
         let account = &account;
         let ctx = &ctx;
@@ -138,6 +149,15 @@ pub(super) async fn fetch_supplies_snapshot(
             let (native, deposit_address) = tokio::join!(native, deposit_address);
             let supplied = native.map(|raw| ChainTokenAmount::from_raw(token.clone(), raw));
             SupplyBalance {
+                claims: profile.and_then(|profile| {
+                    journal?
+                        .position_details(crate::liquidation::supply_reservations::SupplyPositionKey {
+                            profile,
+                            pool: pool.principal,
+                        })
+                        .ok()
+                        .flatten()
+                }),
                 asset: token.asset_id(),
                 pool,
                 supplied,

@@ -56,12 +56,32 @@ pub struct ShareHolding {
     #[serde(default)]
     pub earmarked_shares: Option<Nat>,
     #[serde(default)]
+    pub(crate) withdrawal_ingress: Option<ic_agent::RequestId>,
+    #[serde(default)]
+    pub withdrawal_bound: Option<Nat>,
+    #[serde(default)]
     pub share_event_cursor: Option<u128>,
     #[serde(default)]
     pub unresolved_payouts: Vec<(String, Nat, String)>,
 }
 
 impl ShareHolding {
+    /// Retires only the accepted slice of this holding.
+    pub(crate) fn accept_debit(&mut self, amount: &Nat) {
+        self.withdrawn += amount.clone();
+        if let Some(held) = &self.earmarked_shares {
+            self.earmarked_shares = match self.withdrawal_bound.take() {
+                Some(bound) => Some(nat_saturating_sub(held, &bound)),
+                None => None,
+            };
+        }
+    }
+
+    /// Protects legacy withdrawals that could still consume shares outside an earmark.
+    pub(crate) fn needs_pool_guard(&self) -> bool {
+        self.debit_pending() && (self.earmarked_shares.is_none() || self.withdrawal_bound.is_none())
+    }
+
     /// Returns true while a withdrawal could still debit the position.
     pub(crate) fn debit_pending(&self) -> bool {
         matches!(self.open, Some(OpenWithdraw::Submitting { .. }))
@@ -81,6 +101,8 @@ impl ShareHolding {
             last_note: None,
             written_off: Nat::from(0u8),
             earmarked_shares: None,
+            withdrawal_ingress: None,
+            withdrawal_bound: None,
             share_event_cursor: None,
             unresolved_payouts: Vec::new(),
         }

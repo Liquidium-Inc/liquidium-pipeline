@@ -71,7 +71,7 @@ struct HeldRow {
 
 /// The pools of one tick: the rows with shares left in each pool, and the pools with an open withdraw.
 struct PoolSlots {
-    /// Each pool has at most one open withdraw, because a two-step payout has no id to tell two payouts apart.
+    /// Protects older withdrawals that have no isolated share claim.
     busy: HashSet<Principal>,
 }
 
@@ -155,12 +155,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         let mut busy: HashSet<Principal> = parked
             .holdings
             .iter()
-            .filter(|holding| holding.debit_pending())
+            .filter(|holding| holding.needs_pool_guard())
             .map(|holding| holding.pool)
             .collect();
         busy.extend(
             held.iter()
-                .filter(|entry| entry.holding.debit_pending())
+                .filter(|entry| entry.holding.needs_pool_guard())
                 .map(|entry| entry.holding.pool),
         );
         Ok(PoolSlots {
@@ -203,19 +203,20 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 if self.wal.manual_supply_busy(pool).await.map_err(|e| e.to_string())? {
                     return Ok(());
                 }
-                // Leaves new withdrawals waiting while an unresolved liquidation can change the share count.
-                let share_change_pending = self
-                    .wal
-                    .pending_supply_share_change(pool)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if share_change_pending {
+                if self.payouts.is_none()
+                    && entry.holding.earmarked_shares.is_none()
+                    && self
+                        .wal
+                        .pending_supply_share_change(pool)
+                        .await
+                        .map_err(|error| error.to_string())?
+                {
                     return Ok(());
                 }
                 let started = self.start_withdraw(entry).await;
                 // Only a row whose withdraw started takes the pool.
                 // A row that waits leaves the pool to the next row.
-                if entry.holding.debit_pending() {
+                if entry.holding.needs_pool_guard() {
                     pools.busy.insert(pool);
                 }
                 started

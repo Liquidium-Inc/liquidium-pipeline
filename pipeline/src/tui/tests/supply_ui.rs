@@ -39,6 +39,7 @@ fn app() -> App {
             },
             supplied: Ok(ChainTokenAmount::from_raw(token, Nat::from(100_000_000u64))),
             deposit_address: SupplyDepositAddress::ProfileMissing,
+            claims: None,
         }],
     });
     app

@@ -36,6 +36,7 @@ pub struct LedgerTransfer {
 
 #[derive(Debug, Clone)]
 pub struct AccountEntry {
+    pub created_at: Option<u64>,
     pub index: u64,
     pub transfer: Option<(LedgerTransfer, Option<Nat>)>,
 }
@@ -186,6 +187,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                         _ => None,
                     };
                     AccountEntry {
+                        created_at: entry.transaction.created_at_time.map(|time| time.timestamp_nanos),
                         index: entry.id,
                         transfer,
                     }
@@ -197,6 +199,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         Ok(entries
             .into_iter()
             .map(|(index, tx)| {
+                let created_at = tx.transfer.as_ref().and_then(|item| item.created_at_time);
                 let transfer = tx.transfer.map(|item| {
                     (
                         LedgerTransfer {
@@ -210,7 +213,11 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                         item.fee,
                     )
                 });
-                AccountEntry { index, transfer }
+                AccountEntry {
+                    index,
+                    transfer,
+                    created_at,
+                }
             })
             .collect())
     }
@@ -253,49 +260,12 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         before: Option<u64>,
         max_results: u64,
     ) -> Result<Vec<(LedgerTransfer, Option<u64>)>, String> {
-        if is_icp_ledger(ledger) {
-            let transactions = self.icp_transactions(account, before, max_results).await?;
-            let transfers = transactions
-                .into_iter()
-                .filter_map(|entry| match entry.transaction.operation {
-                    IcpOperation::Transfer { to, from, amount, .. } => Some((
-                        LedgerTransfer {
-                            index: entry.id,
-                            from: LedgerParty::AccountId(from),
-                            to: LedgerParty::AccountId(to),
-                            amount: Nat::from(amount.e8s),
-                            memo: entry.transaction.icrc1_memo,
-                            timestamp_nanos: entry.transaction.timestamp.map(|time| time.timestamp_nanos),
-                        },
-                        entry.transaction.created_at_time.map(|time| time.timestamp_nanos),
-                    )),
-                    _ => None,
-                })
-                .collect();
-            return Ok(transfers);
-        }
-        let index = self.index_of(ledger).await?;
-        let transactions = account_transactions_page(self.agent.as_ref(), index, &account, before, max_results).await?;
-        let transfers = transactions
+        Ok(self
+            .evidence_page(ledger, account, before, max_results)
+            .await?
             .into_iter()
-            .filter_map(|(id, transaction)| {
-                let timestamp_nanos = Some(transaction.timestamp);
-                transaction.transfer.map(|transfer| {
-                    (
-                        LedgerTransfer {
-                            index: id,
-                            from: LedgerParty::Account(transfer.from),
-                            to: LedgerParty::Account(transfer.to),
-                            amount: transfer.amount,
-                            memo: transfer.memo.map(|memo| memo.0.into_vec()),
-                            timestamp_nanos,
-                        },
-                        transfer.created_at_time,
-                    )
-                })
-            })
-            .collect();
-        Ok(transfers)
+            .filter_map(|entry| entry.transfer.map(|(transfer, _)| (transfer, entry.created_at)))
+            .collect())
     }
 }
 

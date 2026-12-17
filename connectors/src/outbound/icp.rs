@@ -24,7 +24,7 @@ pub struct IcpSend {
     pub to: ChainAccount,
     pub amount: Nat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    fee: Option<Nat>,
+    pub fee: Option<Nat>,
     pub created_at_time_nanos: u64,
 }
 

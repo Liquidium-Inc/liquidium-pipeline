@@ -37,6 +37,43 @@ pub enum WithdrawFailure {
     Ambiguous(String),
 }
 
+pub(crate) fn withdrawal_args(
+    caller: Principal,
+    profile: Principal,
+    pool: Principal,
+    amount: Nat,
+    destination: Principal,
+    expiry_timestamp: u64,
+) -> Result<Vec<u8>, WithdrawFailure> {
+    let request = SignedLendingWithdraw {
+        data: LendingWithdrawRequest {
+            expiry_timestamp,
+            account: WithdrawDestination::Native(destination),
+            pool_id: pool,
+            amount,
+        },
+        signature_info: LendingSignature::IcpCaller(IcpCallerAuth {
+            principal: caller,
+            subaccount: None,
+        }),
+    };
+    // The bot sends nothing when it cannot encode the request.
+    Encode!(&profile, &request).map_err(|error| WithdrawFailure::NotExecuted(error.to_string()))
+}
+
+pub(crate) fn decode_withdrawal(reply: &[u8]) -> Result<WithdrawAccepted, WithdrawFailure> {
+    match Decode!(reply, Result<LendingOutflow, ProtocolError>) {
+        Ok(Ok(outflow)) => Ok(WithdrawAccepted {
+            outflow_id: outflow.id,
+            amount: outflow.amount,
+        }),
+        Ok(Err(error)) => Err(WithdrawFailure::Refused(error)),
+        Err(error) => Err(WithdrawFailure::Ambiguous(format!(
+            "withdraw reply not readable: {error}"
+        ))),
+    }
+}
+
 /// A supply position: its value now, and its share count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharePosition {
@@ -203,20 +240,7 @@ impl<A: PipelineAgent> SharePositions for LendingSharePositions<A> {
         destination: Principal,
         expiry_timestamp: u64,
     ) -> Result<WithdrawAccepted, WithdrawFailure> {
-        let request = SignedLendingWithdraw {
-            data: LendingWithdrawRequest {
-                expiry_timestamp,
-                account: WithdrawDestination::Native(destination),
-                pool_id: pool,
-                amount,
-            },
-            signature_info: LendingSignature::IcpCaller(IcpCallerAuth {
-                principal: self.caller,
-                subaccount: None,
-            }),
-        };
-        // The bot sends nothing when it cannot encode the request.
-        let arg = Encode!(&profile, &request).map_err(|error| WithdrawFailure::NotExecuted(error.to_string()))?;
+        let arg = withdrawal_args(self.caller, profile, pool, amount, destination, expiry_timestamp)?;
         let reply = self
             .agent
             .call_update_classified(&self.lending_canister, "withdraw", arg)
@@ -226,16 +250,7 @@ impl<A: PipelineAgent> SharePositions for LendingSharePositions<A> {
                 UpdateFailure::Ambiguous(message) => WithdrawFailure::Ambiguous(message),
             })?;
         // The call ran. A reply that the bot cannot read does not tell if the canister burned shares.
-        match Decode!(&reply, Result<LendingOutflow, ProtocolError>) {
-            Ok(Ok(outflow)) => Ok(WithdrawAccepted {
-                outflow_id: outflow.id,
-                amount: outflow.amount,
-            }),
-            Ok(Err(error)) => Err(WithdrawFailure::Refused(error)),
-            Err(error) => Err(WithdrawFailure::Ambiguous(format!(
-                "withdraw reply not readable: {error}"
-            ))),
-        }
+        decode_withdrawal(&reply)
     }
 
     async fn newest_index(&self, token: ChainToken, destination: Principal) -> Result<u64, String> {

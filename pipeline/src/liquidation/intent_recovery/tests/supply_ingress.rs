@@ -147,6 +147,10 @@ fn lending() -> Principal {
 }
 
 fn signed_supply_request(request: &ExecutorRequest) -> SignedUpdate {
+    sign_at(request, now_ts() as u64 + 120)
+}
+
+fn sign_at(request: &ExecutorRequest, expiry_timestamp: u64) -> SignedUpdate {
     let SelectedFunding::Supply { profile } = request.funding else {
         unreachable!();
     };
@@ -160,7 +164,7 @@ fn signed_supply_request(request: &ExecutorRequest) -> SignedUpdate {
             funding_profile: profile,
             liquidation: request.liquidation.clone(),
             min_collateral_amount: request.min_collateral_amount.clone(),
-            expiry_timestamp: now_ts() as u64 + 120,
+            expiry_timestamp,
         },
         signature_info: LendingSignature::IcpCaller(IcpCallerAuth {
             principal: signer.get_principal().unwrap(),
@@ -191,6 +195,170 @@ fn replied(result: Result<SupplyFundedLiquidationResult, ProtocolError>) -> Requ
     RequestStatusResponse::Replied(ReplyResponse {
         arg: Encode!(&result).unwrap(),
     })
+}
+
+#[tokio::test]
+async fn expired_supply_needs_an_unchanged_balance_and_no_masking_credit() {
+    use liquidium_pipeline_core::types::{
+        lending_bindings::{ProtocolEvent, ProtocolEventType},
+        protocol_types::LendingPositionView,
+    };
+    use crate::liquidation::supply_reservations::SupplyPositionKey;
+    for masked in [true, false] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+        let profile = Principal::self_authenticating(b"funding");
+        let key = SupplyPositionKey {
+            profile,
+            pool: debt_pool(),
+        };
+        let mut req = request(false);
+        req.funding = SelectedFunding::Supply { profile };
+        let now = now_ts() as u64;
+        let update = sign_at(&req, now - 300);
+        let shares = Nat::from(OFFER + 100);
+        let position = SharePosition {
+            ledger: debt_ledger(),
+            native: shares.clone(),
+            shares: shares.clone(),
+            lending_index: Some(Nat::from(liquidium_pipeline_core::ray_math::RAY)),
+        };
+        db.initialize_supply_ceiling(key, &shares).unwrap();
+        db.create_reserved_supply_submitting("expired", &req, &update, &position)
+            .await
+            .unwrap();
+        db.mark_ambiguous("expired", "timeout", None).await.unwrap();
+        SqliteConnection::establish(file.path().to_str().unwrap())
+            .unwrap()
+            .batch_execute("UPDATE liquidation_intents SET created_at=created_at-360")
+            .unwrap();
+        let records = vec![now - 600, now - 310, now - 10]
+            .into_iter()
+            .enumerate()
+            .map(|(index, timestamp)| {
+                let id = Nat::from(index as u64);
+                let event_type = if masked && index == 1 {
+                    ProtocolEventType::LiquidationSharesCredited {
+                        pool: debt_pool(),
+                        liquidation_id: 9u8.into(),
+                        supply_shares: 100u8.into(),
+                        value_native: 100u8.into(),
+                    }
+                } else {
+                    ProtocolEventType::EmergencyPauseUpdated(false)
+                };
+                (
+                    id.clone(),
+                    ProtocolEvent {
+                        id,
+                        user: profile,
+                        timestamp,
+                        event_type,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut agent = MockPipelineAgent::new();
+        agent
+            .expect_read_ingress_status()
+            .returning(|_, _| Ok(RequestStatusResponse::Unknown));
+        let page = move |args: Vec<u8>| {
+            let (start, limit): (Nat, u64) = candid::decode_args(&args).unwrap();
+            Ok(records
+                .iter()
+                .filter(|(id, _)| id >= &start)
+                .take(limit as usize)
+                .cloned()
+                .collect::<Vec<_>>())
+        };
+        let query = page.clone();
+        agent
+            .expect_call_query::<Vec<(Nat, ProtocolEvent)>>()
+            .returning(move |_, _, args| query(args));
+        agent
+            .expect_call_update::<Vec<(Nat, ProtocolEvent)>>()
+            .returning(move |_, _, args| page(args));
+        agent
+            .expect_call_update::<Option<LendingPositionView>>()
+            .times(usize::from(!masked))
+            .returning(move |_, _, _| {
+                Ok(Some(LendingPositionView {
+                    deposited_native_now: shares.clone(),
+                    deposit_scaled: shares.clone(),
+                    lending_index_now: None,
+                }))
+            });
+        let recovery = IntentRecovery::new(
+            Arc::new(agent),
+            db.clone(),
+            Arc::new(MockLedgerHistoryBackend::new()),
+            lending(),
+            update.sender,
+        );
+        let summary = recovery.resolve_ambiguous_supply().await.unwrap();
+        assert_eq!(
+            (summary.open, summary.failed),
+            (usize::from(masked), usize::from(!masked))
+        );
+        let available = db.funding_position_snapshot(key, position).unwrap().shares;
+        assert_eq!(available, Nat::from(if masked { 100 } else { OFFER + 100 }));
+    }
+}
+
+#[tokio::test]
+async fn lost_wallet_reply_settles_only_its_original_claim_once() {
+    for accepted in [true, false] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+        let signer = Agent::builder()
+            .with_url("http://127.0.0.1:4943")
+            .with_identity(BasicIdentity::from_raw_key(&[7; 32]))
+            .build()
+            .unwrap();
+        let owner = signer.get_principal().unwrap();
+        let request = request(false);
+        let update = signer
+            .update(&lending(), "liquidate_with_slippage")
+            .with_arg(candid::encode_args((&request.liquidation, &request.min_collateral_amount)).unwrap())
+            .sign()
+            .unwrap();
+        let revision = db.begin_main_read("test", owner, debt_ledger()).unwrap();
+        let raw = Nat::from(OFFER + 10);
+        db.finish_main_read(debt_ledger(), revision, &raw, None).unwrap();
+        db.admit_wallet("lost", &request, &update, &1u8.into()).unwrap();
+        db.mark_ambiguous("lost", "timeout", None).await.unwrap();
+        let mut agent = MockPipelineAgent::new();
+        agent.expect_read_ingress_status().once().returning(move |_, id| {
+            assert_eq!(update.request_id, *id);
+            if accepted {
+                let response = Ok::<_, liquidium_pipeline_core::types::protocol_types::ProtocolError>(result(42, None));
+                Ok(RequestStatusResponse::Replied(ReplyResponse {
+                    arg: Encode!(&response).unwrap(),
+                }))
+            } else {
+                Ok(RequestStatusResponse::Rejected(RejectResponse {
+                    reject_code: RejectCode::DestinationInvalid,
+                    reject_message: String::new(),
+                    error_code: None,
+                }))
+            }
+        });
+        let recovery = IntentRecovery::new(
+            Arc::new(agent),
+            db.clone(),
+            Arc::new(MockLedgerHistoryBackend::new()),
+            lending(),
+            owner,
+        );
+        let summary = recovery.resolve_ambiguous().await.unwrap();
+        assert_eq!(
+            (summary.recovered, summary.failed),
+            (usize::from(accepted), usize::from(!accepted))
+        );
+        assert_eq!(recovery.resolve_ambiguous().await.unwrap(), RecoverySummary::default());
+        let free = db.main_preview(debt_ledger(), owner, &raw).unwrap();
+        assert_eq!(free, if accepted { Nat::from(9u8) } else { raw });
+    }
 }
 
 #[tokio::test]

@@ -41,6 +41,12 @@ pub struct RecoverySummary {
     pub open: usize,
 }
 
+/// Releases claims only for certified routing failures that precede execution.
+fn rejected_before_execution(status: &ic_agent::agent::RequestStatusResponse) -> bool {
+    use ic_agent::agent::{RejectCode, RequestStatusResponse};
+    matches!(status, RequestStatusResponse::Rejected(rejection) if rejection.reject_code == RejectCode::DestinationInvalid)
+}
+
 /// What the recovery did with one journal entry.
 enum Resolution {
     Recovered,
@@ -96,6 +102,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         let entries = self.store.list_ambiguous().await.map_err(|error| error.to_string())?;
         let mut searched = Vec::with_capacity(entries.len());
         let mut unsearched_requests = Vec::new();
+        let mut summary = RecoverySummary::default();
         let mut unresolved_supply = 0;
         for entry in &entries {
             let request = match serde_json::from_str::<ExecutorRequest>(&entry.request_json) {
@@ -114,6 +121,18 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                 unresolved_supply += 1;
                 continue;
             }
+            match self.wallet_status(entry, &request).await {
+                Ok(Resolution::Recovered) => {
+                    summary.recovered += 1;
+                    continue;
+                }
+                Ok(Resolution::Failed) => {
+                    summary.failed += 1;
+                    continue;
+                }
+                Ok(Resolution::Open) => {}
+                Err(error) => warn!(intent_id = %entry.intent_id, "wallet status unavailable: {error}"),
+            }
             match self.search(entry, &request).await {
                 Ok(found) => searched.push(found),
                 Err(error) => {
@@ -123,10 +142,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
             }
         }
         let shared = shared_ids(searched.iter().map(|found| found.candidates.as_slice()));
-        let mut summary = RecoverySummary {
-            open: unsearched_requests.len() + unresolved_supply,
-            ..RecoverySummary::default()
-        };
+        summary.open += unsearched_requests.len() + unresolved_supply;
         for found in searched {
             let intent_id = found.entry.intent_id.clone();
             // The id of an entry comes from the answer of its call, so an unsearched entry cannot have that transfer.
@@ -156,6 +172,70 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
             }
         }
         Ok(summary)
+    }
+
+    /// Checks the original wallet ingress before searching ledger transfers.
+    async fn wallet_status(
+        &self,
+        entry: &LiquidationIntentRecord,
+        request: &ExecutorRequest,
+    ) -> anyhow::Result<Resolution> {
+        use ic_agent::agent::{EnvelopeContent, RequestStatusResponse};
+        use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, ProtocolError};
+        let Some(update) = self.store.wallet_ingress(&entry.intent_id).await? else {
+            return Ok(Resolution::Open);
+        };
+        let content = EnvelopeContent::Call {
+            nonce: update.nonce.clone(),
+            ingress_expiry: update.ingress_expiry,
+            sender: update.sender,
+            canister_id: update.canister_id,
+            method_name: update.method_name.clone(),
+            arg: update.arg.clone(),
+        };
+        anyhow::ensure!(
+            update.sender == self.liquidator
+                && update.canister_id == self.lending_canister
+                && update.effective_canister_id == self.lending_canister
+                && update.method_name == "liquidate_with_slippage"
+                && update.request_id == content.to_request_id()
+                && update.arg == candid::encode_args((&request.liquidation, &request.min_collateral_amount))?,
+            "wallet ingress differs from saved intent"
+        );
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.agent
+                .read_ingress_status(self.lending_canister, &update.request_id),
+        )
+        .await??;
+        let result = match status {
+            RequestStatusResponse::Replied(reply) => {
+                candid::decode_one::<Result<LiquidationResult, ProtocolError>>(&reply.arg)?.ok()
+            }
+            status if rejected_before_execution(&status) => None,
+            _ => return Ok(Resolution::Open),
+        };
+        let Some(result) = result else {
+            anyhow::ensure!(
+                entry.liquidation_id.is_none() && entry.receipt_json.is_none(),
+                "conflicting wallet receipt"
+            );
+            self.store
+                .mark_failed(&entry.intent_id, None, None, "certified wallet refusal")
+                .await?;
+            return Ok(Resolution::Failed);
+        };
+        let id = result.id.to_string();
+        let receipt = ExecutionReceipt::from_result(request.clone(), result);
+        if let ExecutionStatus::FailedLiquidation(error) = &receipt.status {
+            let error = error.clone();
+            self.store
+                .mark_failed(&entry.intent_id, Some(id), Some(receipt), &error)
+                .await?;
+            return Ok(Resolution::Failed);
+        }
+        self.store.mark_accepted(&entry.intent_id, &id, &receipt).await?;
+        Ok(Resolution::Recovered)
     }
 
     /// Returns the entry with the ids that can be its offer.

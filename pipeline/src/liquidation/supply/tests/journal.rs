@@ -351,7 +351,7 @@ fn opening_a_legacy_journal_releases_accepted_payouts_and_keeps_them_visible() {
     let mut connection = diesel::SqliteConnection::establish(path).unwrap();
     connection
         .batch_execute(
-            "DROP INDEX idx_supply_pool_reservation;
+            "DROP INDEX idx_supply_exclusive_operation;
          CREATE UNIQUE INDEX idx_supply_active_pool ON supply_operations(pool) WHERE active = 1;",
         )
         .unwrap();

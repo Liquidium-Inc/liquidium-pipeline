@@ -151,6 +151,14 @@ pub struct SupplyOperation {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) withdrawal_payout: Option<WithdrawalPayout>,
+    #[serde(default)]
+    pub(crate) withdrawal_ingress: Option<ic_agent::RequestId>,
+    #[serde(default)]
+    pub(crate) withdrawal_claim: Option<(Principal, Nat)>,
+    #[serde(default)]
+    pub(crate) deposit_credit: Option<(Principal, u64, Nat)>,
+    #[serde(default)]
+    pub(crate) main_debit: Option<Nat>,
     /// Restores existing deposits as replays because their first send may have run.
     #[serde(default)]
     pub(super) funding_attempt: LedgerTransferAttempt,
@@ -176,6 +184,10 @@ impl SupplyOperation {
             created_at: now_ts(),
             note: None,
             withdrawal_payout: None,
+            withdrawal_ingress: None,
+            withdrawal_claim: None,
+            deposit_credit: None,
+            main_debit: None,
             credit_event_cursor: None,
             deposit_sweep: None,
             funding_attempt: LedgerTransferAttempt::First,
@@ -197,7 +209,7 @@ impl SupplyOperation {
 
     /// Returns true while this operation needs exclusive access to the pool.
     pub fn reserves_pool(&self) -> bool {
-        self.active() && self.payout_outflow_id().is_none()
+        self.active() && self.withdrawal_claim.is_none() && self.payout_outflow_id().is_none()
     }
 
     /// Returns the accepted outflow ID while its payout remains unresolved.

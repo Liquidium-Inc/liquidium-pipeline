@@ -198,18 +198,18 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
             .map_err(|_| SupplySubmissionError::Position("position read timed out".into()))?
             .map_err(SupplySubmissionError::Position)
         };
-        let observed = read(false).await?;
+
         let intent_id = uuid::Uuid::new_v4().to_string();
         let mut guards = Vec::with_capacity(pools.len());
-        for &pool in pools {
-            guards.push(supply_lock::acquire(pool).await);
-        }
         let position = if self
             .intents
             .supply_ceiling_needs_reconciliation(key)
             .await
             .map_err(|error| supply_intake_error(&intent_id, error))?
         {
+            for &pool in pools {
+                guards.push(supply_lock::acquire(pool).await);
+            }
             let position = read(true).await?;
             self.intents
                 .reconcile_supply_ceiling(key, &position)
@@ -217,7 +217,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
                 .map_err(|error| supply_intake_error(&intent_id, error))?;
             position
         } else {
-            observed
+            read(true).await?
         };
         self.intents
             .create_reserved_supply_submitting(&intent_id, request, &update, &position)

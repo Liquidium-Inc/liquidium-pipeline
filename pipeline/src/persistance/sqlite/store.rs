@@ -28,6 +28,7 @@ impl DatabaseRole {
     }
 }
 
+#[derive(Clone)]
 pub struct SqliteWalStore {
     pool: Pool<ConnectionManager<SqliteConnection>>,
     busy_timeout_ms: i64,

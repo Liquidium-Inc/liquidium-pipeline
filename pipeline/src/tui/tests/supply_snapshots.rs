@@ -26,6 +26,7 @@ fn position(ledger: u8, symbol: &str) -> SupplyBalance {
         },
         supplied: Ok(ChainTokenAmount::from_raw(token, Nat::from(100_000_000u64))),
         deposit_address: SupplyDepositAddress::ProfileMissing,
+        claims: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn address_app() -> App {
     app.balances = Some(BalancesSnapshot {
         at: chrono::Local::now(),
         rows: vec![BalanceRowData {
+            funding: None,
             asset: entry.asset.clone(),
             main: "1.5".into(),
             trader: "0".into(),
@@ -85,6 +87,7 @@ fn a_failed_first_supply_lookup_does_not_hide_wallet_balances_or_display_zero_su
     app.balances = Some(BalancesSnapshot {
         at: chrono::Local::now(),
         rows: vec![BalanceRowData {
+            funding: None,
             asset: asset.clone(),
             main: "1.5".into(),
             trader: "0".into(),

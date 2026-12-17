@@ -194,13 +194,11 @@ async fn quote(
         if allowance.allowance < approval_threshold(&ledger) {
             wallet_fee += debt_token.fee();
         }
-        if let Some(wal) = &reservations.0
-            && wal.reserved_resupply_proceeds(ledger, caller, None)? != 0u8
-        {
-            println!("Wallet funding for this ledger waits for reserved replenishment proceeds");
-        } else {
-            wallet.insert(ledger, balance);
-        }
+        let available = match &reservations.0 {
+            Some(wal) => wal.main_preview(ledger, caller, &balance)?,
+            None => balance,
+        };
+        wallet.insert(ledger, available);
     }
     let positions = Arc::new(LendingSharePositions::new(
         agent.clone(),

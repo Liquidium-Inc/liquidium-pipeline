@@ -43,6 +43,7 @@ struct InitAllowanceStats {
 
 pub struct BasicExecutor<A: PipelineAgent, D: LiquidationIntentStore + Sync + Send> {
     pub agent: Arc<A>,
+    pub(crate) wallet: Option<(Arc<crate::persistance::sqlite::SqliteWalStore>, String)>,
     pub account_id: Account,
     pub lending_canister: Principal,
     pub intents: Arc<D>,
@@ -68,6 +69,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
     ) -> Self {
         Self {
             agent,
+            wallet: None,
             account_id,
             lending_canister,
             intents,
@@ -78,6 +80,15 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             share_profile_unverified: std::sync::atomic::AtomicBool::new(false),
             low_balance_allowance_warned_ledgers: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub(crate) fn with_wallet_journal(
+        mut self,
+        store: Arc<crate::persistance::sqlite::SqliteWalStore>,
+        network: String,
+    ) -> Self {
+        self.wallet = Some((store, network));
+        self
     }
 
     pub fn with_watchdog(mut self, watchdog: Arc<dyn Watchdog>) -> Self {
@@ -116,11 +127,12 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         let mut approval_attempted = false;
 
         if allowance_before < threshold
-            && self
-                .intents
-                .main_approval_allowed(ledger)
-                .await
-                .map_err(|error| error.to_string())?
+            && (self.wallet.is_some()
+                || self
+                    .intents
+                    .main_approval_allowed(ledger)
+                    .await
+                    .map_err(|error| error.to_string())?)
         {
             approval_attempted = true;
             let approved_amount = max_for_ledger(&ledger);
@@ -148,27 +160,45 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
     }
 
     async fn approve(&self, ledger: &Principal, spender: Account, amount: Nat) -> Result<Nat, String> {
+        let mut approval = None;
+        if let Some((store, network)) = &self.wallet {
+            let fee: Nat = self
+                .agent
+                .call_update(ledger, "icrc1_fee", Encode!().map_err(|error| error.to_string())?)
+                .await?;
+            store
+                .refresh_main(self.agent.as_ref(), network, self.account_id.owner, *ledger)
+                .await
+                .map_err(|error| error.to_string())?;
+            approval = Some((store, format!("approval/{}", uuid::Uuid::new_v4()), fee));
+        }
         let args = ApproveArgs {
             from_subaccount: None,
             spender,
             amount,
             expected_allowance: None,
             expires_at: None,
-            fee: None,
+            fee: approval.as_ref().map(|(_, _, fee)| fee.clone()),
             memo: None,
-            created_at_time: None,
+            created_at_time: approval.as_ref().map(|_| crate::utils::now_ts() as u64 * 1_000_000_000),
         };
 
         let args = Encode!(&args).map_err(|e| format!("Encode error: {}", e))?;
 
+        if let Some((store, id, fee)) = &approval {
+            store.reserve_fee(*ledger, id, fee).map_err(|error| error.to_string())?;
+        }
         let result = self
             .agent
             .call_update::<Result<Nat, ApproveError>>(ledger, "icrc2_approve", args)
             .await
-            .map_err(|e| format!("Approve call error: {}", e))?
-            .map_err(|e| format!("Approve call canister error: {}", e))?;
-
-        Ok(result)
+            .map_err(|e| format!("Approve call error: {}", e))?;
+        if let Some((store, id, _)) = approval {
+            store
+                .finish_fee(&id, result.is_ok())
+                .map_err(|error| error.to_string())?;
+        }
+        result.map_err(|error| format!("Approve call canister error: {error}"))
     }
 
     async fn allowance(&self, ledger: &Principal, spender: Account) -> Result<Nat, String> {
