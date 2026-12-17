@@ -27,11 +27,12 @@ fn operations(ctx: Arc<PipelineContext>) -> Result<Arc<SupplyOperations>, Supply
 /// Pins the session to the first journal, including when a selected daemon is temporarily down.
 pub(super) async fn initialize(ctx: &PipelineContext, socket: &Path) -> Result<SupplyBackend, SupplyError> {
     match supply_route(socket, Path::new(&ctx.config.db_path)).await? {
-        Some(SupplyRoute::Standalone(_lease)) => {
+        SupplyRoute::Standalone(_lease) => {
             SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
             Ok(SupplyBackend::Standalone)
         }
-        Some(SupplyRoute::Daemon) | None => Ok(SupplyBackend::Daemon),
+        SupplyRoute::LocalBusy => Ok(SupplyBackend::Standalone),
+        SupplyRoute::Daemon => Ok(SupplyBackend::Daemon),
     }
 }
 
@@ -122,7 +123,7 @@ async fn local_history(
 
 /// Advances manual operations after checking the socket and taking the local database lease.
 async fn advance(ctx: Arc<PipelineContext>, socket: &Path, cursor: &mut i64) -> Result<(), SupplyError> {
-    if let Some(SupplyRoute::Standalone(_lease)) = supply_route(socket, Path::new(&ctx.config.db_path)).await? {
+    if let SupplyRoute::Standalone(_lease) = supply_route(socket, Path::new(&ctx.config.db_path)).await? {
         let operations = operations(ctx)?;
         if let Err(error) = operations.recover_holding_scope(cursor).await {
             tracing::warn!("Liquidation holding scope recovery failed: {error:#}");
