@@ -41,7 +41,7 @@ mod protocol;
 #[path = "control_plane/socket.rs"]
 mod socket;
 
-pub(crate) use client::{SupplyRoute, daemon_supply_history, run_supply_command, supply_route};
+pub(crate) use client::{SupplyBackend, SupplyRoute, daemon_supply_history, run_supply_command, supply_route};
 pub use client::{send_control_command, send_reconcile};
 pub use daemon::acquire_daemon_instance;
 pub(crate) use daemon::try_acquire_db_lock;

@@ -215,10 +215,11 @@ pub(super) fn submit_withdraw(
             app.withdraw.supply_request = Some(request.clone());
             let id = request.id.clone();
             let socket = PathBuf::from(&app.config.control_socket);
+            let backend = app.config.supply_backend;
             let ctx = ctx.clone();
             let ui_tx = ui_tx.clone();
             tokio::spawn(async move {
-                let result = super::supply_runtime::submit(ctx, &socket, request).await;
+                let result = super::supply_runtime::submit(ctx, &socket, backend, request).await;
                 let _ = ui_tx.send(UiEvent::SupplyReply { id, result });
             });
             return;
