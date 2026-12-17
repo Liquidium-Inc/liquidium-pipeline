@@ -141,6 +141,19 @@ async fn run_execution_worker(
     });
     // Checks ingress independently of venue settlement because replicas can discard the reply.
     tokio::spawn(poll_interrupted_supply_liquidations(intent_recovery.clone()));
+    let fees = exporter.clone();
+    tokio::spawn(async move {
+        loop {
+            let fees = fees.clone();
+            let wal = wal.clone();
+            match tokio::task::spawn_blocking(move || fees.export_refill_fees(&wal)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!("Refill fee export failed: {error:#}"),
+                Err(error) => warn!("Refill fee export task failed: {error}"),
+            }
+            sleep(Duration::from_secs(60)).await;
+        }
+    });
     tokio::spawn(async move {
         loop {
             recover_interrupted_liquidations(intent_recovery.as_ref()).await;

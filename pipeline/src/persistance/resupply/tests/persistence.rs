@@ -223,6 +223,32 @@ async fn preserves_one_refill_and_applies_its_fees_once_after_credit() {
         meta.profit_snapshot.unwrap().realized_profit_raw.as_deref(),
         Some("60000")
     );
+
+    let csv = NamedTempFile::new().unwrap();
+    let exporter = crate::stages::export::ExportStage {
+        path: csv.path().to_str().unwrap().into(),
+    };
+    std::fs::write(
+        csv.path(),
+        concat!(
+            "status,swapper,expected_profit,realized_profit,liquidation_tx_id,swap_tx_id,pay_chain,pay_symbol,",
+            "pay_amount,receive_chain,receive_symbol,receive_amount,price,slippage,swap_ts\n",
+            "Success,,100000,80000,tx,,,,,,ICP,,,,\n"
+        ),
+    )
+    .unwrap();
+    exporter.export_refill_fees(&next).unwrap();
+    exporter.export_refill_fees(&store(&file)).unwrap();
+    let rows = csv::Reader::from_path(csv.path())
+        .unwrap()
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(&rows[1][0], "ResupplyFee");
+    assert_eq!(&rows[1][3], "-20000");
+    assert_eq!(&rows[1][4], "resupply:42");
+    assert_eq!(&rows[1][10], "ICP");
 }
 
 #[tokio::test]

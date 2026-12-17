@@ -231,12 +231,14 @@ pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principa
         "SELECT intent.scope_json, intent.request_json, intent.receipt_json, intent.created_at FROM liquidation_intents AS intent
          LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
          WHERE json_type(intent.scope_json, '$.supply_ingress') = 'object'
-         AND (intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ?)) ORDER BY intent.created_at",
+         AND (intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?))
+         ORDER BY intent.created_at",
     )
     .bind::<Integer, _>(super::LiquidationIntentStatus::Submitting as i32)
     .bind::<Integer, _>(super::LiquidationIntentStatus::Ambiguous as i32)
     .bind::<Integer, _>(super::LiquidationIntentStatus::Accepted as i32)
     .bind::<Integer, _>(ResultStatus::Succeeded as i32)
+    .bind::<Integer, _>(ResultStatus::FailedPermanent as i32)
     .load::<PendingReceipt>(conn)?;
     for row in rows {
         use super::liquidation_intake::{IntentScope, MainProceeds};

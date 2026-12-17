@@ -168,6 +168,19 @@ impl SqliteWalStore {
             .transpose()
     }
 
+    /// Returns credited refills so the exporter can recover missed fees after a restart.
+    pub(crate) fn completed_refills(&self) -> Result<Vec<SupplyOperation>> {
+        diesel::sql_query(
+            "SELECT state_json FROM supply_operations WHERE active = 0
+             AND json_type(state_json, '$.resupply') = 'object'
+             AND json_type(state_json, '$.phase.Completed') = 'object' ORDER BY rowid",
+        )
+        .load::<JsonRow>(&mut self.get_conn()?)?
+        .into_iter()
+        .map(JsonRow::operation)
+        .collect()
+    }
+
     /// Returns unresolved operations, oldest first.
     pub fn active_supply_operations(&self) -> Result<Vec<SupplyOperation>> {
         diesel::sql_query("SELECT state_json FROM supply_operations WHERE active = 1 ORDER BY rowid")
