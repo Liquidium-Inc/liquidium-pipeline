@@ -38,8 +38,6 @@ const PARKED_ROWS_PER_TICK: usize = 2_000;
 const TICK_BUDGET: Duration = Duration::from_secs(60);
 /// The step sends no withdraw below this many ledger fees. The pool cannot pay an amount that is not more than its fee.
 const MIN_WITHDRAW_FEES: u32 = 10;
-/// The pool takes at most this many ledger fees out of a payout (two transfers, and one spare).
-const MAX_PAYOUT_FEES: u32 = 3;
 /// The wait before the next try, for example after the pool had no liquidity.
 const RETRY_SECS: i64 = 60;
 /// The wait after the canister refused a withdraw for a reason that can pass, for example a frozen pool.

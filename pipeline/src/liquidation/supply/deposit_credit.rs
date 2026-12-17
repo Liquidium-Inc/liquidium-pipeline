@@ -142,9 +142,9 @@ impl SupplyOperations {
             return Ok(false);
         };
         let sweep = sweep.to_string();
-        let mut cursor = match operation.credit_event_cursor {
-            Some(cursor) => cursor,
-            None => self.first_credit_event(operation).await?,
+        let Some(mut cursor) = operation.credit_event_cursor else {
+            operation.credit_event_cursor = Some(self.first_credit_event(operation).await?);
+            return Ok(false);
         };
         for _ in 0..EVENT_PAGES_PER_STEP {
             let events = self

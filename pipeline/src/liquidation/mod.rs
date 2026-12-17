@@ -12,3 +12,4 @@ pub mod share_profile_adapter;
 pub mod supply_adapter;
 pub mod supply_lock;
 pub mod supply_service;
+pub mod withdrawal_payout;

@@ -110,8 +110,11 @@ pub(crate) async fn run_supply_command(
     tokio::time::timeout(Duration::from_secs(5), send_supply(socket, &command))
         .await
         .unwrap_or_else(|_| {
-            Err(SupplyError::Unavailable(
-                "reply timed out; check the saved operation".into(),
-            ))
+            let message = if matches!(command, SupplyCommand::Submit(_)) {
+                "reply timed out; retry keeps the original operation id"
+            } else {
+                "reply timed out; check the saved operation"
+            };
+            Err(SupplyError::Unavailable(message.into()))
         })
 }

@@ -110,7 +110,7 @@ pub enum SupplyPhase {
     Rejected {
         reason: String,
     },
-    /// Keeps the previous phase and pool reservation until an operator intervenes.
+    /// Keeps the previous phase available for operator review.
     NeedsReview {
         reason: String,
         previous: Box<SupplyPhase>,
@@ -150,12 +150,29 @@ impl SupplyOperation {
         }
     }
 
-    /// Returns true while the operation must keep its pool reserved.
+    /// Returns true while the operation still needs tracking.
     pub fn active(&self) -> bool {
         !matches!(
             self.phase,
             SupplyPhase::Completed { .. } | SupplyPhase::Refunded { .. } | SupplyPhase::Rejected { .. }
         )
+    }
+
+    /// Returns true while this operation needs exclusive access to the pool.
+    pub fn reserves_pool(&self) -> bool {
+        self.active() && self.payout_outflow_id().is_none()
+    }
+
+    /// Returns the accepted outflow ID while its payout remains unresolved.
+    pub fn payout_outflow_id(&self) -> Option<&str> {
+        let phase = match &self.phase {
+            SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
+            phase => phase,
+        };
+        match phase {
+            SupplyPhase::AwaitingPayout { outflow_id, .. } => Some(outflow_id),
+            _ => None,
+        }
     }
 
     /// Returns true while the worker may advance the operation without an operator decision.
@@ -220,7 +237,7 @@ impl SupplyOperation {
         }
     }
 
-    /// Saves the current phase for review while keeping the pool reserved.
+    /// Saves the current phase for review.
     pub(super) fn park(&mut self, reason: impl Into<String>) {
         let previous = std::mem::replace(&mut self.phase, SupplyPhase::Queued);
         self.phase = SupplyPhase::NeedsReview {

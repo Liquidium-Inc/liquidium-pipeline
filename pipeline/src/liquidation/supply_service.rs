@@ -27,7 +27,6 @@ const TICK_BUDGET: Duration = Duration::from_secs(60);
 const OPERATION_REVIEW_SECS: i64 = 3_600;
 const CLOCK_MARGIN_SECS: i64 = 120;
 const LEDGER_WINDOW_SECS: i64 = 86_400;
-const MAX_PAYOUT_FEES: u8 = 3;
 
 fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {
     receipt
@@ -61,7 +60,7 @@ impl SupplyOperations {
         })
     }
 
-    /// Runs one saved recheck when a standalone command holds the database lease.
+    /// Runs a command under the standalone database lease and steps a recheck once.
     pub async fn command_locally(&self, command: SupplyCommand) -> Result<SupplyOperation, SupplyError> {
         let recheck = matches!(command, SupplyCommand::Recheck { .. });
         let operation = self.command(command).await?;

@@ -514,12 +514,11 @@ pub fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
             active INTEGER NOT NULL,
             state_json TEXT NOT NULL
         );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_active_pool ON supply_operations(pool) WHERE active = 1;
-
     "#,
     )?;
     restart_open_attempt_counts_once(conn)?;
     super::super::liquidation_intake::initialize_schema(conn)?;
+    super::super::supply_records::initialize_supply_pool_index(conn)?;
     Ok(())
 }
 

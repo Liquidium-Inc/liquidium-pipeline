@@ -1,8 +1,5 @@
 use super::*;
-use crate::liquidation::{
-    share_position_adapter::PayoutQuery,
-    supply_service::withdraw::{PayoutLookup, matches_payout},
-};
+use crate::liquidation::{share_position_adapter::PayoutQuery, supply_service::withdraw::matches_operator_payout};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
@@ -53,31 +50,15 @@ fn an_expired_withdrawal_stays_unresolved_without_its_own_receipt() {
 }
 
 #[test]
-fn automatic_payout_matching_reuses_the_pool_subaccount_and_two_step_rules() {
-    let (query, mut transfer) = payout();
-    assert!(matches_payout(&query, &transfer, PayoutLookup::Recent));
-    transfer.memo = None;
-    assert!(matches_payout(&query, &transfer, PayoutLookup::Recent));
-    transfer.index = query.after_index;
-    assert!(!matches_payout(&query, &transfer, PayoutLookup::Recent));
-}
-
-#[test]
 fn operator_can_confirm_a_recovery_memo_but_only_for_the_identified_payout_block() {
     let (query, mut transfer) = payout();
     transfer.from = LedgerParty::AccountId("legacy pool subaccount".into());
     transfer.memo = Some(b"stuck_profile".to_vec());
-    let payout_block = PayoutLookup::OperatorVerifiedBlock(42);
-    assert!(!matches_payout(&query, &transfer, PayoutLookup::Recent));
-    assert!(matches_payout(&query, &transfer, payout_block));
-    assert!(!matches_payout(
-        &query,
-        &transfer,
-        PayoutLookup::OperatorVerifiedBlock(43)
-    ));
+    assert!(matches_operator_payout(&query, &transfer, 42));
+    assert!(!matches_operator_payout(&query, &transfer, 43));
     let mut unrelated = transfer.clone();
     unrelated.from = LedgerParty::Account(Principal::anonymous().into());
-    assert!(!matches_payout(&query, &unrelated, payout_block));
+    assert!(!matches_operator_payout(&query, &unrelated, 42));
     transfer.to = LedgerParty::Account(pool().into());
-    assert!(!matches_payout(&query, &transfer, payout_block));
+    assert!(!matches_operator_payout(&query, &transfer, 42));
 }

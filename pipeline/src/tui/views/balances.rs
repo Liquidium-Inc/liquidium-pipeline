@@ -482,7 +482,22 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
             _ => {}
         }
         status_lines.push(Line::from(format!("Pool operation: {}", operation.request.id)));
+        if let Some(outflow_id) = operation.payout_outflow_id() {
+            status_lines.push(Line::from(format!("Outflow: {outflow_id}")));
+        }
         status_lines.push(Line::from(format!("Requested amount: {}", operation.request.amount)));
+    }
+    if let Some(pool) = pool {
+        for earlier in app.supply_operations_for_pool(pool) {
+            if let Some(outflow_id) = earlier.payout_outflow_id()
+                && operation.is_none_or(|shown| shown.request.id != earlier.request.id)
+            {
+                status_lines.push(Line::from(format!(
+                    "Unresolved payout: {} ({outflow_id})",
+                    earlier.request.id
+                )));
+            }
+        }
     }
     if pool.is_none()
         && let Some(result) = &app.withdraw.last_result

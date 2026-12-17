@@ -422,9 +422,13 @@ pub(super) struct App {
 impl App {
     /// Returns this account's pending operation for the selected pool and network.
     pub(super) fn active_supply_operation(&self, pool: Principal) -> Option<&SupplyOperation> {
-        self.supply_history.iter().find(|operation| {
-            operation.active()
-                && operation.request.pool == pool
+        self.supply_operations_for_pool(pool)
+            .find(|operation| operation.active())
+    }
+
+    pub(super) fn supply_operations_for_pool(&self, pool: Principal) -> impl Iterator<Item = &SupplyOperation> {
+        self.supply_history.iter().filter(move |operation| {
+            operation.request.pool == pool
                 && operation.owner.to_text() == self.config.liquidator_principal
                 && operation.lending_canister.to_text() == self.config.lending_canister
                 && operation.ic_url == self.config.ic_url
@@ -442,13 +446,28 @@ impl App {
             .supply_requests
             .iter()
             .find(|request| request.pool == pool)
-            .or_else(|| self.active_supply_operation(pool).map(|operation| &operation.request));
+            .or_else(|| {
+                self.supply_operations_for_pool(pool)
+                    .find(|operation| operation.reserves_pool())
+                    .map(|operation| &operation.request)
+            });
         if let Some(saved) = saved {
             return if saved.action == action && saved.amount == amount {
                 Ok(saved.clone())
             } else {
                 Err(SupplyError::Busy)
             };
+        }
+        // Keeps an unchanged submit on the same form tied to its accepted withdrawal.
+        if let Some(previous) = &self.withdraw.supply_request
+            && previous.pool == pool
+            && previous.action == action
+            && previous.amount == amount
+            && self
+                .supply_operations_for_pool(pool)
+                .any(|operation| operation.request.id == previous.id && operation.payout_outflow_id().is_some())
+        {
+            return Ok(previous.clone());
         }
         let request = SupplyRequest {
             id: uuid::Uuid::new_v4().to_string(),
@@ -480,12 +499,17 @@ impl App {
             reply => reply,
         };
         self.last_supply_reply = Some(Instant::now());
-        if let Ok(operation) = &reply {
-            self.supply_history.retain(|saved| saved.request.id != id);
-            self.supply_history.insert(0, operation.clone());
-            if !operation.active() {
-                self.supply_requests.retain(|request| request.id != id);
+        let forget_request = match &reply {
+            Ok(operation) => {
+                self.supply_history.retain(|saved| saved.request.id != id);
+                self.supply_history.insert(0, operation.clone());
+                !operation.reserves_pool()
             }
+            Err(SupplyError::Invalid(_) | SupplyError::Busy) => true,
+            Err(_) => false,
+        };
+        if forget_request {
+            self.supply_requests.retain(|request| request.id != id);
         }
         self.withdraw.in_flight = false;
         self.withdraw.supply_result = Some(reply);
@@ -508,8 +532,11 @@ impl App {
                 self.withdraw.supply_result = Some(Ok(saved.clone()));
             }
         }
-        self.supply_requests
-            .retain(|request| !operations.iter().any(|op| op.request.id == request.id && !op.active()));
+        self.supply_requests.retain(|request| {
+            !operations
+                .iter()
+                .any(|op| op.request.id == request.id && !op.reserves_pool())
+        });
         self.supply_history = operations;
         self.supply_history_error = None;
     }

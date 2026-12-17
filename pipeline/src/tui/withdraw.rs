@@ -141,6 +141,8 @@ pub(super) fn open_withdraw_panel(app: &mut App) {
     app.withdraw.source = WithdrawSource::Recovery;
     app.withdraw.destination = WithdrawDestination::Main;
     app.withdraw.amount = "all".to_string();
+    app.withdraw.supply_request = None;
+    app.withdraw.supply_result = None;
 
     app.balances_panel = BalancesPanel::Withdraw;
     app.push_log("withdraw: opened");

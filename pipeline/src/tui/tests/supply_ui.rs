@@ -158,6 +158,57 @@ fn lost_replies_keep_the_same_request_and_block_a_different_intent() {
 }
 
 #[test]
+fn definite_submit_refusals_let_the_operator_correct_the_request() {
+    for refusal in [SupplyError::Invalid("amount is too long".into()), SupplyError::Busy] {
+        let mut app = app();
+        let refused = app
+            .supply_request(pool(), SupplyAction::Withdraw, "all".into())
+            .unwrap();
+        app.withdraw.supply_request = Some(refused.clone());
+        app.apply_supply_reply(&refused.id, Err(refusal));
+
+        let corrected = app.supply_request(pool(), SupplyAction::Withdraw, "2".into()).unwrap();
+        assert_ne!(corrected.id, refused.id);
+        assert_eq!(corrected.amount, "2");
+    }
+}
+
+#[test]
+fn a_pending_payout_frees_the_form_for_a_new_request_but_keeps_the_existing_retry_id() {
+    let mut app = app();
+    let original = app
+        .supply_request(pool(), SupplyAction::Withdraw, "all".into())
+        .unwrap();
+    app.withdraw.supply_request = Some(original.clone());
+    let mut operation = saved(
+        original.clone(),
+        SupplyPhase::AwaitingPayout {
+            amount: Nat::from(100u8),
+            outflow_id: "withdraw_7".into(),
+            after_index: 10,
+        },
+    );
+    operation.owner = Principal::from_text(&app.config.liquidator_principal).unwrap();
+    operation.lending_canister = Principal::from_text(&app.config.lending_canister).unwrap();
+    operation.ic_url = app.config.ic_url.clone();
+    app.apply_supply_history(std::time::Instant::now(), Ok(vec![operation]));
+
+    assert_eq!(
+        app.supply_request(pool(), SupplyAction::Withdraw, "all".into())
+            .unwrap(),
+        original
+    );
+    open_withdraw_panel(&mut app);
+    let next = app
+        .supply_request(pool(), SupplyAction::Withdraw, "all".into())
+        .unwrap();
+    assert_ne!(next.id, original.id);
+    let tracked = app.active_supply_operation(pool()).unwrap();
+    assert_eq!(tracked.request.id, original.id);
+    assert_eq!(tracked.payout_outflow_id(), Some("withdraw_7"));
+}
+
+#[test]
 fn live_status_updates_release_a_terminal_request_without_using_an_older_poll() {
     let mut app = app();
     let request = app
