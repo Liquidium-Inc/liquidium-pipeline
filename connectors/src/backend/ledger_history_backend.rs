@@ -112,6 +112,18 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         account: Account,
         since_nanos: u64,
     ) -> Result<Vec<AccountEntry>, String> {
+        self.verified_window(ledger, account, since_nanos, |entry| Ok(Some(entry)))
+            .await
+    }
+
+    /// Stops at the first movement the caller cannot classify.
+    async fn verified_window<T>(
+        &self,
+        ledger: Principal,
+        account: Account,
+        since_nanos: u64,
+        select: impl Fn(AccountEntry) -> Result<Option<T>, String>,
+    ) -> Result<Vec<T>, String> {
         let index = self.ensure_synced(ledger).await?;
         let mut entries = Vec::new();
         let mut before = None;
@@ -136,7 +148,9 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
                     return Ok(entries);
                 }
                 previous_time = at;
-                entries.push(entry);
+                if let Some(item) = select(entry)? {
+                    entries.push(item);
+                }
             }
         }
         Err("account history exceeds the verification window".into())
@@ -428,17 +442,14 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
         account: Account,
         since_nanos: u64,
     ) -> Result<Vec<LedgerTransfer>, String> {
-        self.verified_entries_since(ledger, account, since_nanos)
-            .await?
-            .into_iter()
-            .filter(|entry| !entry.debit_only())
-            .map(|entry| {
-                entry
-                    .transfer
-                    .map(|(tx, _)| tx)
-                    .ok_or_else(|| "unidentified account movement".into())
-            })
-            .collect()
+        self.verified_window(ledger, account, since_nanos, |entry| {
+            if entry.debit_only() {
+                return Ok(None);
+            }
+            let (transfer, _) = entry.transfer.ok_or("unidentified account movement")?;
+            Ok(Some(transfer))
+        })
+        .await
     }
 
     async fn newest_index(&self, ledger: Principal, account: Account) -> Result<u64, String> {

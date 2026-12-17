@@ -22,7 +22,7 @@ fn transfer(id: u64, timestamp_nanos: u64) -> IcpIndexedTransaction {
     }
 }
 
-async fn read_window(synced: u64, pages: Vec<Vec<IcpIndexedTransaction>>) -> Result<Vec<LedgerTransfer>, String> {
+fn history(synced: u64, pages: Vec<Vec<IcpIndexedTransaction>>) -> IndexLedgerHistory<MockPipelineAgent> {
     let mut agent = MockPipelineAgent::new();
     agent
         .expect_call_update::<LedgerTip>()
@@ -49,8 +49,31 @@ async fn read_window(synced: u64, pages: Vec<Vec<IcpIndexedTransaction>>) -> Res
             .return_once(move |_, _, _| Ok(Ok(IcpAccountTransactions { transactions })));
     }
     IndexLedgerHistory::new(Arc::new(agent))
+}
+
+async fn read_window(synced: u64, pages: Vec<Vec<IcpIndexedTransaction>>) -> Result<Vec<LedgerTransfer>, String> {
+    history(synced, pages)
         .verified_transfers_since(ledger(), Principal::anonymous().into(), 100)
         .await
+}
+
+#[tokio::test]
+async fn main_can_identify_a_mint_by_ledger_block_and_amount() {
+    let mut mint = transfer(9, 110);
+    mint.transaction.operation = IcpOperation::Mint {
+        to: "destination".into(),
+        amount: IcpTokens { e8s: 50 },
+    };
+    let entries = history(10, vec![vec![mint], vec![transfer(8, 99)]])
+        .verified_entries_since(ledger(), Principal::anonymous().into(), 100)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].index, 9);
+    assert!(matches!(
+        &entries[0].other,
+        Some(OtherMovement::Credit(LedgerParty::AccountId(to), amount)) if to == "destination" && *amount == 50u8
+    ));
 }
 
 #[tokio::test]
