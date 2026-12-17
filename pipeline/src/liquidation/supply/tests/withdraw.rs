@@ -110,7 +110,6 @@ async fn recover(
         amount: &30u8.into(),
         shares_before: &100u8.into(),
         token: Some(&token),
-        at: 940,
         expiry: Some(expiry),
     }
     .recover(&agent, Principal::from_slice(&[3]), wal)

@@ -111,7 +111,6 @@ impl SupplyOperations {
                             amount: &amount,
                             shares_before: &shares_before,
                             token: operation.token.as_ref(),
-                            at: operation.created_at,
                             expiry: Some(expiry),
                         })
                         .await?;

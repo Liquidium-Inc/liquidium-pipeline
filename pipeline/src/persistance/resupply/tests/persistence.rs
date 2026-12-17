@@ -402,3 +402,22 @@ fn operator_resolution_releases_main_and_keeps_the_saved_evidence() {
     );
     assert!(store.pending_main_withdrawals().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_refill_invalidates_a_balance_read_started_before_its_debit() {
+    let file = NamedTempFile::new().unwrap();
+    let store = store(&file);
+    let (proceeds, mut operation, _) = prepared_resupply(&store).await;
+    let ledger = ledger_of(&proceeds.token).unwrap();
+    let before =
+        crate::liquidation::funding_policy::MainFunds::preview(&store, proceeds.owner, ledger, 200_000u32.into())
+            .unwrap();
+    operation.phase = SupplyPhase::Crediting {
+        profile: proceeds.profile,
+        transfer: "42".into(),
+        subaccount: vec![0; 32],
+    };
+    store.save_supply_operation(&operation).unwrap();
+    let after = store.main_obligations(proceeds.owner, ledger).unwrap();
+    assert!(before.check(proceeds.owner, ledger, &after, &1u8.into()).is_err());
+}

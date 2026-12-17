@@ -281,7 +281,7 @@ async fn transfer_evidence(
                 return Ok(None);
             }
             before = Some(entry.index);
-            if entry.debit_only {
+            if entry.debit_only() {
                 continue;
             }
             let Some((tx, _)) = entry.transfer else { return Ok(None) };
@@ -318,14 +318,20 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
         {
             continue;
         }
-        if let Some((id, _)) = &withdrawal.approval {
+        if let Some(approval) = &withdrawal.approval {
             use ic_agent::agent::RequestStatusResponse;
             store.mark_main_withdrawal_checked(&withdrawal.id)?;
-            let status = ctx.agent.read_ingress_status(withdrawal.ledger, id).await;
-            if matches!(
-                status,
-                Ok(RequestStatusResponse::Replied(_) | RequestStatusResponse::Rejected(_))
-            ) {
+            let status = tokio::time::timeout(
+                SUBMIT_TIMEOUT,
+                ctx.agent.read_ingress_status(withdrawal.ledger, &approval.id),
+            )
+            .await;
+            let resolved = match status {
+                Ok(Ok(RequestStatusResponse::Replied(_) | RequestStatusResponse::Rejected(_))) => true,
+                Ok(Ok(RequestStatusResponse::Received | RequestStatusResponse::Processing)) => false,
+                _ => approval.expired(now_ts()),
+            };
+            if resolved {
                 store.finish_main_withdrawal(&withdrawal.id)?;
             }
             break;

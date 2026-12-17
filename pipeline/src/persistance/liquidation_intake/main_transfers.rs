@@ -42,6 +42,23 @@ pub(crate) enum MainWalletHold {
     },
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Approval {
+    pub id: ic_agent::RequestId,
+    pub expires_ns: u64,
+    pub fee: Nat,
+}
+
+impl Approval {
+    /// Allows the next balance read to account for a fee after the signed approval expires.
+    pub(crate) fn expired(&self, now: i64) -> bool {
+        let horizon = now
+            .saturating_sub(crate::liquidation::supply_service::CLOCK_MARGIN_SECS)
+            .max(0) as u64;
+        self.expires_ns < horizon.saturating_mul(1_000_000_000)
+    }
+}
+
 /// Stores the exact withdrawal identity before the first ledger call.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MainWithdrawal {
@@ -55,7 +72,7 @@ pub(crate) struct MainWithdrawal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_before: Option<Nat>,
     #[serde(default)]
-    pub approval: Option<(ic_agent::RequestId, Nat)>,
+    pub approval: Option<Approval>,
     #[serde(default)]
     pub transfer_ingress: Option<ic_agent::RequestId>,
 }
@@ -266,7 +283,7 @@ impl MainWithdrawal {
     /// Derives the exact charge from the same prepared operation used for recovery.
     pub(super) fn debit(&self) -> Result<Nat> {
         match (&self.approval, &self.prepared) {
-            (Some((_, fee)), None) => Ok(fee.clone()),
+            (Some(approval), None) => Ok(approval.fee.clone()),
             (None, Some(prepared)) => send_debit(prepared, self.ledger),
             _ => Err(MainWalletHold::Unverified(self.ledger).into()),
         }

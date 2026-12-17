@@ -29,6 +29,15 @@ pub enum OpenWithdraw {
     },
 }
 
+/// Preserves attribution bounds for a closed outflow without reopening the holding.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClosedPayout {
+    pub outflow_id: String,
+    pub amount: Nat,
+    pub after_index: u64,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShareHolding {
     /// The lending profile that holds the shares.
@@ -62,7 +71,7 @@ pub struct ShareHolding {
     #[serde(default)]
     pub share_event_cursor: Option<u128>,
     #[serde(default)]
-    pub unresolved_payouts: Vec<(String, Nat, String)>,
+    pub unresolved_payouts: Vec<ClosedPayout>,
 }
 
 impl ShareHolding {

@@ -201,7 +201,11 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 lending: self.lending_canister,
                 created_at: crate::utils::now_ts(),
                 prepared: None,
-                approval: Some((update.request_id, fee)),
+                approval: Some(crate::persistance::main_transfers::Approval {
+                    id: update.request_id,
+                    expires_ns: update.ingress_expiry,
+                    fee,
+                }),
                 balance_before: None,
                 transfer_ingress: None,
             };

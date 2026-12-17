@@ -70,7 +70,6 @@ pub(crate) struct WithdrawalAttempt<'a> {
     pub amount: &'a Nat,
     pub shares_before: &'a Nat,
     pub token: Option<&'a ChainToken>,
-    pub at: i64,
     pub expiry: Option<u64>,
 }
 
@@ -99,7 +98,9 @@ impl WithdrawalAttempt<'_> {
             return Ok(None);
         }
 
-        let start = self.at.saturating_sub(CLOCK_MARGIN_SECS).max(0) as u64;
+        let start = expiry.saturating_sub(
+            (crate::liquidation::share_position_adapter::WITHDRAW_EXPIRY_SECS + CLOCK_MARGIN_SECS) as u64,
+        );
         let window = history(agent, lending, start, end).await?;
         if !window.covers_withdrawal() {
             return Ok(None);
@@ -107,7 +108,7 @@ impl WithdrawalAttempt<'_> {
         let SupplyPositionKey { profile, pool } = self.key;
         let mut matched = None;
         for event in &window.records {
-            if event.user != profile || event.timestamp > end {
+            if event.user != profile || !(start..=end).contains(&event.timestamp) {
                 continue;
             }
             let ProtocolEventType::WithdrawalConfirmed { pool: target, details } = &event.event_type else {

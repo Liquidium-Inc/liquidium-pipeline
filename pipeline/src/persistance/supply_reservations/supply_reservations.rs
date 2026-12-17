@@ -212,7 +212,7 @@ pub(super) fn needs_reconciliation(conn: &mut SqliteConnection, key: SupplyPosit
 }
 
 fn attributable(conn: &mut SqliteConnection, key: SupplyPositionKey, observed: &Nat) -> Result<Nat> {
-    if super::supply_records::deposit_pending(conn, key.pool)? {
+    if super::supply_records::manual_change_pending(conn, key)? {
         return Err(SupplyJournalBlock::ManualOperation { position: key }.into());
     }
     let held = earmarked_shares(conn, key)?.ok_or(SupplyJournalBlock::UnattributedCollateral { position: key })?;

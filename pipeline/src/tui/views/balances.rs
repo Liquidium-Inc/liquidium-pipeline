@@ -128,7 +128,9 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     .header(header)
     .block(super::panel_block("Assets"));
 
-    f.render_widget(table, body[0]);
+    let mut state = ratatui::widgets::TableState::default();
+    state.select(Some(app.balances_selected));
+    f.render_stateful_widget(table, body[0], &mut state);
 
     match app.balances_panel {
         BalancesPanel::None => draw_balances_actions(f, body[1]),

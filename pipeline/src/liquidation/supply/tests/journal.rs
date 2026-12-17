@@ -595,51 +595,67 @@ fn refill_limits_the_transfer_to_cap_room_after_both_fees() {
 
 #[test]
 fn a_sweep_commits_all_outflows_once_or_none() {
-    use crate::liquidation::withdrawal_payout::{PayoutQuery, sweep::Contribution};
-    use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
-    let (_file, wal) = journal();
-    let first = awaiting_payout(&wal, pool(), 11, "first");
-    let second = awaiting_payout(&wal, pool(), 11, "second");
-    let query = PayoutQuery::for_withdrawal(
-        first.token.clone().unwrap(),
-        pool(),
-        first.owner,
-        "first".into(),
-        41,
-        &100u8.into(),
-    );
-    let input = |index, name: &str| Contribution {
-        net: Nat::from(98u8),
-        fee: Nat::from(1u8),
-        input: LedgerTransfer {
-            index,
-            from: LedgerParty::Account(pool().into()),
-            to: LedgerParty::Account(first.owner.into()),
-            amount: Nat::from(99u8),
-            memo: Some(name.as_bytes().to_vec()),
-            timestamp_nanos: None,
-        },
-    };
-    let settle = |name| {
-        wal.settle_payout(
-            &first.ic_url,
-            first.lending_canister,
+    for close_second in [false, true] {
+        use crate::liquidation::withdrawal_payout::{PayoutQuery, sweep::Contribution};
+        use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
+        let (_file, wal) = journal();
+        let first = awaiting_payout(&wal, pool(), 11, "first");
+        let mut second = awaiting_payout(&wal, pool(), 11, "second");
+        if close_second {
+            second.phase = SupplyPhase::PayoutUnresolved {
+                after_index: 41,
+                outflow_id: "second".into(),
+                amount: 100u8.into(),
+                reason: "closed before sweep".into(),
+            };
+            wal.save_supply_operation(&second).unwrap();
+        }
+        let query = PayoutQuery::for_withdrawal(
+            first.token.clone().unwrap(),
+            pool(),
             first.owner,
-            first.owner,
-            &query,
-            50,
-            vec![input(42, "first"), input(43, name)],
-        )
-        .unwrap()
-    };
-    assert!(!settle("missing"));
-    assert!(wal.supply_operation(&first.request.id).unwrap().unwrap().active());
-    assert!(settle("second"));
-    assert!(!settle("second"));
-    for id in [&first.request.id, &second.request.id] {
-        let saved = wal.supply_operation(id).unwrap().unwrap();
-        assert!(!saved.active());
-        wal.save_supply_operation(&saved).unwrap();
+            "first".into(),
+            41,
+            &100u8.into(),
+        );
+        let input = |index, name: &str| Contribution {
+            net: Nat::from(98u8),
+            fee: Nat::from(1u8),
+            input: LedgerTransfer {
+                index,
+                from: LedgerParty::Account(pool().into()),
+                to: LedgerParty::Account(first.owner.into()),
+                amount: Nat::from(99u8),
+                memo: Some(name.as_bytes().to_vec()),
+                timestamp_nanos: None,
+            },
+        };
+        let settle = |name| {
+            wal.settle_payout(
+                &first.ic_url,
+                first.lending_canister,
+                first.owner,
+                first.owner,
+                &query,
+                50,
+                vec![input(42, "first"), input(43, name)],
+            )
+            .unwrap()
+        };
+        assert!(!settle("missing"));
+        assert!(wal.supply_operation(&first.request.id).unwrap().unwrap().active());
+        assert!(settle("second"));
+        assert!(!settle("second"));
+        for id in [&first.request.id, &second.request.id] {
+            let saved = wal.supply_operation(id).unwrap().unwrap();
+            assert!(!saved.active());
+            wal.save_supply_operation(&saved).unwrap();
+        }
+        let saved = wal.supply_operation(&second.request.id).unwrap().unwrap();
+        assert_eq!(
+            matches!(saved.phase, SupplyPhase::PayoutUnresolved { .. }),
+            close_second
+        );
     }
 }
 
@@ -679,4 +695,66 @@ fn journal_transitions_apply_each_withdrawal_and_deposit_sweep_once() {
         wal.save_supply_operation(&op).unwrap();
         assert_eq!(free(), 120u8);
     }
+}
+
+#[test]
+fn an_earlier_withdrawal_cannot_prove_a_later_attempt() {
+    use crate::liquidation::supply_reservations::SupplyPositionKey;
+    let (_file, wal) = journal();
+    let key = SupplyPositionKey {
+        profile: pool(),
+        pool: pool(),
+    };
+    let first = ic_agent::RequestId::new(&[1; 32]);
+    let second = ic_agent::RequestId::new(&[2; 32]);
+    let owner = Principal::anonymous();
+    wal.track_withdrawal(first, key.profile, key.pool, owner, 1_000)
+        .unwrap();
+    wal.track_withdrawal(second, key.profile, key.pool, owner, 2_000)
+        .unwrap();
+    assert!(wal.unique_withdrawal(&first, key, owner, 999).unwrap());
+    assert!(!wal.unique_withdrawal(&second, key, owner, 999).unwrap());
+    assert!(wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());
+    wal.track_withdrawal(ic_agent::RequestId::new(&[3; 32]), key.profile, key.pool, owner, 2_001)
+        .unwrap();
+    assert!(!wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());
+}
+
+#[test]
+fn rebuilding_a_dirty_ceiling_waits_for_a_claimed_withdrawal() {
+    use crate::liquidation::supply_reservations::SupplyPositionKey;
+    let (file, wal) = journal();
+    let key = SupplyPositionKey {
+        profile: pool(),
+        pool: pool(),
+    };
+    wal.initialize_supply_ceiling(key, &100u8.into()).unwrap();
+    let mut op = save_new(
+        &wal,
+        SupplyRequest {
+            action: SupplyAction::Withdraw,
+            ..request()
+        },
+    );
+    op.phase = SupplyPhase::Withdrawing {
+        profile: key.profile,
+        shares_before: 100u8.into(),
+        amount: 40u8.into(),
+        expiry: 1_000,
+        after_index: 42,
+    };
+    op.withdrawal_claim = Some((key.profile, 40u8.into()));
+    wal.save_supply_operation(&op).unwrap();
+    diesel::SqliteConnection::establish(file.path().to_str().unwrap())
+        .unwrap()
+        .batch_execute("UPDATE liquidation_supply_positions SET needs_reconciliation = 1")
+        .unwrap();
+    assert!(wal.initialize_supply_ceiling(key, &100u8.into()).is_err());
+    op.phase = SupplyPhase::AwaitingPayout {
+        amount: 40u8.into(),
+        outflow_id: "paid".into(),
+        after_index: 42,
+    };
+    wal.save_supply_operation(&op).unwrap();
+    wal.initialize_supply_ceiling(key, &60u8.into()).unwrap();
 }

@@ -474,7 +474,6 @@ async fn main() -> ExitCode {
             unit_name,
             log_file,
         } => {
-            let sock_path = sock_path.unwrap_or_else(control_plane::default_sock_path);
             let inferred_log_file = infer_tui_log_file(log_file, &unit_name);
             let opts = commands::tui::TuiOptions {
                 sock_path,
@@ -780,9 +779,10 @@ async fn main() -> ExitCode {
                 },
                 Some(SupplyReconcileAction::Refunded { receipt }) => SupplyCommand::Refunded { id, receipt },
             };
+            let backend = sock_path.as_ref().map(|_| control_plane::SupplyBackend::Daemon);
             let socket = sock_path.unwrap_or_else(control_plane::default_sock_path);
             let report = async {
-                let operation = run_supply_command(&socket, command, async {
+                let operation = run_supply_command(&socket, backend, command, async {
                     context::init_context_best_effort().await.map(std::sync::Arc::new)
                 })
                 .await

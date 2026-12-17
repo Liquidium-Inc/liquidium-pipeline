@@ -68,7 +68,10 @@ async fn verifies_coverage_and_includes_transfers_on_the_boundary() {
 #[tokio::test]
 async fn an_unclassified_credit_or_a_repeated_page_cannot_prove_absence() {
     let mut mint = transfer(9, 110);
-    mint.transaction.operation = IcpOperation::Mint(Reserved);
+    mint.transaction.operation = IcpOperation::Mint {
+        to: "destination".into(),
+        amount: IcpTokens { e8s: 1 },
+    };
     assert!(read_window(10, vec![vec![mint]]).await.is_err());
     assert!(
         read_window(10, vec![vec![transfer(9, 110)], vec![transfer(9, 110)]])

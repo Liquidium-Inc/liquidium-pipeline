@@ -176,7 +176,11 @@ async fn main_requests_stay_out_of_liquidation_recovery() {
     assert_eq!(track().unwrap(), None);
     assert_eq!(track().unwrap(), Some(signed.request_id));
     let mut approval = withdrawal("fee", owner, ledger);
-    approval.approval = Some((signed.request_id, 2u8.into()));
+    approval.approval = Some(Approval {
+        id: signed.request_id,
+        expires_ns: signed.ingress_expiry,
+        fee: 2u8.into(),
+    });
     store.prepare_main_withdrawal(&approval, &funds).unwrap();
     store.record_topup(ledger, 9, &15u8.into()).unwrap();
     assert!(store.record_topup(ledger, 9, &16u8.into()).is_err());
@@ -201,4 +205,30 @@ async fn main_requests_stay_out_of_liquidation_recovery() {
         98u8
     );
     assert!(store.finish_main_withdrawal(&format!("topup/{ledger}/9")).is_err());
+}
+
+#[test]
+fn an_expired_approval_invalidates_earlier_reads_and_only_holds_its_fee() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+    let ledger = Principal::from_slice(&[11]);
+    let owner = Principal::from_slice(&[12]);
+    let mut op = withdrawal("approval/test", owner, ledger);
+    let read = |raw: u8| MainFunds::preview(&store, owner, ledger, raw.into()).unwrap();
+    let approval = Approval {
+        id: ic_agent::RequestId::new(&[4; 32]),
+        expires_ns: 1_000_000_000_000,
+        fee: 10u8.into(),
+    };
+    assert!(!approval.expired(1_000));
+    assert!(approval.expired(1_121));
+    op.approval = Some(approval);
+    store.prepare_main_withdrawal(&op, &read(100)).unwrap();
+    let before = read(100);
+    assert_eq!(before.available(), 90u8);
+    store.finish_main_withdrawal(&op.id).unwrap();
+    let mut next = withdrawal("next", owner, ledger);
+    next.prepared = Some(send(ledger, 49));
+    assert!(store.prepare_main_withdrawal(&next, &before).is_err());
+    assert_eq!(read(90).available(), 90u8);
 }

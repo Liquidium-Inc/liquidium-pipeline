@@ -324,14 +324,20 @@ pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal)
     Ok(active.count != 0)
 }
 
-/// Prevents a fresh ceiling from counting a deposit twice while its sweep is pending.
-pub(super) fn deposit_pending(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {
+/// Blocks a ceiling rebuild while a deposit can credit shares or a withdrawal can still burn them.
+pub(super) fn manual_change_pending(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<bool> {
     for row in diesel::sql_query("SELECT state_json FROM supply_operations WHERE pool = ? AND active = 1")
-        .bind::<Text, _>(pool.to_text())
+        .bind::<Text, _>(key.pool.to_text())
         .load::<JsonRow>(conn)?
     {
         let op = row.operation()?;
-        if matches!(op.request.action, SupplyAction::Deposit { .. }) && !matches!(op.phase, SupplyPhase::Queued) {
+        let phase = match &op.phase {
+            SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
+            phase => phase,
+        };
+        if matches!(phase, SupplyPhase::Withdrawing { profile, .. } if *profile == key.profile)
+            || (matches!(op.request.action, SupplyAction::Deposit { .. }) && !matches!(phase, SupplyPhase::Queued))
+        {
             return Ok(true);
         }
     }
