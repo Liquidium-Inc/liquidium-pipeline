@@ -11,7 +11,10 @@ use liquidium_pipeline_connectors::{
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 
 use super::{SupplyOperation, SupplyOperations};
-use crate::liquidation::ledger_party_utils::{is_default_account, is_ledger_account};
+use crate::{
+    liquidation::ledger_party_utils::{is_default_account, is_ledger_account},
+    persistance::supply_records::HoldingScope,
+};
 
 const LEDGER_HISTORY_PAGE_SIZE: u64 = 100;
 const EVENT_PAGE_SIZE: u64 = 1_000;
@@ -19,7 +22,8 @@ const EVENT_PAGES_PER_STEP: usize = 4;
 
 pub(super) struct LendingEvent {
     pub(super) id: u128,
-    timestamp: Option<u64>,
+    pub(super) timestamp: Option<u64>,
+    pub(super) liquidation_scope: Option<(u128, HoldingScope)>,
     deposit_credit: Option<DepositCredit>,
 }
 
@@ -72,6 +76,40 @@ fn decode_deposit_credit(event: &IDLValue) -> Option<DepositCredit> {
     })
 }
 
+fn optional_profile(value: Option<&IDLValue>) -> Option<Option<Principal>> {
+    match value? {
+        IDLValue::Opt(value) => match value.as_ref() {
+            IDLValue::Principal(profile) => Some(Some(*profile)),
+            _ => None,
+        },
+        IDLValue::None | IDLValue::Null => Some(None),
+        _ => None,
+    }
+}
+
+fn decode_liquidation_scope(event: &IDLValue) -> Option<(u128, HoldingScope)> {
+    let IDLValue::Variant(variant) = field(event, "event_type")? else {
+        return None;
+    };
+    let executed = &variant.0;
+    if executed.id.get_id() != candid::idl_hash("LiquidationExecuted") {
+        return None;
+    }
+    let request = field(&executed.val, "request")?;
+    let result = field(&executed.val, "result")?;
+    let (IDLValue::Nat(id), IDLValue::Principal(pool)) = (field(result, "id")?, field(request, "collateral_pool_id")?)
+    else {
+        return None;
+    };
+    let profile = optional_profile(field(result, "collateral_share_receiver"))?
+        .or(optional_profile(field(request, "collateral_share_receiver"))?);
+    let scope = profile.map_or(HoldingScope::NoShares, |profile| HoldingScope::Shares {
+        pool: *pool,
+        profile,
+    });
+    Some((u128::try_from(&id.0).ok()?, scope))
+}
+
 /// Finds the first spend of the funded subaccount when it swept into the pool's treasury.
 pub(super) fn deposit_sweep(transfers: &[LedgerTransfer], account: Account, funding: u64) -> Option<u64> {
     if !transfers
@@ -88,7 +126,7 @@ pub(super) fn deposit_sweep(transfers: &[LedgerTransfer], account: Account, fund
 }
 
 impl SupplyOperations {
-    async fn lending_event_page(
+    pub(super) async fn lending_event_page(
         &self,
         lending: Principal,
         start: u128,
@@ -208,6 +246,7 @@ pub(super) fn decode_event_page(bytes: &[u8]) -> Result<Vec<LendingEvent>, Strin
             Ok(LendingEvent {
                 id,
                 timestamp,
+                liquidation_scope: decode_liquidation_scope(event),
                 deposit_credit: decode_deposit_credit(event),
             })
         })

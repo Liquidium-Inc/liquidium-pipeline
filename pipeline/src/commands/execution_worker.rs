@@ -131,6 +131,16 @@ async fn run_execution_worker(
         }
     }
 
+    let supply_recovery = supply_operations.clone();
+    tokio::spawn(async move {
+        let mut cursor = 0;
+        loop {
+            if let Err(error) = supply_recovery.recover_holding_scope(&mut cursor).await {
+                warn!("Liquidation holding scope recovery failed: {error:#}");
+            }
+            sleep(INTENT_RECOVERY_INTERVAL).await;
+        }
+    });
     let mut next_intent_recovery = Instant::now();
     loop {
         // A recovered row is ready before the steps below run, so they take it in the same cycle.

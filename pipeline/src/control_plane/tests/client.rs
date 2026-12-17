@@ -35,3 +35,38 @@ async fn client_maps_error_reply() {
     server.await.expect("join");
 }
 
+#[tokio::test]
+async fn supply_route_prefers_the_socket_to_an_unowned_local_journal() {
+    use crate::control_plane::client::{SupplyRoute, send_supply, supply_route};
+
+    let tmp = TempDir::new().expect("tmp");
+    if skip_if_uds_unsupported(&tmp) {
+        return;
+    }
+    let path = sock_path(&tmp);
+    let db_dir = tmp.path().join("different-home");
+    let db_path = db_dir.join("wal.db");
+    let listener = tokio::net::UnixListener::bind(&path).expect("bind mock");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (reader, mut writer) = stream.into_split();
+        let mut line = String::new();
+        BufReader::new(reader).read_line(&mut line).await.expect("read");
+        assert!(line.starts_with(SUPPLY_PREFIX));
+        let reply = serde_json::to_vec(&Err::<SupplyOperation, _>(SupplyError::NotFound)).unwrap();
+        writer.write_all(&reply).await.expect("write");
+    });
+
+    let Some(SupplyRoute::Daemon(stream)) = supply_route(&path, &db_path).await.unwrap() else {
+        panic!("supply must use the selected daemon");
+    };
+    let reply = send_supply(stream, &SupplyCommand::Status { id: "saved".into() }).await;
+    assert!(matches!(reply, Err(SupplyError::NotFound)));
+    assert!(!db_dir.exists());
+    server.await.unwrap();
+
+    assert!(matches!(
+        supply_route(&path, &db_path).await.unwrap(),
+        Some(SupplyRoute::Standalone(_))
+    ));
+}

@@ -1,5 +1,5 @@
 use super::*;
-use crate::persistance::{LiquidationIntentStatus, ResultStatus, ShareHolding};
+use crate::persistance::{LiquidationIntentStatus, ResultStatus, ShareHolding, supply_records::HoldingScope};
 use diesel::{
     Connection, RunQueryDsl,
     connection::SimpleConnection,
@@ -195,20 +195,46 @@ fn a_share_holding_is_readable_even_when_the_venue_metadata_is_not() {
 }
 
 #[test]
-fn an_unattributed_parked_result_protects_withdrawals_without_blocking_deposits() {
+fn an_unattributed_result_protects_withdrawals_without_blocking_deposits() {
     let (file, wal) = journal();
     let mut connection = diesel::SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
     insert_result(&mut connection, "1", ResultStatus::Succeeded, "{ unreadable");
     assert!(!wal.liquidation_supply_busy(pool(), false).unwrap());
-    insert_result(&mut connection, "2", ResultStatus::Unresumable, "{ unreadable");
-    assert!(!wal.liquidation_supply_busy(pool(), true).unwrap());
-    assert!(wal.liquidation_supply_busy(pool(), false).unwrap());
-    diesel::sql_query("UPDATE liquidation_results SET status = ? WHERE liq_id = '2'")
-        .bind::<Integer, _>(ResultStatus::OperatorRequired as i32)
-        .execute(&mut connection)
-        .unwrap();
-    assert!(wal.liquidation_supply_busy(pool(), true).unwrap());
-    assert!(wal.liquidation_supply_busy(pool(), false).unwrap());
+    for (id, status) in [("2", ResultStatus::Unresumable), ("3", ResultStatus::OperatorRequired)] {
+        insert_result(&mut connection, id, status, "{ unreadable");
+        assert!(!wal.liquidation_supply_busy(pool(), true).unwrap());
+        assert!(wal.liquidation_supply_busy(pool(), false).unwrap());
+    }
+}
+
+#[test]
+fn recovered_scope_keeps_other_pools_open_after_a_restart() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    let mut connection = diesel::SqliteConnection::establish(path).unwrap();
+    insert_result(&mut connection, "1", ResultStatus::Unresumable, "{ unreadable");
+    insert_result(&mut connection, "2", ResultStatus::OperatorRequired, "{ unreadable");
+    let row = wal.unscoped_holding_after(0).unwrap().unwrap();
+    assert_eq!(row.liq_id, "1");
+    assert_eq!(wal.unscoped_holding_after(row.cursor).unwrap().unwrap().liq_id, "2");
+    wal.record_holding_scope(
+        "1",
+        HoldingScope::Shares {
+            pool: pool(),
+            profile: Principal::from_slice(&[1]),
+        },
+    )
+    .unwrap();
+    wal.record_holding_scope("2", HoldingScope::NoShares).unwrap();
+    drop(wal);
+
+    let reopened = SqliteWalStore::new(path).unwrap();
+    assert!(reopened.unscoped_holding_after(0).unwrap().is_none());
+    assert!(reopened.liquidation_supply_busy(pool(), false).unwrap());
+    assert!(!reopened.liquidation_supply_busy(pool(), true).unwrap());
+    let other = Principal::from_slice(&[99]);
+    assert!(!reopened.liquidation_supply_busy(other, false).unwrap());
+    assert!(!reopened.liquidation_supply_busy(other, true).unwrap());
 }
 
 #[tokio::test]

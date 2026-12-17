@@ -42,7 +42,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("init context failed: {e}"))?;
     let ctx = Arc::new(ctx);
 
-    if let Err(error) = super::supply_runtime::initialize(&ctx) {
+    if let Err(error) = super::supply_runtime::initialize(&ctx, &sock_path).await {
         tracing::warn!("manual supply journal initialization failed: {error}");
     }
 
@@ -78,6 +78,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         let ui_tx = ui_tx.clone();
         let stop = stop.clone();
         let db_path = ctx.config.db_path.clone();
+        let socket = sock_path.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
             let store = match SqliteWalStore::new_read_only_with_busy_timeout(&db_path, 30_000) {
@@ -94,6 +95,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
 
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut holding_recovery_cursor = 0;
             loop {
                 interval.tick().await;
                 if stop.load(Ordering::Relaxed) {
@@ -162,7 +164,9 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 }
                 // Reuses this poller's cycle to advance local requests without starting a liquidation daemon.
                 if advance_supply {
-                    if let Err(error) = super::supply_runtime::advance(ctx.clone()).await {
+                    if let Err(error) =
+                        super::supply_runtime::advance(ctx.clone(), &socket, &mut holding_recovery_cursor).await
+                    {
                         tracing::warn!("manual supply step failed: {error}");
                     }
                 }

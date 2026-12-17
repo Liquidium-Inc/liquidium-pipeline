@@ -183,6 +183,16 @@ impl LiquidationIntentStore for SqliteWalStore {
                 .bind::<Nullable<Text>, _>(&last_error)
                 .bind::<Text, _>(intent_id)
                 .execute(conn)?;
+            let scope = liquidation
+                .collateral_share_receiver
+                .or(receipt.request.liquidation.collateral_share_receiver)
+                .map_or(super::supply_records::HoldingScope::NoShares, |profile| {
+                    super::supply_records::HoldingScope::Shares {
+                        pool: receipt.request.liquidation.collateral_pool_id,
+                        profile,
+                    }
+                });
+            super::supply_records::record_holding_scope(conn, liquidation_id, scope)?;
             Ok(())
         })
     }

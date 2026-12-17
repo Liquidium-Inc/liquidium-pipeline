@@ -13,6 +13,8 @@ mod commands;
 mod deposit;
 #[path = "supply/deposit_credit.rs"]
 mod deposit_credit;
+#[path = "supply/holding_recovery.rs"]
+mod holding_recovery;
 #[path = "supply/prepare.rs"]
 mod prepare;
 #[path = "supply/state.rs"]

@@ -9,4 +9,4 @@ pub use finalizer_meta_v2::*;
 pub use intent_records::*;
 pub use share_holding_records::*;
 pub use wal_records::*;
-mod supply_records;
+pub(crate) mod supply_records;

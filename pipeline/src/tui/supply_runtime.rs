@@ -1,7 +1,7 @@
 //! Runs manual pool operations locally, or forwards them while the daemon owns the database.
 use crate::{
     context::PipelineContext,
-    control_plane::{run_supply_command, supply_db_lease},
+    control_plane::{SupplyRoute, run_supply_command, supply_route},
     liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyRequest},
     persistance::sqlite::SqliteWalStore,
 };
@@ -13,9 +13,8 @@ fn operations(ctx: Arc<PipelineContext>) -> Result<Arc<SupplyOperations>, Supply
 }
 
 /// Initializes the local journal only when no daemon is using the execution database.
-pub(super) fn initialize(ctx: &PipelineContext) -> Result<(), SupplyError> {
-    let lease = supply_db_lease(ctx)?;
-    if let Some(_lease) = lease {
+pub(super) async fn initialize(ctx: &PipelineContext, socket: &Path) -> Result<(), SupplyError> {
+    if let Some(SupplyRoute::Standalone(_lease)) = supply_route(socket, Path::new(&ctx.config.db_path)).await? {
         SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
     }
     Ok(())
@@ -30,11 +29,14 @@ pub(super) async fn submit(
     run_supply_command(ctx, socket, SupplyCommand::Submit(request)).await
 }
 
-/// Advances only manual operations while the database lease proves the daemon is not running.
-pub(super) async fn advance(ctx: Arc<PipelineContext>) -> Result<(), SupplyError> {
-    let lease = supply_db_lease(&ctx)?;
-    if let Some(_lease) = lease {
-        operations(ctx)?
+/// Advances manual operations after checking the socket and taking the local database lease.
+pub(super) async fn advance(ctx: Arc<PipelineContext>, socket: &Path, cursor: &mut i64) -> Result<(), SupplyError> {
+    if let Some(SupplyRoute::Standalone(_lease)) = supply_route(socket, Path::new(&ctx.config.db_path)).await? {
+        let operations = operations(ctx)?;
+        if let Err(error) = operations.recover_holding_scope(cursor).await {
+            tracing::warn!("Liquidation holding scope recovery failed: {error:#}");
+        }
+        operations
             .tick()
             .await
             .map_err(|error| SupplyError::Storage(error.to_string()))?;

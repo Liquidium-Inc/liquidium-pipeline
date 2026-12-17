@@ -14,17 +14,21 @@ use super::ControlCommand;
 use super::daemon::{DaemonInstanceLock, try_acquire_db_lock};
 use super::protocol::{MAX_COMMAND_LEN, RECONCILE_PREFIX, SUPPLY_PREFIX};
 
+const SUPPLY_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) enum SupplyRoute {
+    Daemon(UnixStream),
+    Standalone(DaemonInstanceLock),
+}
+
 /// Sends a supply request without interpreting a lost reply as a refused operation.
-pub async fn send_supply(
-    sock_path: &Path,
-    command: &SupplyCommand,
-) -> Result<SupplyOperation, SupplyError> {
+pub(super) async fn send_supply(stream: UnixStream, command: &SupplyCommand) -> Result<SupplyOperation, SupplyError> {
     let body = serde_json::to_string(command).map_err(|e| SupplyError::Invalid(e.to_string()))?;
     let line = format!("{SUPPLY_PREFIX}{body}\n");
     if line.len() > MAX_COMMAND_LEN {
         return Err(SupplyError::Invalid("supply request is too long".into()));
     }
-    let reply = exchange(sock_path, &line).await.map_err(SupplyError::Unavailable)?;
+    let reply = exchange_on(stream, &line).await.map_err(SupplyError::Unavailable)?;
     serde_json::from_str(&reply).map_err(|e| SupplyError::Unavailable(format!("unreadable supply reply: {e}")))?
 }
 
@@ -59,9 +63,13 @@ pub async fn send_control_command(sock_path: &Path, cmd: ControlCommand) -> Resu
 /// Sends one request line and returns the whole reply. The server closes the
 /// stream after it replies.
 async fn exchange(sock_path: &Path, line: &str) -> Result<String, String> {
-    let mut stream = UnixStream::connect(sock_path)
+    let stream = UnixStream::connect(sock_path)
         .await
         .map_err(|e| format!("connect {} failed: {e}", sock_path.display()))?;
+    exchange_on(stream, line).await
+}
+
+async fn exchange_on(mut stream: UnixStream, line: &str) -> Result<String, String> {
     stream
         .write_all(line.as_bytes())
         .await
@@ -78,9 +86,21 @@ async fn exchange(sock_path: &Path, line: &str) -> Result<String, String> {
     }
     Ok(reply)
 }
-/// Uses the daemon when another process owns the database or its lock file is private.
-pub(crate) fn supply_db_lease(ctx: &PipelineContext) -> Result<Option<DaemonInstanceLock>, SupplyError> {
-    supply_lease_or_daemon(try_acquire_db_lock(Path::new(&ctx.config.db_path)))
+/// Uses the selected daemon socket before trying to open a local journal.
+pub(crate) async fn supply_route(socket: &Path, db_path: &Path) -> Result<Option<SupplyRoute>, SupplyError> {
+    let connection = tokio::time::timeout(SUPPLY_SOCKET_TIMEOUT, UnixStream::connect(socket))
+        .await
+        .map_err(|_| SupplyError::Unavailable(format!("connection to {} timed out", socket.display())))?;
+    match connection {
+        Ok(stream) => Ok(Some(SupplyRoute::Daemon(stream))),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            Ok(supply_lease_or_daemon(try_acquire_db_lock(db_path))?.map(SupplyRoute::Standalone))
+        }
+        Err(error) => Err(SupplyError::Unavailable(format!(
+            "connect {} failed: {error}",
+            socket.display()
+        ))),
+    }
 }
 
 pub(super) fn supply_lease_or_daemon<T>(lease: anyhow::Result<Option<T>>) -> Result<Option<T>, SupplyError> {
@@ -102,12 +122,22 @@ pub(crate) async fn run_supply_command(
     socket: &Path,
     command: SupplyCommand,
 ) -> Result<SupplyOperation, SupplyError> {
-    if let Some(_lease) = supply_db_lease(&ctx)? {
-        let wal = SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
-        let service = SupplyOperations::new(ctx, Arc::new(wal));
-        return service.command_locally(command).await;
-    }
-    tokio::time::timeout(Duration::from_secs(5), send_supply(socket, &command))
+    let stream = match supply_route(socket, Path::new(&ctx.config.db_path)).await? {
+        Some(SupplyRoute::Daemon(stream)) => stream,
+        Some(SupplyRoute::Standalone(_lease)) => {
+            let wal =
+                SqliteWalStore::new(&ctx.config.db_path).map_err(|error| SupplyError::Storage(error.to_string()))?;
+            let service = SupplyOperations::new(ctx, Arc::new(wal));
+            return service.command_locally(command).await;
+        }
+        None => {
+            return Err(SupplyError::Unavailable(format!(
+                "database lease unavailable and no daemon at {}",
+                socket.display()
+            )));
+        }
+    };
+    tokio::time::timeout(SUPPLY_SOCKET_TIMEOUT, send_supply(stream, &command))
         .await
         .unwrap_or_else(|_| {
             let message = if matches!(command, SupplyCommand::Submit(_)) {

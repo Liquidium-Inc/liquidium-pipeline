@@ -3,6 +3,7 @@ use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
 
 use super::*;
+use crate::persistance::supply_records::HoldingScope;
 use crate::liquidation::supply_service::deposit_credit::{decode_event_page, deposit_sweep, first_event_at_or_after};
 
 #[derive(CandidType)]
@@ -12,8 +13,29 @@ struct Event {
 
 #[derive(CandidType)]
 enum EventType {
-    DepositConfirmed { pool: Principal, details: Credit },
-    LiquidationSharesCredited { pool: Principal },
+    DepositConfirmed {
+        pool: Principal,
+        details: Credit,
+    },
+    LiquidationSharesCredited {
+        pool: Principal,
+    },
+    LiquidationExecuted {
+        request: LiquidationRequest,
+        result: LiquidationResult,
+    },
+}
+
+#[derive(CandidType)]
+struct LiquidationRequest {
+    collateral_pool_id: Principal,
+    collateral_share_receiver: Option<Principal>,
+}
+
+#[derive(CandidType)]
+struct LiquidationResult {
+    id: Nat,
+    collateral_share_receiver: Option<Principal>,
 }
 
 #[derive(CandidType)]
@@ -98,4 +120,36 @@ async fn credit_cursor_skips_old_sparse_events_and_keeps_the_first_recent_one() 
     .unwrap();
     assert_eq!(start, 85_001);
     assert_eq!(ids.iter().find(|(id, _)| *id >= start), Some(&(85_100, true)));
+}
+
+#[test]
+fn liquidation_events_distinguish_token_and_share_payout_scope() {
+    let profile = Principal::from_slice(&[1]);
+    let events = [Some(profile), None]
+        .into_iter()
+        .enumerate()
+        .map(|(index, receiver)| {
+            (
+                Nat::from(index as u64),
+                Event {
+                    event_type: EventType::LiquidationExecuted {
+                        request: LiquidationRequest {
+                            collateral_pool_id: pool(),
+                            collateral_share_receiver: receiver,
+                        },
+                        result: LiquidationResult {
+                            id: Nat::from(42u8),
+                            collateral_share_receiver: None,
+                        },
+                    },
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let decoded = decode_event_page(&Encode!(&events).unwrap()).unwrap();
+    assert_eq!(
+        decoded[0].liquidation_scope,
+        Some((42, HoldingScope::Shares { pool: pool(), profile }))
+    );
+    assert_eq!(decoded[1].liquidation_scope, Some((42, HoldingScope::NoShares)));
 }

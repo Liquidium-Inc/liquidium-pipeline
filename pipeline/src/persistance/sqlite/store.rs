@@ -518,7 +518,7 @@ pub fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
     )?;
     restart_open_attempt_counts_once(conn)?;
     super::super::liquidation_intake::initialize_schema(conn)?;
-    super::super::supply_records::initialize_supply_pool_index(conn)?;
+    super::super::supply_records::initialize_supply_records(conn)?;
     Ok(())
 }
 

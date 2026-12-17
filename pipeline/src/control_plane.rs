@@ -40,7 +40,7 @@ mod protocol;
 #[path = "control_plane/socket.rs"]
 mod socket;
 
-pub(crate) use client::{run_supply_command, supply_db_lease};
+pub(crate) use client::{SupplyRoute, run_supply_command, supply_route};
 pub use client::{send_control_command, send_reconcile};
 pub use daemon::acquire_daemon_instance;
 #[cfg(test)]
@@ -220,6 +220,9 @@ async fn handle_client(
 ) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let line = read_command_line(reader).await?;
+    if line.is_empty() {
+        return Ok(());
+    }
     let response = match parse_client_request(&line) {
         Ok(request) => dispatch_client_request(request, &paused, on_transition.as_ref(), operator.as_deref()).await?,
         Err(error) => error.reply().to_string(),
