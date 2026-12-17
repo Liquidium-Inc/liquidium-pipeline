@@ -13,6 +13,7 @@ use liquidium_pipeline_core::{
 
 #[derive(Debug)]
 pub(super) enum PreparationError {
+    Frozen,
     /// Closes a request that failed validation before funds could move.
     Rejected(String),
     /// Keeps the saved phase unchanged when a dependency cannot answer.
@@ -41,8 +42,26 @@ pub(super) fn requested_amount(
 impl SupplyOperations {
     /// Rejects invalid requests and leaves dependency failures pending for a later tick.
     pub(super) async fn prepare(&self, operation: &mut SupplyOperation) -> Result<(), String> {
-        match self.prepare_request(operation).await {
+        let result = self.prepare_request(operation).await;
+        Self::finish_preparation(operation, result)
+    }
+
+    pub(super) fn finish_preparation(
+        operation: &mut SupplyOperation,
+        result: Result<(), PreparationError>,
+    ) -> Result<(), String> {
+        match result {
             Ok(()) => Ok(()),
+            Err(PreparationError::Frozen) => {
+                if operation.resupply.is_some() {
+                    operation.note = Some("waiting for the pool to unfreeze before refilling".into());
+                } else {
+                    operation.phase = SupplyPhase::Rejected {
+                        reason: "pool is frozen".into(),
+                    };
+                }
+                Ok(())
+            }
             Err(PreparationError::Rejected(reason)) if operation.resupply.is_some() => Err(reason),
             Err(PreparationError::Rejected(reason)) => {
                 operation.phase = SupplyPhase::Rejected { reason };
@@ -96,7 +115,7 @@ impl SupplyOperations {
             .find(|pool_info| pool_info.principal == pool)
             .ok_or_else(|| PreparationError::Rejected("pool is not registered".into()))?;
         if pool_info.frozen {
-            return Err(PreparationError::Rejected("pool is frozen".into()));
+            return Err(PreparationError::Frozen);
         }
         let AssetType::CkAsset(ledger) = pool_info.asset_type else {
             return Err(PreparationError::Rejected("pool ledger is unknown".into()));
