@@ -309,12 +309,18 @@ The default suite includes 200 mixed requests, simultaneous claims on the last a
 funds, duplicate borrowers, circular share credits, manual transfers, delayed payouts and
 recovery after cancellation. A separate strategy case plans and executes all four routes.
 
+CI runs the default suite on pull requests targeting `main` and on pushes to `main`.
+Only pull requests targeting `main` run the parallel job for the 2,000-row backlog
+and 10,000-request tests with seed 117.
+The **Liquidation soak** workflow runs 100,000 requests nightly at 03:17 UTC. To replay a
+run, choose **Run workflow** in GitHub Actions and enter the seed printed in the log.
+
 Run the larger workloads individually. Set `LIQ_STRESS_SEED` to replay the same requests,
-reply order and simulated failures. The default seed is 117.
+reply order and simulated failures. The local default is 117.
 
 ```bash
 RUST_LOG=liquidium_pipeline=error LIQ_STRESS_SEED=117 cargo test --locked -p liquidium-pipeline --lib liquidation_stress::volume::stress_10k -- --ignored --nocapture
-RUST_LOG=liquidium_pipeline=error cargo test --locked -p liquidium-pipeline --lib liquidation_stress::volume::soak_100k -- --ignored --nocapture
+RUST_LOG=liquidium_pipeline=error cargo test --locked --release -p liquidium-pipeline --lib liquidation_stress::volume::soak_100k -- --ignored --nocapture
 cargo test --locked -p liquidium-pipeline --lib liquidation_stress::workers::two_thousand -- --ignored
 ```
 
