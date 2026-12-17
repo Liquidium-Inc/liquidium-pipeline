@@ -35,7 +35,6 @@ const EXECUTION_WORKER_PANIC_DELAY: Duration = Duration::from_secs(1);
 const SETTLEMENT_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const SHARE_WITHDRAW_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const SUPPLY_OPERATIONS_TIMEOUT: Duration = Duration::from_secs(90);
-const INTENT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const INTENT_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const FINALIZER_STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 const EXPORT_STAGE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -197,7 +196,7 @@ async fn poll_interrupted_supply_liquidations(recovery: Arc<RuntimeIntentRecover
 
 /// Looks for the results of liquidation calls whose answer the bot did not get. A failure only logs.
 async fn recover_interrupted_liquidations(recovery: &RuntimeIntentRecovery) {
-    match timeout(INTENT_RECOVERY_TIMEOUT, recovery.resolve_ambiguous()).await {
+    match AssertUnwindSafe(recovery.resolve_ambiguous()).catch_unwind().await {
         Ok(Ok(summary)) if summary.recovered + summary.failed + summary.open != 0 => info!(
             recovered = summary.recovered,
             failed = summary.failed,
@@ -206,7 +205,7 @@ async fn recover_interrupted_liquidations(recovery: &RuntimeIntentRecovery) {
         ),
         Ok(Ok(_)) => {}
         Ok(Err(error)) => warn!("Recovery of interrupted liquidation calls failed: {error}"),
-        Err(_) => warn!("Recovery of interrupted liquidation calls timed out"),
+        Err(_) => error!("Wallet recovery panicked and will reload saved operations"),
     }
 }
 

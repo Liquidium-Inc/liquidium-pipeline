@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use candid::Decode;
-use liquidium_pipeline_connectors::backend::ledger_history_backend::MockLedgerHistoryBackend;
+use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerHistoryBackend, MockLedgerHistoryBackend};
 use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 use liquidium_pipeline_core::types::protocol_types::ProtocolError;
 
@@ -13,6 +13,26 @@ use crate::liquidation::funding_policy::SelectedFunding;
 use crate::persistance::{LiquidationIntentStatus, LiquidationIntentStore, ResultStatus, WalStore};
 use crate::stages::executor::ExecutionReceipt;
 use crate::wal::decode_receipt_wrapper;
+
+struct StalledLedger;
+
+#[async_trait::async_trait]
+impl LedgerHistoryBackend for StalledLedger {
+    async fn recent_transfers(&self, ledger: Principal, _: Account, _: u64) -> Result<Vec<LedgerTransfer>, String> {
+        if ledger != debt_ledger() {
+            return std::future::pending().await;
+        }
+        Ok(vec![fresh_offer(1833)])
+    }
+
+    async fn newest_index(&self, _: Principal, _: Account) -> Result<u64, String> {
+        unreachable!()
+    }
+
+    async fn verified_transfers_since(&self, _: Principal, _: Account, _: u64) -> Result<Vec<LedgerTransfer>, String> {
+        unreachable!()
+    }
+}
 
 struct Fixture {
     _file: tempfile::NamedTempFile,
@@ -564,4 +584,37 @@ async fn supply_intents_do_not_compete_for_wallet_offer_transfers() {
     let row = fixture.store.get_result("1833").await.unwrap().unwrap();
     let restored = decode_receipt_wrapper(&row).unwrap().unwrap();
     assert_eq!(restored.receipt.request.funding, SelectedFunding::Wallet);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_stalled_ledger_does_not_delay_an_independent_recovery() {
+    let mut slow = request(false);
+    slow.liquidation.debt_pool_id = Principal::from_slice(&[42]);
+    slow.debt_asset = token(Principal::from_slice(&[43]), "SLOW", 8);
+    let fixture = Fixture::with_interrupted(vec![("slow", slow), ("ready", request(false))]).await;
+    fixture.set_created_at("slow", crate::utils::now_ts() - 10);
+    let recovery = IntentRecovery::new(
+        Arc::new(agent_with(vec![result(1833, None)])),
+        fixture.store.clone(),
+        Arc::new(StalledLedger),
+        p("nja4y-2yaaa-aaaae-qddxa-cai"),
+        liquidator(),
+    );
+    let run = recovery.resolve_ambiguous();
+    tokio::pin!(run);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut run)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.intent_status("ready").await, LiquidationIntentStatus::Accepted);
+    assert_eq!(fixture.intent_status("slow").await, LiquidationIntentStatus::Ambiguous);
+    assert_eq!(
+        run.await.unwrap(),
+        RecoverySummary {
+            recovered: 1,
+            failed: 0,
+            open: 1
+        }
+    );
 }

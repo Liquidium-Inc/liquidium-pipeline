@@ -156,7 +156,11 @@ Common share-payout park cases:
 
 A parked share row with an open withdraw blocks new withdraws from that same pool until resolved.
 
-**Interrupted liquidation calls:** a `liquidation-call-unanswered` `OperatorRequired` alert carries an intent UUID rather than a WAL `liq_id`, so `liquidator reconcile` cannot open it (`no WAL row`). Automatic recovery runs at execution-worker startup and hourly to match ICP debt-ledger transfers and create the WAL row (skipping entries older than 7 days; native SOL debt stays ambiguous). Watch for `[recovery] entry stays open` warnings and inspect the debt/collateral ledgers directly before moving funds manually.
+**Interrupted liquidation calls** carry an intent UUID in the `liquidation-call-unanswered` alert. Use that ID to inspect the request. The `liquidator reconcile` command needs a liquidation row, which may not exist yet.
+
+The worker checks the signed wallet request and searches the debt ledger for the offer transfer. It checks up to eight independent groups concurrently and waits ten seconds between passes. Offers with the same debt pool and amount compete for the same transfer. A slow or incomplete search keeps ambiguous matches open.
+
+For a signed wallet request whose certified status is unknown or done after expiry, the bot checks Lending events and the synced debt ledger. It releases the claim only if both histories cover the request and neither shows a possible repayment. A missing recent transfer alone leaves the claim open. Review unresolved entries older than seven days manually.
 
 ---
 
