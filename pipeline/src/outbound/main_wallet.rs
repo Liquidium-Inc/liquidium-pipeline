@@ -1,10 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use candid::{Encode, Nat};
+use candid::{Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::{
     backend::icp_backend::{IcpBackendImpl, NATIVE_ICP_FEE_E8S},
-    outbound::IcpSender,
+    backend::ledger_history_backend::{IndexLedgerHistory, LedgerParty, LedgerTransfer},
+    outbound::{IcpSend, IcpSender},
     pipeline_agent::PipelineAgent,
 };
 use liquidium_pipeline_core::{
@@ -15,7 +16,11 @@ use liquidium_pipeline_core::{
 
 use crate::{
     context::PipelineContext,
-    persistance::{main_wallet::MainWithdrawal, sqlite::SqliteWalStore},
+    liquidation::ledger_party_utils::{is_default_account, is_ledger_account},
+    persistance::{
+        main_wallet::{MainWithdrawal, MainWithdrawalResolution},
+        sqlite::SqliteWalStore,
+    },
     utils::now_ts,
 };
 
@@ -152,6 +157,76 @@ async fn finish(
         )
     })?;
     result
+}
+
+/// Closes a saved withdrawal with an exact block or verified absence after ledger expiry.
+pub(crate) async fn reconcile(
+    ctx: &PipelineContext,
+    id: &str,
+    resolution: MainWithdrawalResolution,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+
+    let store = SqliteWalStore::new(&ctx.config.db_path)?;
+    let withdrawal = store
+        .prepared_main_withdrawal(id)?
+        .context("no prepared Main withdrawal with that ID")?;
+    ensure!(
+        withdrawal.owner == ctx.config.liquidator_principal
+            && withdrawal.lending == ctx.config.lending_canister
+            && withdrawal.network == ctx.config.ic_url,
+        "saved Main withdrawal uses a different owner or network"
+    );
+    let prepared = withdrawal.prepared.as_ref().context("missing prepared transfer")?;
+    let transfer = IcpSend::from_prepared(prepared).map_err(anyhow::Error::msg)?;
+    ensure!(
+        transfer.ledger == withdrawal.ledger,
+        "prepared transfer uses a different ledger"
+    );
+    match &resolution {
+        MainWithdrawalResolution::Landed { block } => {
+            let index = IndexLedgerHistory::new(ctx.agent.clone());
+            let (landed, created_at) = index
+                .transfer_at(withdrawal.ledger, Account::from(withdrawal.owner), *block)
+                .await
+                .map_err(anyhow::Error::msg)?
+                .context("block was not found in Main wallet history")?;
+            ensure!(
+                matches_main_withdrawal(withdrawal.owner, &transfer, &landed, created_at),
+                "block does not match the saved transfer's source, destination, amount and creation time"
+            );
+        }
+        MainWithdrawalResolution::Absent { evidence } => {
+            // Waits through the ledger's deduplication window and permitted clock drift.
+            const ABSENCE_AGE_SECS: i64 = 86_400 + 120;
+            let created_at = i64::try_from(transfer.created_at_time_nanos / 1_000_000_000)?;
+            ensure!(
+                now_ts().saturating_sub(created_at) > ABSENCE_AGE_SECS,
+                "ledger transfer has not expired"
+            );
+            ensure!(!evidence.trim().is_empty(), "verified absence requires ledger evidence");
+        }
+    }
+    store.resolve_main_withdrawal(&withdrawal, resolution)
+}
+
+fn matches_main_withdrawal(
+    owner: Principal,
+    send: &IcpSend,
+    transfer: &LedgerTransfer,
+    created_at: Option<u64>,
+) -> bool {
+    let destination_matches = match &send.to {
+        ChainAccount::Icp(account) => is_ledger_account(&transfer.to, *account),
+        ChainAccount::IcpLedger(expected) => {
+            matches!(&transfer.to, LedgerParty::AccountId(actual) if expected.eq_ignore_ascii_case(actual))
+        }
+        _ => false,
+    };
+    is_default_account(&transfer.from, owner)
+        && destination_matches
+        && transfer.amount == send.amount
+        && created_at == Some(send.created_at_time_nanos)
 }
 
 /// Rechecks a saved Main withdrawal while the ledger can still identify its exact transfer.

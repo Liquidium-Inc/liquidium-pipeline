@@ -23,7 +23,7 @@ use super::{
     LiquidationIntentStatus,
     liquidation_intake::open_intents,
     sqlite::SqliteWalStore,
-    supply_records::{has_unattributed_collateral, manual_supply_reserves_pool},
+    supply_records::{has_unattributed_collateral, has_unscoped_holding, manual_supply_reserves_pool},
 };
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -111,6 +111,9 @@ impl SqliteWalStore {
             check_unattributed_changes(conn, key)?;
             let ceiling = load_ceiling(conn, key)?;
             let needs_read = ceiling.as_ref().is_none_or(|row| row.needs_reconciliation);
+            if needs_read && has_unscoped_holding(conn)? {
+                return Err(SupplyJournalBlock::UnattributedCollateral { position: key }.into());
+            }
             for entry in open_intents(conn, true)? {
                 let untracked_debit = funding_position(&entry.request).is_some_and(|other| {
                     other.profile == key.profile && (!entry.has_reservation || (needs_read && other.pool == key.pool))
@@ -158,6 +161,9 @@ impl SqliteWalStore {
                 }
             }
             check_unattributed_changes(conn, key)?;
+            if has_unscoped_holding(conn)? {
+                return Err(SupplyJournalBlock::UnattributedCollateral { position: key }.into());
+            }
             diesel::sql_query(
                 "INSERT INTO liquidation_supply_positions (profile, pool, shares) VALUES (?, ?, ?) \
                  ON CONFLICT(profile, pool) DO UPDATE SET shares = excluded.shares, needs_reconciliation = 0 \

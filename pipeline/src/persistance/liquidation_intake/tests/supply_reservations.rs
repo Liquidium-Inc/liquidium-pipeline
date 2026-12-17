@@ -229,6 +229,22 @@ async fn pool_and_profile_are_independent_but_the_same_borrower_and_debt_pool_co
     );
 
     wallet.liquidation.borrower = principal(6);
+    let error = journal
+        .store
+        .create_submitting("other-wallet", &wallet)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SupplyJournalBlock>(),
+        Some(SupplyJournalBlock::WalletProceedsReserved { .. })
+    ));
+    for id in ["full", "other-pool", "other-profile"] {
+        journal
+            .store
+            .mark_failed(id, None, None, "Lending refused")
+            .await
+            .unwrap();
+    }
     journal.store.create_submitting("other-wallet", &wallet).await.unwrap();
     let error = journal.offer("supply-replacement", 6, 10).unwrap_err();
     assert!(
@@ -468,9 +484,7 @@ async fn unreadable_holding_does_not_block_an_unrelated_pool() {
         .store
         .get_conn()
         .unwrap()
-        .batch_execute(
-            "UPDATE liquidation_results SET meta_json = json_remove(meta_json, '$.receipt') WHERE liq_id = '42'",
-        )
+        .batch_execute("UPDATE liquidation_results SET meta_json = '{ unreadable' WHERE liq_id = '42'")
         .unwrap();
 
     assert!(journal.store.liquidation_supply_busy(other_pool, false).unwrap());
@@ -537,4 +551,99 @@ async fn rejects_an_ingress_signed_for_a_different_amount() {
         Some(&SupplyJournalBlock::IngressMismatch)
     );
     assert!(journal.store.get_intent("mismatch").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn stale_submitting_ingress_is_visible_without_restarting() {
+    let journal = Journal::seeded();
+    let request = supply_request(journal.key, 4, 10u8);
+    journal.claim("stale", &request, 200).unwrap();
+    assert!(journal.store.list_ambiguous_supply().await.unwrap().is_empty());
+
+    journal
+        .store
+        .get_conn()
+        .unwrap()
+        .batch_execute("UPDATE liquidation_intents SET updated_at = 0 WHERE intent_id = 'stale'")
+        .unwrap();
+    let entries = journal.store.list_ambiguous_supply().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].intent_id, "stale");
+    assert_eq!(entries[0].status, LiquidationIntentStatus::Submitting);
+}
+
+#[tokio::test]
+async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refill() {
+    use crate::liquidation::share_position_adapter::ledger_of;
+    use crate::persistance::main_wallet::{MainWalletHold, MainWithdrawal};
+
+    let journal = Journal::seeded();
+    let mut supply = supply_request(journal.key, 4, 10u8);
+    supply.swap_args = None;
+    supply.collateral_asset = supply.debt_asset.clone();
+    let ledger = ledger_of(&supply.debt_asset).unwrap();
+    let withdrawal = MainWithdrawal {
+        id: "operator".into(),
+        owner: supply.liquidation.receiver_address,
+        ledger,
+        lending: principal(8),
+        network: "https://icp0.io".into(),
+        created_at: 1,
+        prepared: None,
+    };
+    journal.store.begin_main_withdrawal(&withdrawal).unwrap();
+    journal.claim("incoming", &supply, 200).unwrap();
+    assert!(journal.store.wallet_funding_is_held(ledger).unwrap());
+    assert!(!journal.store.main_approval_allowed(ledger).await.unwrap());
+    assert!(journal.store.main_approval_allowed(principal(77)).await.unwrap());
+    journal.store.finish_main_withdrawal(&withdrawal.id).unwrap();
+
+    let error = journal.store.begin_main_withdrawal(&withdrawal).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<MainWalletHold>(),
+        Some(MainWalletHold::UnsettledProceeds(_))
+    ));
+    let wallet = tests::request();
+    let error = journal.store.create_submitting("wallet", &wallet).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SupplyJournalBlock>(),
+        Some(SupplyJournalBlock::WalletProceedsReserved { .. })
+    ));
+
+    let receipt = accepted(&supply, 10, 10, TransferStatus::Success);
+    journal.store.mark_accepted("incoming", "42", &receipt).await.unwrap();
+    assert!(!journal.store.main_approval_allowed(ledger).await.unwrap());
+    journal
+        .store
+        .get_conn()
+        .unwrap()
+        .batch_execute("UPDATE liquidation_results SET status = 2 WHERE liq_id = '42'")
+        .unwrap();
+    assert!(journal.store.main_approval_allowed(ledger).await.unwrap());
+}
+
+#[tokio::test]
+async fn operator_absence_cannot_release_an_intent_with_a_saved_acceptance() {
+    let journal = Journal::seeded();
+    let request = supply_request(journal.key, 4, 10u8);
+    journal.claim("recorded", &request, 200).unwrap();
+    journal
+        .store
+        .mark_ambiguous(
+            "recorded",
+            "execution row unavailable",
+            Some(accepted(&request, 10, 10, TransferStatus::Success)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        journal
+            .store
+            .record_supply_intent_absent("recorded", "operator evidence")
+            .await
+            .is_err()
+    );
+    let saved = journal.store.get_intent("recorded").await.unwrap().unwrap();
+    assert_eq!(saved.status, LiquidationIntentStatus::Ambiguous);
+    assert_eq!(saved.liquidation_id.as_deref(), Some("42"));
 }

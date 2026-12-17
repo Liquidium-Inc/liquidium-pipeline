@@ -12,7 +12,7 @@ mod unsettled;
 pub use cex_withdraw::{AcceptedWithdrawal, CexWithdrawals, WithdrawRequest, prepare_cex_withdraw};
 pub use evm::EvmSender;
 pub(crate) use evm::prepared_send as evm_prepared_send;
-pub use icp::IcpSender;
+pub use icp::{IcpSend, IcpSender};
 use payload::now_nanos;
 pub use payload::{decode_payload, encode_payload};
 pub use router::{OutboundRouter, SignedSendRouter};

@@ -114,8 +114,7 @@ impl<A: PipelineAgent> SupplyEligibilityReader for LiveSupplyEligibility<A> {
 
     fn wallet_is_reserved(&self, ledger: Principal) -> Result<bool, String> {
         self.reservations
-            .reserved_resupply_proceeds(ledger, self.caller, None)
-            .map(|amount| amount != 0u8)
+            .wallet_funding_is_held(ledger)
             .map_err(|error| error.to_string())
     }
 }

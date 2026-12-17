@@ -122,6 +122,7 @@ struct IcpIndexedTransaction {
 #[derive(CandidType, Deserialize)]
 struct IcpTransaction {
     icrc1_memo: Option<Vec<u8>>,
+    created_at_time: Option<IcpTimeStamp>,
     operation: IcpOperation,
     timestamp: Option<IcpTimeStamp>,
 }
@@ -150,6 +151,21 @@ enum IcpOperation {
 }
 
 impl<A: PipelineAgent> IndexLedgerHistory<A> {
+    /// Returns the transfer in a block and its client-supplied creation time.
+    pub async fn transfer_at(
+        &self,
+        ledger: Principal,
+        account: Account,
+        block: u64,
+    ) -> Result<Option<(LedgerTransfer, Option<u64>)>, String> {
+        let before = block.checked_add(1).ok_or("invalid ledger block index")?;
+        Ok(self
+            .transfer_page(ledger, account, Some(before), 1)
+            .await?
+            .into_iter()
+            .find(|(transfer, _)| transfer.index == block))
+    }
+
     /// Returns transfers before the given block, newest first.
     pub async fn transfers_before(
         &self,
@@ -158,19 +174,37 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         before: Option<u64>,
         max_results: u64,
     ) -> Result<Vec<LedgerTransfer>, String> {
+        Ok(self
+            .transfer_page(ledger, account, before, max_results)
+            .await?
+            .into_iter()
+            .map(|(transfer, _)| transfer)
+            .collect())
+    }
+
+    async fn transfer_page(
+        &self,
+        ledger: Principal,
+        account: Account,
+        before: Option<u64>,
+        max_results: u64,
+    ) -> Result<Vec<(LedgerTransfer, Option<u64>)>, String> {
         if is_icp_ledger(ledger) {
             let transactions = self.icp_transactions(account, before, max_results).await?;
             let transfers = transactions
                 .into_iter()
                 .filter_map(|entry| match entry.transaction.operation {
-                    IcpOperation::Transfer { to, from, amount } => Some(LedgerTransfer {
-                        index: entry.id,
-                        from: LedgerParty::AccountId(from),
-                        to: LedgerParty::AccountId(to),
-                        amount: Nat::from(amount.e8s),
-                        memo: entry.transaction.icrc1_memo,
-                        timestamp_nanos: entry.transaction.timestamp.map(|time| time.timestamp_nanos),
-                    }),
+                    IcpOperation::Transfer { to, from, amount } => Some((
+                        LedgerTransfer {
+                            index: entry.id,
+                            from: LedgerParty::AccountId(from),
+                            to: LedgerParty::AccountId(to),
+                            amount: Nat::from(amount.e8s),
+                            memo: entry.transaction.icrc1_memo,
+                            timestamp_nanos: entry.transaction.timestamp.map(|time| time.timestamp_nanos),
+                        },
+                        entry.transaction.created_at_time.map(|time| time.timestamp_nanos),
+                    )),
                     _ => None,
                 })
                 .collect();
@@ -182,13 +216,18 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             .into_iter()
             .filter_map(|(id, transaction)| {
                 let timestamp_nanos = Some(transaction.timestamp);
-                transaction.transfer.map(|transfer| LedgerTransfer {
-                    index: id,
-                    from: LedgerParty::Account(transfer.from),
-                    to: LedgerParty::Account(transfer.to),
-                    amount: transfer.amount,
-                    memo: transfer.memo.map(|memo| memo.0.into_vec()),
-                    timestamp_nanos,
+                transaction.transfer.map(|transfer| {
+                    (
+                        LedgerTransfer {
+                            index: id,
+                            from: LedgerParty::Account(transfer.from),
+                            to: LedgerParty::Account(transfer.to),
+                            amount: transfer.amount,
+                            memo: transfer.memo.map(|memo| memo.0.into_vec()),
+                            timestamp_nanos,
+                        },
+                        transfer.created_at_time,
+                    )
                 })
             })
             .collect();

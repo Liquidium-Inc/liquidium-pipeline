@@ -163,6 +163,15 @@ impl SqliteWalStore {
         })
     }
 
+    pub(crate) fn wallet_funding_is_held(&self, ledger: Principal) -> Result<bool> {
+        self.get_conn()?.transaction(|conn| {
+            let withdrawal = table_exists(conn, "main_wallet_withdrawals")?
+                && super::main_wallet::main_withdrawal_pending(conn, ledger)?;
+            let resupply = table_exists(conn, "liquidation_resupply")? && wallet_has_reserved_proceeds(conn, ledger)?;
+            Ok(withdrawal || resupply)
+        })
+    }
+
     pub(crate) fn reserved_resupply_proceeds(
         &self,
         ledger: Principal,
@@ -170,26 +179,65 @@ impl SqliteWalStore {
         except_operation: Option<&str>,
     ) -> Result<Nat> {
         let mut conn = self.get_conn()?;
-        #[derive(QueryableByName)]
-        struct Table {
-            #[diesel(sql_type = Text)]
-            name: String,
-        }
-        // An older read-only journal with no resupply table has no reserved proceeds.
-        let exists =
-            diesel::sql_query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'liquidation_resupply'")
-                .get_result::<Table>(&mut conn)
-                .optional()?
-                .is_some_and(|table| table.name == "liquidation_resupply");
-        if !exists {
+        if !table_exists(&mut conn, "liquidation_resupply")? {
             return Ok(Nat::from(0u8));
         }
         reserved_proceeds(&mut conn, ledger, owner, except_operation)
     }
 }
 
+/// Checks which reservations exist in an older read-only journal.
+fn table_exists(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
+    #[derive(QueryableByName)]
+    struct Table {
+        #[diesel(sql_type = Text)]
+        name: String,
+    }
+
+    Ok(
+        diesel::sql_query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind::<Text, _>(name)
+            .get_result::<Table>(conn)
+            .optional()?
+            .is_some_and(|table| table.name == name),
+    )
+}
+
 pub(super) fn wallet_has_reserved_proceeds(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    Ok(wallet_proceeds(conn, ledger, None, None)? != 0u8)
+    Ok(wallet_receipt_pending(conn, ledger)? || wallet_proceeds(conn, ledger, None, None)? != 0u8)
+}
+
+/// Protects debt tokens that can arrive in Main before a refill is queued.
+pub(super) fn wallet_receipt_pending(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
+    #[derive(QueryableByName)]
+    struct PendingReceipt {
+        #[diesel(sql_type = Text)]
+        request_json: String,
+    }
+
+    let rows = diesel::sql_query(
+        "SELECT intent.request_json FROM liquidation_intents AS intent
+         JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = intent.intent_id
+         LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
+         WHERE intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ?)",
+    )
+    .bind::<Integer, _>(super::LiquidationIntentStatus::Submitting as i32)
+    .bind::<Integer, _>(super::LiquidationIntentStatus::Ambiguous as i32)
+    .bind::<Integer, _>(super::LiquidationIntentStatus::Accepted as i32)
+    .bind::<Integer, _>(ResultStatus::Succeeded as i32)
+    .load::<PendingReceipt>(conn)?;
+    for row in rows {
+        let request: crate::executors::executor::ExecutorRequest = serde_json::from_str(&row.request_json)?;
+        let debt = request.debt_asset.asset_id();
+        let pays_main = match &request.swap_args {
+            Some(swap) => swap.receive_asset == debt && swap.receive_address.is_some(),
+            None => request.collateral_asset.asset_id() == debt,
+        };
+        if pays_main && ledger_of(&request.debt_asset).ok() == Some(ledger) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn reserved_proceeds(
@@ -240,6 +288,10 @@ fn wallet_proceeds(
             };
             // Releases wallet funds once the ledger transfer lands. The pool guard still protects share credit.
             if matches!(phase, SupplyPhase::Crediting { .. }) {
+                continue;
+            }
+            if let Some(amount) = operation.resupply_wallet_debit {
+                reserved += amount;
                 continue;
             }
         }

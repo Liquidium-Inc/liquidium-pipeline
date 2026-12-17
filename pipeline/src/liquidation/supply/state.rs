@@ -142,6 +142,8 @@ pub struct SupplyOperation {
     pub(super) deposit_sweep: Option<u64>,
     #[serde(default)]
     pub(crate) resupply: Option<crate::persistance::resupply::ResupplyDeposit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resupply_wallet_debit: Option<candid::Nat>,
 }
 
 impl SupplyOperation {
@@ -159,6 +161,7 @@ impl SupplyOperation {
             deposit_sweep: None,
             funding_attempt: LedgerTransferAttempt::First,
             resupply: None,
+            resupply_wallet_debit: None,
         }
     }
 

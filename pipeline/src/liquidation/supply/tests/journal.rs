@@ -414,3 +414,32 @@ fn a_read_only_old_database_has_empty_supply_history_until_local_initialization(
         operation.request.id
     );
 }
+
+#[test]
+fn refill_limits_the_transfer_to_cap_room_after_both_fees() {
+    use crate::liquidation::supply_service::deposit::resupply_transfer_amount;
+    use liquidium_pipeline_core::ray_math::RAY;
+
+    let received = Nat::from(120u8);
+    let fee = Nat::from(5u8);
+    let index = Nat::from(RAY);
+    let supply = Nat::from(910u32);
+    let capped = resupply_transfer_amount(&received, &fee, &index, &supply, Some(&1000u32.into()));
+    assert_eq!(capped, Some(95u8.into()));
+    let uncapped = resupply_transfer_amount(&received, &fee, &index, &supply, None);
+    assert_eq!(uncapped, Some(115u8.into()));
+    assert_eq!(
+        resupply_transfer_amount(&received, &fee, &index, &supply, Some(&supply)),
+        None
+    );
+    assert_eq!(
+        resupply_transfer_amount(
+            &received,
+            &fee,
+            &Nat::from(RAY * 2),
+            &455u32.into(),
+            Some(&911u32.into())
+        ),
+        None
+    );
+}

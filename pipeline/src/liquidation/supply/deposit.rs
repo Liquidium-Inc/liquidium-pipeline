@@ -20,7 +20,7 @@ use liquidium_pipeline_core::{
     account::model::ChainAccount,
     outbound::{OutboundIntent, OutboundSender, SendOutcome},
     ray_math::{RAY, WadRayMath},
-    tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
+    tokens::chain_token::ChainToken,
     types::lending_bindings::Pool,
 };
 use std::sync::Arc;
@@ -67,6 +67,30 @@ pub(crate) async fn send_deposit_funding(
     Ok(())
 }
 
+/// Returns the transfer amount after fitting the net supply credit to the pool cap.
+pub(super) fn resupply_transfer_amount(
+    received: &Nat,
+    fee: &Nat,
+    lending_index: &Nat,
+    total_supply: &Nat,
+    supply_cap: Option<&Nat>,
+) -> Option<Nat> {
+    use crate::utils::nat_saturating_sub;
+
+    let index = if lending_index == &0u8 {
+        Nat::from(RAY)
+    } else {
+        lending_index.clone()
+    };
+    let net = nat_saturating_sub(received, &(fee.clone() + fee.clone()));
+    let net = match supply_cap {
+        Some(cap) => net.min(nat_saturating_sub(cap, &total_supply.ray_mul(&index))),
+        None => net,
+    };
+    let shares = net.clone() * RAY / index.clone();
+    (shares * index / RAY != 0u8).then(|| net + fee.clone())
+}
+
 impl SupplyOperations {
     /// Builds a fixed transfer intent for the worker to save before funding.
     pub(super) async fn prepare_deposit(
@@ -96,30 +120,7 @@ impl SupplyOperations {
         let fee = token.fee();
         // Leaves the sending fee in the source wallet when depositing all available funds.
         let available = crate::utils::nat_saturating_sub(&spendable, &fee);
-        let amount = match &operation.resupply {
-            Some(resupply) => ChainTokenAmount::from_raw(
-                token.clone(),
-                crate::utils::nat_saturating_sub(&resupply.proceeds.received, &fee),
-            ),
-            None => requested_amount(token.clone(), &operation.request.amount, available.clone())?,
-        };
-        if operation.resupply.is_some() && amount.value <= fee {
-            operation.phase = SupplyPhase::Rejected {
-                reason: "proceeds retained, below deposit fees".into(),
-            };
-            return Ok(());
-        }
-        if amount.value <= fee || amount.value > available {
-            if operation.resupply.is_some() {
-                return Err(PreparationError::Pending(
-                    "resupply proceeds are not available after fees and other reservations".into(),
-                ));
-            }
-            return Err(PreparationError::Rejected(
-                "amount must cover pool sweep fees and fit the source balance including transfer fee".into(),
-            ));
-        }
-        if operation.resupply.is_some() {
+        let amount = if let Some(resupply) = &operation.resupply {
             let pool_state: Option<Pool> = self
                 .ctx
                 .agent
@@ -131,27 +132,31 @@ impl SupplyOperations {
                 .await?;
             let pool_state =
                 pool_state.ok_or_else(|| PreparationError::Pending("resupply pool is unavailable".into()))?;
-            let net = amount.value.clone() - fee;
-            let index = if pool_state.lending_index == 0u8 {
-                Nat::from(RAY)
-            } else {
-                pool_state.lending_index
-            };
-            let credited = (net * RAY / index.clone()) * index.clone() / RAY;
-            if credited == 0u8 {
+            let Some(amount) = resupply_transfer_amount(
+                &resupply.proceeds.received,
+                &fee,
+                &pool_state.lending_index,
+                &pool_state.total_supply_at_last_sync,
+                pool_state.supply_cap.as_ref(),
+            ) else {
                 operation.phase = SupplyPhase::Rejected {
-                    reason: "proceeds retained, deposit rounds to zero shares".into(),
+                    reason: "proceeds retained, no refill fits the pool cap and fees".into(),
                 };
                 return Ok(());
-            }
-            if pool_state
-                .supply_cap
-                .is_some_and(|cap| pool_state.total_supply_at_last_sync.ray_mul(&index) + credited > cap)
-            {
+            };
+            amount
+        } else {
+            requested_amount(token.clone(), &operation.request.amount, available.clone())?.value
+        };
+        if amount <= fee || amount > available {
+            if operation.resupply.is_some() {
                 return Err(PreparationError::Pending(
-                    "resupply amount exceeds the supply cap".into(),
+                    "resupply proceeds are not available after fees and other reservations".into(),
                 ));
             }
+            return Err(PreparationError::Rejected(
+                "amount must cover pool sweep fees and fit the source balance including transfer fee".into(),
+            ));
         }
         let subaccount = self.deposit_subaccount(profile, pool).await?;
         let to = ChainAccount::Icp(Account {
@@ -167,9 +172,10 @@ impl SupplyOperations {
             .prepare(&OutboundIntent {
                 token,
                 to,
-                amount_native: amount.value,
+                amount_native: amount.clone(),
             })
             .await?;
+        operation.resupply_wallet_debit = operation.resupply.as_ref().map(|_| amount + fee);
         operation.phase = SupplyPhase::Funding {
             prepared,
             profile,
