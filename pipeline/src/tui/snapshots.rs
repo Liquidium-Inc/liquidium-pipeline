@@ -165,7 +165,6 @@ pub(super) async fn fetch_supplies_snapshot(
                             pool: pool.principal,
                         })
                         .ok()
-                        .flatten()
                 }),
                 asset: token.asset_id(),
                 pool,

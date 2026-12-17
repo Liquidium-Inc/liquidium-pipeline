@@ -1,6 +1,7 @@
 //! Stores manual supply operations separately from liquidation results.
 use super::{
-    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, main_transfers, sqlite::SqliteWalStore, supply_reservations,
+    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, main_transfers, sqlite::SqliteWalStore,
+    supply_reservations,
 };
 use crate::liquidation::{
     share_position_adapter::ledger_of,
@@ -79,6 +80,24 @@ struct CountRow {
     count: i32,
 }
 
+pub(super) fn record_attempt(
+    conn: &mut SqliteConnection,
+    id: ic_agent::RequestId,
+    profile: Principal,
+    pool: Principal,
+    destination: Principal,
+    expiry: u64,
+) -> Result<()> {
+    diesel::sql_query("INSERT INTO withdrawal_attempts VALUES (?,?,?,?,?)")
+        .bind::<Text, _>(id.to_string())
+        .bind::<Text, _>(profile.to_text())
+        .bind::<Text, _>(pool.to_text())
+        .bind::<Text, _>(destination.to_text())
+        .bind::<BigInt, _>(i64::try_from(expiry)?)
+        .execute(conn)?;
+    Ok(())
+}
+
 impl SqliteWalStore {
     /// Saves the signed call window before a withdrawal can run.
     pub(crate) fn track_withdrawal(
@@ -90,14 +109,7 @@ impl SqliteWalStore {
         expiry: u64,
     ) -> Result<()> {
         self.ensure_writable()?;
-        diesel::sql_query("INSERT INTO withdrawal_attempts VALUES (?,?,?,?,?)")
-            .bind::<Text, _>(id.to_string())
-            .bind::<Text, _>(profile.to_text())
-            .bind::<Text, _>(pool.to_text())
-            .bind::<Text, _>(destination.to_text())
-            .bind::<BigInt, _>(i64::try_from(expiry)?)
-            .execute(&mut self.get_conn()?)?;
-        Ok(())
+        record_attempt(&mut *self.get_conn()?, id, profile, pool, destination, expiry)
     }
 
     /// Rejects event attribution when another request could have produced the same outflow.
@@ -226,6 +238,22 @@ impl SqliteWalStore {
 
     /// Saves the current phase and updates pool reservation through the journal index.
     pub fn save_supply_operation(&self, operation: &SupplyOperation) -> Result<()> {
+        self.save_checked_operation(operation, None)
+    }
+
+    pub(crate) fn save_withdrawal(
+        &self,
+        operation: &SupplyOperation,
+        before: &supply_reservations::SupplyCheckpoint,
+    ) -> Result<()> {
+        self.save_checked_operation(operation, Some(before))
+    }
+
+    fn save_checked_operation(
+        &self,
+        operation: &SupplyOperation,
+        before: Option<&supply_reservations::SupplyCheckpoint>,
+    ) -> Result<()> {
         self.ensure_writable()?;
         self.get_conn()?.immediate_transaction(|conn| {
             payout::verify_payout_attribution(conn, operation)?;
@@ -250,7 +278,7 @@ impl SqliteWalStore {
                 let required = main_transfers::deposit_debit(operation, ledger)?;
                 main_transfers::check(conn, funds, operation.owner, ledger, &required)?;
             }
-            supply_reservations::apply_manual_change(conn, &saved, operation)?;
+            supply_reservations::reserve_withdrawal(conn, &saved, operation, before)?;
             let mut stored = operation.clone();
             stored.transfer_ingress = saved.transfer_ingress.or(operation.transfer_ingress);
             diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
@@ -324,8 +352,9 @@ pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal)
     Ok(active.count != 0)
 }
 
-/// Blocks a ceiling rebuild while a deposit can credit shares or a withdrawal can still burn them.
-pub(super) fn manual_change_pending(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<bool> {
+/// Sums withdrawals that can still burn shares, including those parked for review.
+pub(super) fn manual_claims(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<Nat> {
+    let mut total = Nat::from(0u8);
     for row in diesel::sql_query("SELECT state_json FROM supply_operations WHERE pool = ? AND active = 1")
         .bind::<Text, _>(key.pool.to_text())
         .load::<JsonRow>(conn)?
@@ -335,13 +364,15 @@ pub(super) fn manual_change_pending(conn: &mut SqliteConnection, key: SupplyPosi
             SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
             phase => phase,
         };
-        if matches!(phase, SupplyPhase::Withdrawing { profile, .. } if *profile == key.profile)
-            || (matches!(op.request.action, SupplyAction::Deposit { .. }) && !matches!(phase, SupplyPhase::Queued))
-        {
-            return Ok(true);
+        if matches!(phase, SupplyPhase::Withdrawing { profile, .. } if *profile == key.profile) {
+            let (_, shares) = op
+                .withdrawal_claim
+                .filter(|(owner, shares)| *owner == key.profile && shares != &0u8)
+                .ok_or(supply_reservations::SupplyJournalBlock::InvalidWithdrawalClaim { position: key })?;
+            total += shares;
         }
     }
-    Ok(false)
+    Ok(total)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,6 +515,24 @@ const INTAKE_SHARE_PROFILE: &str = "COALESCE(
         THEN json_extract(intent.request_json, '$.liquidation.collateral_share_receiver') END
 )";
 
+/// Reserves the exact shares when known, otherwise the receipt value before the first withdrawal.
+/// Bounds shares by their rounded-down native value because Lending's index starts at one and never decreases.
+fn reserved_collateral(holding: ShareHolding, receipt: &ExecutionReceipt) -> Option<Nat> {
+    if let Some(shares) = holding.earmarked_shares {
+        return Some(shares);
+    }
+    let request = &receipt.request.liquidation;
+    let result = receipt.liquidation_result.as_ref()?;
+    let value = result.amounts.collateral_received_as_shares_native.as_ref()?;
+    (holding.open.is_none()
+        && holding.withdrawn == 0u8
+        && request.collateral_pool_id == holding.pool
+        && request.collateral_share_receiver == Some(holding.profile)
+        && result.collateral_share_receiver == Some(holding.profile)
+        && *value == holding.seized)
+        .then_some(holding.seized)
+}
+
 /// Guards collateral in this position even if the remaining execution metadata is unreadable.
 pub(super) fn earmarked_shares(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<Option<Nat>> {
     #[derive(QueryableByName)]
@@ -524,7 +573,7 @@ pub(super) fn earmarked_shares(conn: &mut SqliteConnection, key: SupplyPositionK
                 && holding.released_at.is_none()
                 && (holding.remaining() != 0u8 || holding.debit_pending())
             {
-                let Some(shares) = holding.earmarked_shares else {
+                let Some(shares) = reserved_collateral(holding, &meta.receipt) else {
                     return Ok(None);
                 };
                 total += shares;
@@ -538,11 +587,6 @@ pub(super) fn earmarked_shares(conn: &mut SqliteConnection, key: SupplyPositionK
         }
     }
     Ok(Some(total))
-}
-
-/// Keeps a fresh position balance from adopting shares whose liquidation is still unscoped.
-pub(super) fn has_unscoped_holding(conn: &mut SqliteConnection) -> Result<bool> {
-    Ok(find_unscoped_holding(conn, 0, None)?.is_some())
 }
 
 /// Reserves pools where an unresolved liquidation may burn or credit shares.

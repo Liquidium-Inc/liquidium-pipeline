@@ -19,7 +19,7 @@ use liquidium_pipeline_core::{
 };
 
 impl SupplyOperations {
-    pub(crate) fn sign_withdrawal(
+    pub(super) fn sign_withdrawal(
         &self,
         profile: Principal,
         pool: Principal,
@@ -30,13 +30,24 @@ impl SupplyOperations {
         let config = &self.ctx.config;
         let args = withdrawal_args(config.liquidator_principal, profile, pool, amount, destination, expiry)
             .map_err(|error| format!("cannot encode withdrawal {error:?}"))?;
-        let update = self
-            .ctx
+        self.ctx
             .agent
             .update(&config.lending_canister, "withdraw")
             .with_arg(args)
             .sign()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+    }
+
+    /// Records a watcher attempt before the holding enters its submitting phase.
+    pub(crate) fn sign_holding_withdrawal(
+        &self,
+        profile: Principal,
+        pool: Principal,
+        amount: Nat,
+        destination: Principal,
+        expiry: u64,
+    ) -> Result<SignedUpdate, String> {
+        let update = self.sign_withdrawal(profile, pool, amount, destination, expiry)?;
         self.wal
             .track_withdrawal(update.request_id, profile, pool, destination, expiry)
             .map_err(|error| error.to_string())?;

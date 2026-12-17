@@ -19,20 +19,12 @@ pub struct SupplyPositionKey {
     pub pool: Principal,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShareClaim {
-    pub position: SupplyPositionKey,
-    pub shares: Nat,
-}
-
 #[derive(Debug, PartialEq, Eq, Error)]
 pub(crate) enum SupplyReservationError {
     #[error("supply-funded offer must be greater than zero")]
     ZeroOffer,
     #[error("current lending index is unavailable")]
     MissingLendingIndex,
-    #[error("{committed} committed supply shares exceed the balance of {balance} shares")]
-    SharesOvercommitted { committed: Nat, balance: Nat },
     #[error("supply-funded offer requires {required} shares but only {available} are free")]
     InsufficientShares { required: Nat, available: Nat },
 }
@@ -47,29 +39,12 @@ impl SupplyCapacity {
         &self.available_shares
     }
 
-    /// Computes free shares for one position, subtracting claims before capping by the observation.
-    pub fn from_position(
-        key: SupplyPositionKey,
-        position: &SharePosition,
-        durable_ceiling: &Nat,
-        claims: &[ShareClaim],
-    ) -> Result<Self, SupplyReservationError> {
-        let balance = durable_ceiling;
-        let mut committed = Nat::from(0u8);
-        for claim in claims.iter().filter(|claim| claim.position == key) {
-            committed += claim.shares.clone();
-        }
-        if &committed > balance {
-            return Err(SupplyReservationError::SharesOvercommitted {
-                committed,
-                balance: balance.clone(),
-            });
-        }
-
-        Ok(Self {
-            available_shares: (balance.clone() - committed).min(position.shares.clone()),
+    /// Subtracts collateral and unresolved debits from the latest position, even after an outside withdrawal.
+    pub fn from_position(position: &SharePosition, reserved: &Nat) -> Self {
+        Self {
+            available_shares: crate::utils::nat_saturating_sub(&position.shares, reserved),
             lending_index: position.normalized_lending_index(),
-        })
+        }
     }
 
     /// Returns the shares to claim for the full native-unit offer if it fits this snapshot.

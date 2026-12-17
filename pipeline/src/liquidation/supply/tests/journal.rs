@@ -136,7 +136,8 @@ fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
     let mut req = request();
     req.action = SupplyAction::Withdraw;
     let mut op = save_new(&wal, req);
-    wal.initialize_supply_ceiling(key(pool()), &200u8.into()).unwrap();
+    let before = wal.position_checkpoint(key(pool())).unwrap();
+    op.withdrawal_ingress = Some(ic_agent::RequestId::new(&[1; 32]));
     op.phase = SupplyPhase::Withdrawing {
         profile: key(pool()).profile,
         shares_before: 200u8.into(),
@@ -144,11 +145,11 @@ fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
         expiry: 123456,
         after_index: 42,
     };
-    assert!(wal.save_supply_operation(&op).is_err());
+    assert!(wal.save_withdrawal(&op, &before).is_err());
     op.withdrawal_claim = Some((Principal::anonymous(), 100u8.into()));
-    assert!(wal.save_supply_operation(&op).is_err());
+    assert!(wal.save_withdrawal(&op, &before).is_err());
     op.withdrawal_claim = Some((key(pool()).profile, 100u8.into()));
-    wal.save_supply_operation(&op).unwrap();
+    wal.save_withdrawal(&op, &before).unwrap();
     // Reopens from disk to prove the saved intent survives a daemon restart.
     drop(wal);
     let reopened = SqliteWalStore::new(path).unwrap();
@@ -265,7 +266,7 @@ fn unreadable_venue_metadata_protects_only_the_holding_pool() {
 }
 
 #[test]
-fn an_unattributed_result_keeps_verified_shares_available_but_cannot_seed_a_position() {
+fn unscoped_history_does_not_freeze_live_positions() {
     let (file, wal) = journal();
     let mut connection = diesel::SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
     insert_result(&mut connection, "1", ResultStatus::Succeeded, "{ unreadable");
@@ -273,7 +274,7 @@ fn an_unattributed_result_keeps_verified_shares_available_but_cannot_seed_a_posi
     for (id, status) in [("2", ResultStatus::Unresumable), ("3", ResultStatus::OperatorRequired)] {
         insert_result(&mut connection, id, status, "{ unreadable");
         assert_eq!(free_shares(&wal, pool()).unwrap(), 200u8);
-        assert!(free_shares(&wal, Principal::from_slice(&[99])).is_err());
+        assert_eq!(free_shares(&wal, Principal::from_slice(&[99])).unwrap(), 200u8);
     }
 }
 
@@ -660,15 +661,27 @@ fn a_sweep_commits_all_outflows_once_or_none() {
 }
 
 #[test]
-fn journal_transitions_apply_each_withdrawal_and_deposit_sweep_once() {
+fn fresh_positions_reflect_external_deposits_and_withdrawals_while_a_claim_is_pending() {
     let (_file, wal) = journal();
     let key = key(pool());
-    wal.initialize_supply_ceiling(key, &100u8.into()).unwrap();
-    let free = || wal.funding_position_snapshot(key, position()).unwrap().shares;
+    let before = wal.position_checkpoint(key).unwrap();
+    let free = |shares: u32| {
+        let observed = SharePosition {
+            shares: shares.into(),
+            ..position()
+        };
+        let quote = wal.funding_position_snapshot(key, observed.clone()).unwrap();
+        assert_eq!(
+            &quote.shares,
+            wal.withdrawal_capacity(key, &observed).unwrap().available_shares()
+        );
+        quote.shares
+    };
     let mut req = request();
     req.action = SupplyAction::Withdraw;
     let mut withdrawal = save_new(&wal, req);
     withdrawal.withdrawal_claim = Some((key.profile, 30u8.into()));
+    withdrawal.withdrawal_ingress = Some(ic_agent::RequestId::new(&[2; 32]));
     withdrawal.phase = SupplyPhase::Withdrawing {
         profile: key.profile,
         shares_before: 200u8.into(),
@@ -676,25 +689,19 @@ fn journal_transitions_apply_each_withdrawal_and_deposit_sweep_once() {
         expiry: 100,
         after_index: 1,
     };
-    for _ in 0..2 {
-        wal.save_supply_operation(&withdrawal).unwrap();
-        assert_eq!(free(), 70u8);
-    }
+    wal.save_withdrawal(&withdrawal, &before).unwrap();
+    wal.save_supply_operation(&withdrawal).unwrap();
+    assert_eq!(free(100), 70u8);
+    assert_eq!(free(101), 71u8);
+    assert_eq!(free(20), 0u8);
+    withdrawal.park("no reply");
+    wal.save_supply_operation(&withdrawal).unwrap();
+    assert_eq!(free(60), 30u8);
     withdrawal.phase = SupplyPhase::Rejected {
         reason: "refused".into(),
     };
-    for _ in 0..2 {
-        wal.save_supply_operation(&withdrawal).unwrap();
-        assert_eq!(free(), 100u8);
-    }
-    for _ in 0..2 {
-        let mut op = save_new(&wal, request());
-        op.phase = SupplyPhase::Completed { receipt: "15".into() };
-        op.deposit_credit = Some((key.profile, 15, 20u8.into()));
-        wal.save_supply_operation(&op).unwrap();
-        wal.save_supply_operation(&op).unwrap();
-        assert_eq!(free(), 120u8);
-    }
+    wal.save_supply_operation(&withdrawal).unwrap();
+    assert_eq!(free(60), 60u8);
 }
 
 #[test]
@@ -721,14 +728,10 @@ fn an_earlier_withdrawal_cannot_prove_a_later_attempt() {
 }
 
 #[test]
-fn rebuilding_a_dirty_ceiling_waits_for_a_claimed_withdrawal() {
-    use crate::liquidation::supply_reservations::SupplyPositionKey;
-    let (file, wal) = journal();
-    let key = SupplyPositionKey {
-        profile: pool(),
-        pool: pool(),
-    };
-    wal.initialize_supply_ceiling(key, &100u8.into()).unwrap();
+fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
+    let (_file, wal) = journal();
+    let key = key(pool());
+    let before = wal.position_checkpoint(key).unwrap();
     let mut op = save_new(
         &wal,
         SupplyRequest {
@@ -744,17 +747,39 @@ fn rebuilding_a_dirty_ceiling_waits_for_a_claimed_withdrawal() {
         after_index: 42,
     };
     op.withdrawal_claim = Some((key.profile, 40u8.into()));
-    wal.save_supply_operation(&op).unwrap();
-    diesel::SqliteConnection::establish(file.path().to_str().unwrap())
-        .unwrap()
-        .batch_execute("UPDATE liquidation_supply_positions SET needs_reconciliation = 1")
-        .unwrap();
-    assert!(wal.initialize_supply_ceiling(key, &100u8.into()).is_err());
+    let first = ic_agent::RequestId::new(&[3; 32]);
+    op.withdrawal_ingress = Some(first);
+    wal.save_withdrawal(&op, &before).unwrap();
+    assert_eq!(free_shares(&wal, pool()).unwrap(), 160u8);
+    let stale = wal.position_checkpoint(key).unwrap();
     op.phase = SupplyPhase::AwaitingPayout {
         amount: 40u8.into(),
         outflow_id: "paid".into(),
         after_index: 42,
     };
     wal.save_supply_operation(&op).unwrap();
-    wal.initialize_supply_ceiling(key, &60u8.into()).unwrap();
+    assert_ne!(wal.position_checkpoint(key).unwrap(), stale);
+    assert_eq!(free_shares(&wal, pool()).unwrap(), 200u8);
+    let mut next = save_new(
+        &wal,
+        SupplyRequest {
+            action: SupplyAction::Withdraw,
+            ..request()
+        },
+    );
+    next.phase = SupplyPhase::Withdrawing {
+        profile: key.profile,
+        shares_before: 100u8.into(),
+        amount: 80u8.into(),
+        expiry: 1_000,
+        after_index: 43,
+    };
+    next.withdrawal_claim = Some((key.profile, 80u8.into()));
+    next.withdrawal_ingress = Some(ic_agent::RequestId::new(&[4; 32]));
+    assert!(wal.save_withdrawal(&next, &stale).is_err());
+    assert!(wal.unique_withdrawal(&first, key, op.owner, 999).unwrap());
+    assert!(matches!(
+        wal.supply_operation(&next.request.id).unwrap().unwrap().phase,
+        SupplyPhase::Queued
+    ));
 }

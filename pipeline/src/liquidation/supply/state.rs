@@ -158,7 +158,7 @@ pub struct SupplyOperation {
     #[serde(default)]
     pub(crate) withdrawal_claim: Option<(Principal, Nat)>,
     #[serde(default)]
-    pub(crate) deposit_credit: Option<(Principal, u64, Nat)>,
+    pub(crate) deposit_profile: Option<Principal>,
     #[serde(default)]
     pub(crate) transfer_ingress: Option<ic_agent::RequestId>,
     #[serde(skip)]
@@ -190,7 +190,7 @@ impl SupplyOperation {
             withdrawal_payout: None,
             withdrawal_ingress: None,
             withdrawal_claim: None,
-            deposit_credit: None,
+            deposit_profile: None,
             transfer_ingress: None,
             main_funds: None,
             credit_event_cursor: None,

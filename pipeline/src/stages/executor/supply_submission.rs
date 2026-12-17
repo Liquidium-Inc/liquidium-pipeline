@@ -18,7 +18,6 @@ use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
     liquidation::{
         share_position_adapter::{ledger_of, read_share_position},
-        supply_lock,
         supply_reservations::{SupplyPositionKey, SupplyReservationError},
     },
     persistance::{LiquidationIntentConflict, LiquidationIntentStore, supply_reservations::SupplyJournalBlock},
@@ -166,21 +165,12 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
         };
         let ledger = ledger_of(&request.debt_asset).map_err(SupplySubmissionError::Position)?;
         let intent_id = uuid::Uuid::new_v4().to_string();
-        let reconcile = self
+        let before = self
             .intents
-            .supply_ceiling_needs_reconciliation(key)
+            .supply_checkpoint(key)
             .await
             .map_err(|error| supply_intake_error(&intent_id, error))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let guard = if reconcile {
-            Some(
-                tokio::time::timeout_at(deadline, supply_lock::acquire(key.pool))
-                    .await
-                    .map_err(|_| SupplySubmissionError::Position("pool lock timed out".into()))?,
-            )
-        } else {
-            None
-        };
         let position = tokio::time::timeout_at(
             deadline,
             read_share_position(
@@ -195,21 +185,14 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
         .await
         .map_err(|_| SupplySubmissionError::Position("position read timed out".into()))?
         .map_err(SupplySubmissionError::Position)?;
-        if reconcile {
-            self.intents
-                .reconcile_supply_ceiling(key, &position)
-                .await
-                .map_err(|error| supply_intake_error(&intent_id, error))?;
-        }
         self.intents
-            .create_reserved_supply_submitting(&intent_id, request, &update, &position)
+            .create_reserved_supply_submitting(&intent_id, request, &update, &position, &before)
             .await
             .map_err(|error| supply_intake_error(&intent_id, error))?;
         let mut interrupted = CancelledSupplySubmission {
             store: self.intents.clone(),
             intent_id: Some(intent_id.clone()),
         };
-        drop(guard);
         let result = self
             .send_supply_ingress(intent_id, request, authorization, update)
             .await;

@@ -131,25 +131,24 @@ impl Journal {
         }
     }
 
-    fn seeded() -> Self {
-        let journal = Self::new();
-        journal
-            .store
-            .initialize_supply_ceiling(journal.key, &100u8.into())
-            .unwrap();
-        journal
-    }
-
     fn reopen(&self) -> SqliteWalStore {
         SqliteWalStore::new(self.file.path().to_str().unwrap()).unwrap()
     }
 
     fn claim(&self, id: &str, request: &ExecutorRequest, observed: u8) -> anyhow::Result<()> {
+        let SelectedFunding::Supply { profile } = request.funding else {
+            panic!("expected supply funding");
+        };
+        let key = SupplyPositionKey {
+            profile,
+            pool: request.liquidation.debt_pool_id,
+        };
         self.store.create_supply_submitting_with_reservation(
             id,
             request,
             &signed_update(request),
             &observation(observed),
+            &self.store.position_checkpoint(key)?,
         )
     }
 
@@ -160,7 +159,7 @@ impl Journal {
 
 #[test]
 fn an_unresolved_manual_withdrawal_leaves_the_remaining_shares_for_liquidation() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let mut withdrawal = journal
         .store
         .insert_supply_operation(
@@ -176,6 +175,7 @@ fn an_unresolved_manual_withdrawal_leaves_the_remaining_shares_for_liquidation()
         )
         .unwrap();
     withdrawal.withdrawal_claim = Some((journal.key.profile, 30u8.into()));
+    withdrawal.withdrawal_ingress = Some(ic_agent::RequestId::new(&[1; 32]));
     withdrawal.phase = SupplyPhase::Withdrawing {
         profile: journal.key.profile,
         shares_before: 100u8.into(),
@@ -183,7 +183,8 @@ fn an_unresolved_manual_withdrawal_leaves_the_remaining_shares_for_liquidation()
         expiry: 100,
         after_index: 41,
     };
-    journal.store.save_supply_operation(&withdrawal).unwrap();
+    let before = journal.store.position_checkpoint(journal.key).unwrap();
+    journal.store.save_withdrawal(&withdrawal, &before).unwrap();
 
     let error = journal.offer("too-large", 5, 71).unwrap_err();
     assert_eq!(
@@ -194,12 +195,15 @@ fn an_unresolved_manual_withdrawal_leaves_the_remaining_shares_for_liquidation()
         })
     );
     journal.offer("fits", 6, 70).unwrap();
+    let extra = supply_request(journal.key, 7, 1u8);
+    assert!(journal.claim("short", &extra, 80).is_err());
+    journal.claim("direct-deposit", &extra, 101).unwrap();
 }
 
 #[test]
 fn concurrent_connections_admit_only_claims_that_fit() {
     for (offers, expected_accepted) in [([50u8, 50], 2), ([60, 60], 1)] {
-        let journal = Journal::seeded();
+        let journal = Journal::new();
         let other_store = journal.reopen();
         let barrier = Barrier::new(2);
         let results = thread::scope(|scope| {
@@ -212,12 +216,14 @@ fn concurrent_connections_admit_only_claims_that_fit() {
                     let request = supply_request(journal.key, 4 + index as u8, offer);
                     let update = signed_update(&request);
                     scope.spawn(move || {
+                        let before = store.position_checkpoint(journal.key).unwrap();
                         barrier.wait();
                         store.create_supply_submitting_with_reservation(
                             &format!("intent-{index}"),
                             &request,
                             &update,
                             &observation(100u8),
+                            &before,
                         )
                     })
                 })
@@ -246,12 +252,9 @@ fn concurrent_connections_admit_only_claims_that_fit() {
 
 #[tokio::test]
 async fn pool_and_profile_are_independent_but_the_same_borrower_and_debt_pool_conflict() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let other_pool = position_key(1, 7);
     let other_profile = position_key(8, 2);
-    for key in [other_pool, other_profile] {
-        journal.store.initialize_supply_ceiling(key, &100u8.into()).unwrap();
-    }
     journal.offer("full", 4, 100).unwrap();
     journal
         .claim("other-pool", &supply_request(other_pool, 4, 100u8), 100)
@@ -293,7 +296,7 @@ async fn pool_and_profile_are_independent_but_the_same_borrower_and_debt_pool_co
 
 #[tokio::test]
 async fn ingress_constraint_failure_rolls_back_both_intent_and_claim() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     journal.store.get_conn().unwrap().batch_execute(
         "CREATE TRIGGER refuse_ingress BEFORE INSERT ON liquidation_intents WHEN json_type(NEW.scope_json, '$.supply_ingress') = 'object' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
     ).unwrap();
@@ -311,12 +314,18 @@ async fn ingress_constraint_failure_rolls_back_both_intent_and_claim() {
 
 #[tokio::test]
 async fn timeout_preserves_the_claim_and_original_ingress_until_refusal() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let request = supply_request(journal.key, 4, 60u8);
     let update = signed_update(&request);
     journal
         .store
-        .create_supply_submitting_with_reservation("timeout", &request, &update, &observation(100u8))
+        .create_supply_submitting_with_reservation(
+            "timeout",
+            &request,
+            &update,
+            &observation(100u8),
+            &journal.store.position_checkpoint(journal.key).unwrap(),
+        )
         .unwrap();
     let store = journal.reopen();
     store
@@ -365,10 +374,11 @@ async fn timeout_preserves_the_claim_and_original_ingress_until_refusal() {
 
 #[tokio::test]
 async fn partial_burn_is_applied_once_even_when_collateral_is_pending() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let request = supply_request(journal.key, 4, 60u8);
     journal.claim("accepted", &request, 100).unwrap();
     journal.offer("still-open", 5, 30).unwrap();
+    let before = journal.store.position_checkpoint(journal.key).unwrap();
     let receipt = accepted(&request, 30, 30, TransferStatus::Pending);
     journal.store.mark_accepted("accepted", "42", &receipt).await.unwrap();
     assert!(journal.store.mark_accepted("accepted", "42", &receipt).await.is_err());
@@ -377,7 +387,22 @@ async fn partial_burn_is_applied_once_even_when_collateral_is_pending() {
         ResultStatus::WaitingCollateral
     );
 
-    let error = journal.offer("too-much", 6, 41).unwrap_err();
+    let offer = supply_request(journal.key, 6, 41u8);
+    let stale = journal
+        .store
+        .create_supply_submitting_with_reservation(
+            "stale",
+            &offer,
+            &signed_update(&offer),
+            &observation(100u8),
+            &before,
+        )
+        .unwrap_err();
+    assert_eq!(
+        stale.downcast_ref::<SupplyJournalBlock>(),
+        Some(&SupplyJournalBlock::PositionChanged { position: journal.key })
+    );
+    let error = journal.claim("too-much", &offer, 70).unwrap_err();
     assert_eq!(
         error.downcast_ref::<SupplyReservationError>(),
         Some(&SupplyReservationError::InsufficientShares {
@@ -385,12 +410,14 @@ async fn partial_burn_is_applied_once_even_when_collateral_is_pending() {
             available: 40u8.into(),
         })
     );
-    journal.offer("unused", 6, 40).unwrap();
+    journal
+        .claim("unused", &supply_request(journal.key, 6, 40u8), 70)
+        .unwrap();
 }
 
 #[tokio::test]
 async fn failed_handoff_rolls_back_the_burn_and_preserves_a_recovered_acceptance() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let request = supply_request(journal.key, 4, 60u8);
     journal.claim("accepted", &request, 100).unwrap();
     journal.store.get_conn().unwrap().batch_execute(
@@ -419,12 +446,14 @@ async fn failed_handoff_rolls_back_the_burn_and_preserves_a_recovered_acceptance
         .batch_execute("DROP TRIGGER refuse_execution")
         .unwrap();
     store.mark_accepted("accepted", "42", &receipt).await.unwrap();
-    journal.offer("remaining", 6, 20).unwrap();
+    journal
+        .claim("remaining", &supply_request(journal.key, 6, 20u8), 60)
+        .unwrap();
 }
 
 #[tokio::test]
-async fn burn_above_the_claim_is_recorded_and_fences_only_its_position() {
-    let journal = Journal::seeded();
+async fn burn_above_the_claim_uses_the_next_confirmed_balance() {
+    let journal = Journal::new();
     let request = supply_request(journal.key, 4, 60u8);
     journal.claim("accepted", &request, 100).unwrap();
     let receipt = accepted(&request, 60, 61, TransferStatus::Failed("payout failed".to_owned()));
@@ -433,41 +462,103 @@ async fn burn_above_the_claim_is_recorded_and_fences_only_its_position() {
         journal.store.get_result("42").await.unwrap().unwrap().status,
         ResultStatus::WaitingCollateral
     );
-    let error = journal.offer("follow-up", 5, 1).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<SupplyJournalBlock>(),
-        Some(&SupplyJournalBlock::UnreconciledDebit { position: journal.key })
+    assert!(
+        journal
+            .claim("too-big", &supply_request(journal.key, 5, 40u8), 39)
+            .is_err()
     );
+    journal
+        .claim("follow-up", &supply_request(journal.key, 5, 39u8), 39)
+        .unwrap();
 
     let other = position_key(1, 7);
-    journal.store.initialize_supply_ceiling(other, &100u8.into()).unwrap();
     journal.claim("other", &supply_request(other, 5, 100u8), 100).unwrap();
 }
 
 #[tokio::test]
-async fn pending_and_unattributed_share_credits_do_not_create_capacity() {
-    let journal = Journal::seeded();
+async fn accepted_collateral_reserves_only_its_receipt_bound_until_the_exact_credit_arrives() {
+    let journal = Journal::new();
+    let key = journal.key;
     let mut wallet = tests::request();
-    wallet.liquidation.collateral_pool_id = journal.key.pool;
-    wallet.liquidation.collateral_share_receiver = Some(journal.key.profile);
+    wallet.liquidation.collateral_pool_id = key.pool;
+    wallet.liquidation.collateral_share_receiver = Some(key.profile);
     journal.store.create_submitting("credit", &wallet).await.unwrap();
-    let debit = supply_request(journal.key, 4, 110u8);
-    assert!(journal.claim("blocked", &debit, 200).is_err());
-    journal.offer("free", 6, 40).unwrap();
+    let debit = supply_request(key, 4, 100u8);
+    let error = journal.claim("pending", &debit, 130).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SupplyJournalBlock>(),
+        Some(SupplyJournalBlock::PendingShareChange { .. })
+    ));
+    journal
+        .claim("other-pool", &supply_request(position_key(1, 7), 6, 40u8), 40)
+        .unwrap();
 
     let mut credit = tests::receipt(42).liquidation_result.unwrap();
-    credit.collateral_share_receiver = Some(journal.key.profile);
+    credit.collateral_share_receiver = Some(key.profile);
     credit.amounts.collateral_received = 0u8.into();
-    credit.amounts.collateral_received_as_shares_native = Some(100u8.into());
+    credit.amounts.collateral_received_as_shares_native = Some(30u8.into());
     let receipt = ExecutionReceipt::from_result(wallet, credit);
     journal.store.mark_accepted("credit", "42", &receipt).await.unwrap();
-    assert!(journal.claim("still-blocked", &debit, 200).is_err());
-    journal.offer("remaining", 7, 60).unwrap();
+
+    let store = journal.reopen();
+    let free = |shares: u8| {
+        let quote = store.funding_position_snapshot(key, observation(shares)).unwrap();
+        let withdrawal = store.withdrawal_capacity(key, &observation(shares)).unwrap();
+        assert_eq!(withdrawal.available_shares(), &quote.shares);
+        quote.shares
+    };
+    assert_eq!(free(130), 100u8);
+    assert_eq!(free(131), 101u8);
+    assert_eq!(free(110), 80u8);
+    assert_eq!(free(29), 0u8);
+    assert!(journal.claim("too-large", &supply_request(key, 5, 101u8), 130).is_err());
+    journal.claim("free", &debit, 130).unwrap();
+    assert_eq!(free(130), 0u8);
+    journal
+        .claim("other-profile", &supply_request(position_key(7, 2), 7, 60u8), 60)
+        .unwrap();
+
+    let mut row = store.get_result("42").await.unwrap().unwrap();
+    let mut meta = crate::wal::decode_receipt_wrapper(&row).unwrap().unwrap();
+    let holding = meta.share_holding.as_mut().unwrap();
+    assert_eq!(holding.earmarked_shares, None);
+    holding.earmarked_shares = Some(25u8.into());
+    crate::wal::encode_meta(&mut row, &meta).unwrap();
+    store.upsert_result(row.clone()).await.unwrap();
+    assert_eq!(free(130), 5u8);
+
+    let holding = meta.share_holding.as_mut().unwrap();
+    holding.withdrawal_bound = Some(25u8.into());
+    holding.accept_debit(&30u8.into());
+    crate::wal::encode_meta(&mut row, &meta).unwrap();
+    store.upsert_result(row).await.unwrap();
+    assert_eq!(free(105), 5u8);
+}
+
+#[tokio::test]
+async fn a_conflicting_share_receipt_cannot_free_the_rest_of_the_position() {
+    let journal = Journal::new();
+    let key = journal.key;
+    let mut wallet = tests::request();
+    wallet.liquidation.collateral_pool_id = key.pool;
+    wallet.liquidation.collateral_share_receiver = Some(principal(9));
+    journal.store.create_submitting("credit", &wallet).await.unwrap();
+    let mut credit = tests::receipt(42).liquidation_result.unwrap();
+    credit.collateral_share_receiver = Some(key.profile);
+    credit.amounts.collateral_received = 0u8.into();
+    credit.amounts.collateral_received_as_shares_native = Some(30u8.into());
+    let receipt = ExecutionReceipt::from_result(wallet, credit);
+    journal.store.mark_accepted("credit", "42", &receipt).await.unwrap();
+    let error = journal.claim("blocked", &supply_request(key, 4, 1u8), 130).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SupplyJournalBlock>(),
+        Some(&SupplyJournalBlock::UnattributedCollateral { position: key })
+    );
 }
 
 #[tokio::test]
 async fn unreadable_holding_does_not_block_an_unrelated_pool() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let other_pool = position_key(1, 7).pool;
     let mut wallet = tests::request();
     wallet.liquidation.collateral_pool_id = other_pool;
@@ -502,21 +593,11 @@ async fn unreadable_holding_does_not_block_an_unrelated_pool() {
 }
 
 #[tokio::test]
-async fn requires_a_reconciled_ceiling_and_preserves_large_claims_as_integers() {
+async fn preserves_large_claims_as_integers_without_seeding_a_balance() {
     let journal = Journal::new();
     let request = supply_request(journal.key, 4, 1u8);
-    let error = journal.claim("too-early", &request, 100).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<SupplyJournalBlock>(),
-        Some(&SupplyJournalBlock::Uninitialized { position: journal.key })
-    );
-
     let large: Nat = Nat::from(u128::MAX) + 1u8;
-    journal.store.initialize_supply_ceiling(journal.key, &large).unwrap();
-    journal
-        .store
-        .initialize_supply_ceiling(journal.key, &(large.clone() + 1u8))
-        .unwrap();
+    let before = journal.store.position_checkpoint(journal.key).unwrap();
     let larger = supply_request(journal.key, 5, large.clone());
     journal
         .store
@@ -524,7 +605,8 @@ async fn requires_a_reconciled_ceiling_and_preserves_large_claims_as_integers() 
             "large",
             &larger,
             &signed_update(&larger),
-            &observation(large.clone() + 1u8),
+            &observation(large.clone()),
+            &before,
         )
         .unwrap();
     let error = journal
@@ -533,7 +615,8 @@ async fn requires_a_reconciled_ceiling_and_preserves_large_claims_as_integers() 
             "extra",
             &request,
             &signed_update(&request),
-            &observation(large + 1u8),
+            &observation(large),
+            &before,
         )
         .unwrap_err();
     assert_eq!(
@@ -547,12 +630,18 @@ async fn requires_a_reconciled_ceiling_and_preserves_large_claims_as_integers() 
 
 #[tokio::test]
 async fn rejects_an_ingress_signed_for_a_different_amount() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let request = supply_request(journal.key, 4, 25u8);
     let update = signed_update(&supply_request(journal.key, 4, 75u8));
     let error = journal
         .store
-        .create_supply_submitting_with_reservation("mismatch", &request, &update, &observation(100u8))
+        .create_supply_submitting_with_reservation(
+            "mismatch",
+            &request,
+            &update,
+            &observation(100u8),
+            &journal.store.position_checkpoint(journal.key).unwrap(),
+        )
         .unwrap_err();
     assert_eq!(
         error.downcast_ref::<SupplyJournalBlock>(),
@@ -563,7 +652,7 @@ async fn rejects_an_ingress_signed_for_a_different_amount() {
 
 #[tokio::test]
 async fn stale_submitting_ingress_is_visible_without_restarting() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let request = supply_request(journal.key, 4, 10u8);
     journal.claim("stale", &request, 200).unwrap();
     assert!(journal.store.list_ambiguous_supply().await.unwrap().is_empty());
@@ -584,7 +673,7 @@ async fn stale_submitting_ingress_is_visible_without_restarting() {
 async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refill() {
     use crate::liquidation::share_position_adapter::ledger_of;
 
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let mut supply = supply_request(journal.key, 4, 10u8);
     supply.swap_args = None;
     supply.collateral_asset = supply.debt_asset.clone();
@@ -626,8 +715,8 @@ fn read_only_quotes_use_chain_shares_only_when_the_reservation_schema_is_absent(
     let mut conn = journal.store.get_conn().unwrap();
     let reader = SqliteWalStore::new_read_only_with_busy_timeout(journal.file.path().to_str().unwrap(), 500).unwrap();
     let quote = || reader.funding_position_snapshot(journal.key, observation(37u8));
-    conn.batch_execute("DROP TABLE liquidation_supply_positions").unwrap();
-    assert!(quote().is_err());
+    journal.offer("claim", 4, 10).unwrap();
+    assert_eq!(quote().unwrap().shares, Nat::from(27u8));
     conn.batch_execute("ALTER TABLE liquidation_intents RENAME TO test_saved_intents")
         .unwrap();
     assert_eq!(quote().unwrap().shares, Nat::from(37u8));
@@ -641,7 +730,7 @@ fn read_only_quotes_use_chain_shares_only_when_the_reservation_schema_is_absent(
 
 #[tokio::test]
 async fn operator_absence_cannot_release_an_intent_with_a_saved_acceptance() {
-    let journal = Journal::seeded();
+    let journal = Journal::new();
     let request = supply_request(journal.key, 4, 10u8);
     journal.claim("recorded", &request, 200).unwrap();
     journal
@@ -670,4 +759,68 @@ async fn operator_absence_cannot_release_an_intent_with_a_saved_acceptance() {
     let saved = journal.store.get_intent("recorded").await.unwrap().unwrap();
     assert_eq!(saved.status, LiquidationIntentStatus::Ambiguous);
     assert_eq!(saved.liquidation_id.as_deref(), Some("42"));
+}
+
+#[test]
+fn an_external_withdrawal_cannot_make_an_unresolved_claim_spendable() {
+    let journal = Journal::new();
+    journal.offer("pending", 4, 40).unwrap();
+    let key = journal.key;
+    let store = journal.reopen();
+    let quote = |shares: u8| store.funding_position_snapshot(key, observation(shares)).unwrap().shares;
+    assert_eq!(quote(100), 60u8);
+    assert_eq!(quote(60), 20u8);
+    assert_eq!(quote(39), 0u8);
+    assert_eq!(quote(61), 21u8);
+    assert!(journal.claim("oversized", &supply_request(key, 5, 21u8), 60).is_err());
+    journal.claim("fits", &supply_request(key, 5, 20u8), 60).unwrap();
+    assert_eq!(quote(60), 0u8);
+}
+
+#[test]
+fn manual_withdrawal_rechecks_concurrent_claims_before_saving() {
+    let journal = Journal::new();
+    let key = journal.key;
+    let before = journal.store.position_checkpoint(key).unwrap();
+    let mut operation = journal
+        .store
+        .insert_supply_operation(
+            SupplyRequest {
+                id: "withdraw-all".into(),
+                pool: key.pool,
+                action: SupplyAction::Withdraw,
+                amount: "all".into(),
+            },
+            principal(7),
+            principal(9),
+            "http://localhost:8000".into(),
+        )
+        .unwrap();
+    operation.withdrawal_claim = Some((key.profile, 100u8.into()));
+    operation.withdrawal_ingress = Some(ic_agent::RequestId::new(&[8; 32]));
+    operation.phase = SupplyPhase::Withdrawing {
+        profile: key.profile,
+        shares_before: 100u8.into(),
+        amount: 100u8.into(),
+        expiry: 100,
+        after_index: 41,
+    };
+    journal.offer("new-claim", 4, 20).unwrap();
+    let error = journal.store.save_withdrawal(&operation, &before).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SupplyJournalBlock>(),
+        Some(&SupplyJournalBlock::InvalidWithdrawalClaim { position: key })
+    );
+    assert!(matches!(
+        journal.store.supply_operation("withdraw-all").unwrap().unwrap().phase,
+        SupplyPhase::Queued
+    ));
+    assert_eq!(
+        journal
+            .store
+            .withdrawal_capacity(key, &observation(100u8))
+            .unwrap()
+            .available_shares(),
+        &80u8
+    );
 }

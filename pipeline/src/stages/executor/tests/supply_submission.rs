@@ -231,7 +231,7 @@ async fn persists_the_exact_ingress_before_sending_and_keeps_repayment_when_payo
 }
 
 #[tokio::test]
-async fn held_collateral_in_the_debt_pool_blocks_supply_funding() {
+async fn free_supply_reaches_lending_before_the_collateral_event_arrives() {
     let request = supply_request();
     let db = tempfile::NamedTempFile::new().unwrap();
     let store = Arc::new(SqliteWalStore::new(db.path().to_str().unwrap()).unwrap());
@@ -249,9 +249,23 @@ async fn held_collateral_in_the_debt_pool_blocks_supply_funding() {
         .mark_accepted("credit", "42", &ExecutionReceipt::from_result(wallet, result))
         .await
         .unwrap();
-    let (agent, caller) = preflight_agent();
-    let receipts = executor(agent, caller, store).process(&vec![request]).await.unwrap();
-    assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
+    let (mut agent, caller) = preflight_agent();
+    let mut accepted = reply(TransferStatus::Success);
+    accepted.liquidation.id = 43;
+    let response = Encode!(&Ok::<_, SupplyRefusal>(accepted)).unwrap();
+    agent
+        .expect_call_signed_update()
+        .once()
+        .return_once(move |_| Ok(response));
+    let receipts = executor(agent, caller, store.clone())
+        .process(&vec![request])
+        .await
+        .unwrap();
+    assert_eq!(receipts[0].liquidation_result.as_ref().unwrap().id, 43);
+    assert_eq!(
+        store.get_result("42").await.unwrap().unwrap().status,
+        ResultStatus::HeldAsShares
+    );
 }
 
 #[tokio::test]
@@ -259,13 +273,17 @@ async fn a_failed_intent_write_prevents_any_signed_update() {
     let (agent, caller) = preflight_agent();
     let mut store = MockLiquidationIntentStore::new();
     store
-        .expect_supply_ceiling_needs_reconciliation()
+        .expect_supply_checkpoint()
         .once()
-        .returning(|_| Ok(false));
+        .returning(|key| Ok(crate::persistance::supply_reservations::SupplyCheckpoint {
+            key,
+            settled: 0,
+            held: 0u8.into(),
+        }));
     store
         .expect_create_reserved_supply_submitting()
         .once()
-        .returning(|_, _, _, _| Err(anyhow::anyhow!("disk full")));
+        .returning(|_, _, _, _, _| Err(anyhow::anyhow!("disk full")));
     let executor = executor(agent, caller, Arc::new(store));
     let result = executor.reserve_and_submit_supply(&supply_request()).await;
     assert!(matches!(result, Err(SupplySubmissionError::SaveIntent { .. })));

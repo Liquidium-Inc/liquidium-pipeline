@@ -1,15 +1,8 @@
 use candid::{Nat, Principal};
 use liquidium_pipeline_core::ray_math::RAY;
 
-use super::super::{ShareClaim, SupplyCapacity, SupplyPositionKey, SupplyReservationError};
+use super::super::{SupplyCapacity, SupplyReservationError};
 use crate::liquidation::share_position_adapter::SharePosition;
-
-fn key(profile: u8, pool: u8) -> SupplyPositionKey {
-    SupplyPositionKey {
-        profile: Principal::self_authenticating([profile]),
-        pool: Principal::self_authenticating([pool]),
-    }
-}
 
 fn position(shares: impl Into<Nat>, lending_index: Option<u128>) -> SharePosition {
     SharePosition {
@@ -20,9 +13,8 @@ fn position(shares: impl Into<Nat>, lending_index: Option<u128>) -> SharePositio
     }
 }
 
-fn capacity(shares: u32, ceiling: u32, index: Option<u128>, claims: &[ShareClaim]) -> SupplyCapacity {
-    SupplyCapacity::from_position(key(1, 2), &position(shares, index), &Nat::from(ceiling), claims)
-        .expect("valid capacity")
+fn capacity(shares: u32, reserved: u32, index: Option<u128>) -> SupplyCapacity {
+    SupplyCapacity::from_position(&position(shares, index), &Nat::from(reserved))
 }
 
 fn offer(capacity: &SupplyCapacity, amount: u32) -> Result<Nat, SupplyReservationError> {
@@ -31,7 +23,7 @@ fn offer(capacity: &SupplyCapacity, amount: u32) -> Result<Nat, SupplyReservatio
 
 #[test]
 fn reserves_the_full_offer_with_lending_ceiling_rounding() {
-    let capacity = capacity(3, 3, Some(3 * RAY), &[]);
+    let capacity = capacity(3, 0, Some(3 * RAY));
 
     assert_eq!(offer(&capacity, 1), Ok(Nat::from(1u8)));
     assert_eq!(offer(&capacity, 6), Ok(Nat::from(2u8)));
@@ -48,8 +40,8 @@ fn reserves_the_full_offer_with_lending_ceiling_rounding() {
 
 #[test]
 fn distinguishes_missing_and_zero_index() {
-    let zero_index = capacity(10, 10, Some(0), &[]);
-    let missing_index = capacity(10, 10, None, &[]);
+    let zero_index = capacity(10, 0, Some(0));
+    let missing_index = capacity(10, 0, None);
 
     assert_eq!(offer(&zero_index, 7), Ok(Nat::from(7u8)));
     assert_eq!(
@@ -62,99 +54,16 @@ fn distinguishes_missing_and_zero_index() {
 #[test]
 fn rounds_offers_larger_than_u128_without_narrowing() {
     let large = Nat::from(u128::MAX) + 1u8;
-    let capacity = SupplyCapacity::from_position(key(1, 2), &position(large.clone(), Some(2 * RAY)), &large, &[])
-        .expect("valid capacity");
+    let capacity = SupplyCapacity::from_position(&position(large.clone(), Some(2 * RAY)), &0u8.into());
 
     assert_eq!(capacity.shares_for_offer(&(large.clone() + 1u8)), Ok(large / 2u8 + 1u8));
 }
 
 #[test]
-fn deducts_each_active_funding_claim_once() {
-    let position = key(1, 2);
-    let claims = [
-        ShareClaim {
-            position,
-            shares: 30u8.into(),
-        },
-        ShareClaim {
-            position,
-            shares: 20u8.into(),
-        },
-        ShareClaim {
-            position,
-            shares: 5u8.into(),
-        },
-    ];
-    let capacity = capacity(100, 100, Some(RAY), &claims);
-
-    assert_eq!(offer(&capacity, 45), Ok(Nat::from(45u8)));
-    assert_eq!(
-        offer(&capacity, 46),
-        Err(SupplyReservationError::InsufficientShares {
-            required: 46u8.into(),
-            available: 45u8.into()
-        })
-    );
-}
-
-#[test]
-fn isolates_other_profiles_and_pools() {
-    let claims = [
-        ShareClaim {
-            position: key(4, 2),
-            shares: 100u8.into(),
-        },
-        ShareClaim {
-            position: key(1, 5),
-            shares: 100u8.into(),
-        },
-    ];
-    let capacity = capacity(15, 15, Some(RAY), &claims);
-
-    assert_eq!(offer(&capacity, 15), Ok(Nat::from(15u8)));
-}
-
-#[test]
-fn stale_position_read_cannot_restore_shares_after_a_partial_burn() {
-    let position = key(1, 2);
-    let remaining_claims = [
-        ShareClaim {
-            position,
-            shares: 30u8.into(),
-        },
-        ShareClaim {
-            position,
-            shares: 20u8.into(),
-        },
-    ];
-    let capacity = capacity(100, 70, Some(RAY), &remaining_claims);
-
-    assert_eq!(offer(&capacity, 20), Ok(Nat::from(20u8)));
-    assert_eq!(
-        offer(&capacity, 21),
-        Err(SupplyReservationError::InsufficientShares {
-            required: 21u8.into(),
-            available: 20u8.into()
-        })
-    );
-}
-
-#[test]
-fn an_observation_that_already_reflects_a_claim_does_not_subtract_it_twice() {
-    let claims = [ShareClaim {
-        position: key(1, 2),
-        shares: 20u8.into(),
-    }];
-    let capacity = capacity(80, 100, Some(RAY), &claims);
-    assert_eq!(offer(&capacity, 80), Ok(Nat::from(80u8)));
-    assert!(offer(&capacity, 81).is_err());
-
-    let overcommitted = SupplyCapacity::from_position(key(1, 2), &position(100u32, Some(RAY)), &19u8.into(), &claims);
-    assert_eq!(
-        overcommitted.err(),
-        Some(SupplyReservationError::SharesOvercommitted {
-            committed: 20u8.into(),
-            balance: 19u8.into()
-        })
-    );
+fn outside_changes_never_release_a_pending_claim() {
+    for (observed, free) in [(100, 60), (60, 20), (40, 0), (19, 0), (101, 61)] {
+        let funds = capacity(observed, 40, Some(RAY));
+        assert_eq!(funds.available_shares(), &Nat::from(free));
+        assert!(offer(&funds, free + 1).is_err());
+    }
 }

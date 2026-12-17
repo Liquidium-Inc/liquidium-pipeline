@@ -110,7 +110,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             .payouts
             .as_ref()
             .map(|service| {
-                service.sign_withdrawal(
+                service.sign_holding_withdrawal(
                     entry.holding.profile,
                     entry.holding.pool,
                     amount.clone(),

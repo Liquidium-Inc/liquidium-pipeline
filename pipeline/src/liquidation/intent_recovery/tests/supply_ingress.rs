@@ -262,8 +262,8 @@ async fn expired_supply_needs_an_unchanged_balance_and_no_masking_credit() {
             shares: shares.clone(),
             lending_index: Some(Nat::from(liquidium_pipeline_core::ray_math::RAY)),
         };
-        db.initialize_supply_ceiling(key, &shares).unwrap();
-        db.create_reserved_supply_submitting("expired", &req, &update, &position)
+        let before = db.position_checkpoint(key).unwrap();
+        db.create_reserved_supply_submitting("expired", &req, &update, &position, &before)
             .await
             .unwrap();
         db.mark_ambiguous("expired", "timeout", None).await.unwrap();

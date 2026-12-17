@@ -62,7 +62,7 @@ impl SqliteWalStore {
              (SELECT COUNT(*) FROM withdrawal_attempts WHERE pool = ?1 AND profile = ?2) +
              (SELECT COALESCE(SUM(2 - active), 0) FROM supply_operations WHERE pool = ?1
               AND COALESCE(json_extract(state_json,'$.withdrawal_claim[0]'),
-                           json_extract(state_json,'$.deposit_credit[0]')) = ?2) +
+                           json_extract(state_json,'$.deposit_profile')) = ?2) +
              (SELECT COALESCE(SUM(1 + (status IN (?3, ?4))), 0) FROM liquidation_intents
               WHERE (json_extract(scope_json,'$.debt_pool') = ?1
                      AND json_extract(scope_json,'$.funding.Supply.profile') = ?2
@@ -429,9 +429,10 @@ impl SqliteWalStore {
         request: &ExecutorRequest,
         update: &SignedUpdate,
         position: &SharePosition,
+        before: &supply_reservations::SupplyCheckpoint,
     ) -> Result<()> {
         let key = supply_reservations::validate_request(request, update)?;
-        self.save_supply_submitting(intent_id, request, update, Some((key, position)))
+        self.save_supply_submitting(intent_id, request, update, Some((key, position, before)))
     }
 
     fn save_supply_submitting(
@@ -439,20 +440,25 @@ impl SqliteWalStore {
         intent_id: &str,
         request: &ExecutorRequest,
         update: &SignedUpdate,
-        reservation: Option<(SupplyPositionKey, &SharePosition)>,
+        reservation: Option<(
+            SupplyPositionKey,
+            &SharePosition,
+            &supply_reservations::SupplyCheckpoint,
+        )>,
     ) -> Result<()> {
         self.ensure_writable()?;
         let mut conn = self.get_conn()?;
         conn.immediate_transaction(|conn| {
-            let open = check_intent_conflicts(conn, request, reservation.map(|(key, _)| key))?;
+            let open = check_intent_conflicts(conn, request, reservation.map(|(key, ..)| key))?;
             let reservation = match reservation {
-                Some((key, position)) => {
+                Some((key, position, before)) => {
                     let claim = supply_reservations::claim_for_offer(
                         conn,
                         &open,
                         key,
                         position,
                         &request.liquidation.debt_amount,
+                        before,
                     )?;
                     Some((claim, position))
                 }
@@ -473,13 +479,8 @@ impl LiquidationIntentStore for SqliteWalStore {
         })
     }
 
-    async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool> {
-        let mut conn = self.get_conn()?;
-        supply_reservations::needs_reconciliation(&mut conn, key)
-    }
-
-    async fn reconcile_supply_ceiling(&self, key: SupplyPositionKey, position: &SharePosition) -> Result<()> {
-        self.save_reconciled_supply_ceiling(key, &position.shares, true)
+    async fn supply_checkpoint(&self, key: SupplyPositionKey) -> Result<supply_reservations::SupplyCheckpoint> {
+        self.position_checkpoint(key)
     }
 
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()> {
@@ -517,8 +518,9 @@ impl LiquidationIntentStore for SqliteWalStore {
         request: &ExecutorRequest,
         update: &SignedUpdate,
         position: &SharePosition,
+        before: &supply_reservations::SupplyCheckpoint,
     ) -> Result<()> {
-        self.create_supply_submitting_with_reservation(intent_id, request, update, position)
+        self.create_supply_submitting_with_reservation(intent_id, request, update, position, before)
     }
 
     async fn wallet_ingress(&self, id: &str) -> Result<Option<SignedUpdate>> {
@@ -609,7 +611,7 @@ impl LiquidationIntentStore for SqliteWalStore {
             if updated != 1 {
                 anyhow::bail!("intent {intent_id} is missing or already closed");
             }
-            supply_reservations::apply_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
+            supply_reservations::validate_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
             diesel::sql_query(
                 "INSERT INTO liquidation_results (liq_id, status, created_at, updated_at, meta_json, last_error) \
                  SELECT ?, ?, created_at, ?, ?, ? FROM liquidation_intents WHERE intent_id = ?",
@@ -848,7 +850,6 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
          ON liquidation_intents(json_extract(scope_json, '$.supply_ingress.request_id'))
          WHERE json_type(scope_json, '$.supply_ingress') = 'object';",
     )?;
-    supply_reservations::initialize_schema(conn)?;
     Ok(())
 }
 

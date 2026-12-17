@@ -37,7 +37,6 @@ pub(super) struct ShareCredit {
 }
 
 struct DepositCredit {
-    amount: Option<candid::Nat>,
     pool: Principal,
     profile: Principal,
     sweep: String,
@@ -112,10 +111,6 @@ fn decode_deposit_credit(event: &IDLValue) -> Option<DepositCredit> {
         return None;
     };
     Some(DepositCredit {
-        amount: match field(details, "amount") {
-            Some(IDLValue::Nat(amount)) => Some(amount.clone()),
-            _ => None,
-        },
         pool: *pool,
         profile: *profile,
         sweep: sweep.clone(),
@@ -236,16 +231,7 @@ impl SupplyOperations {
                 .await?;
             for event in &events {
                 if event.confirms_deposit(pool, profile, &sweep) {
-                    use crate::liquidation::share_position_adapter::SharePositions;
-                    let amount = event
-                        .deposit_credit
-                        .as_ref()
-                        .and_then(|credit| credit.amount.clone())
-                        .ok_or("deposit event has no credited amount")?;
-                    let position = self.positions.confirmed_position(profile, pool, *ledger).await?;
-                    let index = position.normalized_lending_index().ok_or("missing lending index")?;
-                    let shares = amount * liquidium_pipeline_core::ray_math::RAY / index;
-                    operation.deposit_credit = Some((profile, operation.deposit_sweep.unwrap(), shares));
+                    operation.deposit_profile = Some(profile);
                     return Ok(true);
                 }
                 cursor = event.id.checked_add(1).ok_or("Lending event id overflow")?;

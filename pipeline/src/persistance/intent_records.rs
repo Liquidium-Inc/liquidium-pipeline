@@ -66,9 +66,8 @@ pub struct LiquidationIntentRecord {
 pub trait LiquidationIntentStore: Send + Sync + 'static {
     /// Checks allowance fees when a live Main balance is unavailable.
     async fn main_approval_allowed(&self, ledger: candid::Principal) -> Result<bool>;
-    async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool>;
-    /// Saves a consensus-backed position balance while the pool lock excludes new mutations.
-    async fn reconcile_supply_ceiling(&self, key: SupplyPositionKey, position: &SharePosition) -> Result<()>;
+    /// Captures settled debits and collateral before reading Lending.
+    async fn supply_checkpoint(&self, key: SupplyPositionKey) -> Result<super::supply_reservations::SupplyCheckpoint>;
 
     /// Saves a wallet intent unless it would replace an unresolved supply liquidation.
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()>;
@@ -86,6 +85,7 @@ pub trait LiquidationIntentStore: Send + Sync + 'static {
         request: &ExecutorRequest,
         update: &SignedUpdate,
         position: &SharePosition,
+        before: &super::supply_reservations::SupplyCheckpoint,
     ) -> Result<()>;
     /// Reads the original signed request and ingress request ID for reconciliation.
     async fn wallet_ingress(&self, id: &str) -> Result<Option<SignedUpdate>>;

@@ -2,7 +2,7 @@
 use super::prepare::{PreparationError, requested_amount};
 use super::{SupplyError, SupplyOperation, SupplyOperations, SupplyPhase};
 use crate::liquidation::share_position_adapter::{
-    PayoutQuery, SharePosition, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure,
+    PayoutQuery, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure, ledger_of,
 };
 use crate::utils::now_ts;
 use candid::{Nat, Principal};
@@ -20,10 +20,12 @@ impl SupplyOperations {
         operation: &mut SupplyOperation,
         token: ChainToken,
         profile: Principal,
-        position: SharePosition,
     ) -> Result<(), PreparationError> {
         let pool = operation.request.pool;
         let key = crate::liquidation::supply_reservations::SupplyPositionKey { profile, pool };
+        let ledger = ledger_of(&token)?;
+        let before = self.wal.position_checkpoint(key).map_err(|e| e.to_string())?;
+        let position = self.positions.confirmed_position(profile, pool, ledger).await?;
         let capacity = self
             .wal
             .withdrawal_capacity(key, &position)
@@ -59,7 +61,7 @@ impl SupplyOperations {
             after_index,
         };
         // Keeps the original request queued if another claim used the available shares.
-        self.wal.save_supply_operation(&pending).map_err(|e| e.to_string())?;
+        self.wal.save_withdrawal(&pending, &before).map_err(|e| e.to_string())?;
         *operation = pending;
         Self::apply_withdrawal(operation, after_index, self.send_withdrawal(&update).await);
         Ok(())
