@@ -552,7 +552,7 @@ async fn a_native_eth_return_waits_while_the_wallet_holds_only_other_eth() {
 }
 
 #[tokio::test]
-async fn mexc_non_bridge_withdraw_behavior_unchanged() {
+async fn mexc_direct_withdraw_waits_for_the_fee_after_an_immediate_txid() {
     let mut cex = MockCexBackend::new();
     let transfers = MockTransferActions::new();
 
@@ -571,6 +571,7 @@ async fn mexc_non_bridge_withdraw_behavior_unchanged() {
                 internal_id: Some("withdraw-direct".to_string()),
             })
         });
+    confirm_saved_withdrawal(&mut cex, "withdraw-direct");
 
     let finalizer = test_finalizer(Arc::new(cex), Arc::new(transfers));
 
@@ -586,7 +587,11 @@ async fn mexc_non_bridge_withdraw_behavior_unchanged() {
     finalizer
         .withdraw(&mut state)
         .await
-        .expect("direct withdraw should still complete in one call");
+        .expect("saves the immediate transaction ID");
+    assert_eq!(state.step, CexStep::WithdrawPending);
+    assert_eq!(state.withdraw.withdraw_txid.as_deref(), Some("tx-direct"));
+    finalizer.withdraw(&mut state).await.expect("confirms the fee");
+    assert_eq!(state.withdraw.size_out.as_ref().unwrap().to_f64(), 0.99);
     assert!(matches!(state.step, CexStep::Completed));
     assert_eq!(state.withdraw.withdraw_id.as_deref(), Some("withdraw-direct"));
 }
@@ -612,6 +617,7 @@ async fn mexc_non_bridge_withdraw_keeps_evm_destination_address() {
                 internal_id: Some("withdraw-evm-direct".to_string()),
             })
         });
+    confirm_saved_withdrawal(&mut cex, "withdraw-evm-direct");
 
     let finalizer = test_finalizer(Arc::new(cex), Arc::new(transfers));
 
@@ -635,7 +641,11 @@ async fn mexc_non_bridge_withdraw_keeps_evm_destination_address() {
     finalizer
         .withdraw(&mut state)
         .await
-        .expect("direct EVM withdraw should complete");
+        .expect("saves the immediate transaction ID");
+    assert_eq!(state.step, CexStep::WithdrawPending);
+    assert_eq!(state.withdraw.withdraw_txid.as_deref(), Some("tx-evm-direct"));
+    finalizer.withdraw(&mut state).await.expect("confirms the fee");
+    assert_eq!(state.withdraw.size_out.as_ref().unwrap().to_f64(), 0.99);
     assert!(matches!(state.step, CexStep::Completed));
     assert_eq!(state.withdraw.withdraw_id.as_deref(), Some("withdraw-evm-direct"));
 }

@@ -233,7 +233,10 @@ async fn an_unanswered_withdraw_is_settled_from_its_order_id_and_never_repeated(
         .times(1)
         .returning(|_, _, _, _, _| Err(WithdrawError::Ambiguous("MEXC withdraw timed out".into())));
     let polls = Arc::new(std::sync::Mutex::new(vec![
-        snapshot(WithdrawStatus::Completed, Some("ledger:7")),
+        WithdrawStatusSnapshot {
+            transaction_fee: Some(0.0),
+            ..snapshot(WithdrawStatus::Completed, Some("ledger:7"))
+        },
         snapshot(WithdrawStatus::Pending, None),
     ]));
     let polled_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
