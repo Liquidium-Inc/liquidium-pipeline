@@ -3,7 +3,7 @@ use super::{
     LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, main_transfers, sqlite::SqliteWalStore,
     supply_reservations,
 };
-use crate::accounting::wallet::{DebitId, Spend};
+use crate::accounting::wallet::Wallet;
 use crate::liquidation::{
     share_position_adapter::ledger_of,
     supply_reservations::SupplyPositionKey,
@@ -265,48 +265,20 @@ impl SqliteWalStore {
                 .operation()?;
             anyhow::ensure!(saved.request == operation.request, "saved supply request changed");
             anyhow::ensure!(saved.resupply == operation.resupply, "saved refill changed");
+            if let SupplyPhase::Completed { receipt } = &saved.phase {
+                anyhow::ensure!(
+                    matches!(&operation.phase, SupplyPhase::Completed { receipt: repeated } if repeated == receipt),
+                    "cannot replace a completed supply receipt"
+                );
+                return Ok(());
+            }
             if saved.resupply.is_some() && !saved.active() {
                 anyhow::ensure!(!operation.active(), "cannot reopen a finished refill");
                 return Ok(());
             }
             let mut stored = operation.clone();
-            stored.debit_read = saved.debit_read.clone();
-            if let Some(ledger) = main_deposit_ledger(operation)
-                && main_deposit_ledger(&saved).is_none()
-            {
-                let funds = operation
-                    .main_funds
-                    .as_ref()
-                    .ok_or(main_transfers::MainWalletHold::Unverified(ledger))?;
-                let (spend, required) = match &operation.resupply {
-                    Some(refill) => {
-                        let amount = operation
-                            .resupply_wallet_debit
-                            .clone()
-                            .ok_or(main_transfers::MainWalletHold::Unverified(ledger))?;
-                        (Spend::Refill(&refill.proceeds.received), amount)
-                    }
-                    None => {
-                        stored.debit_read = Some(funds.debit_read());
-                        (Spend::Free, main_transfers::deposit_debit(operation, ledger)?)
-                    }
-                };
-                let current = main_transfers::obligations(conn, operation.owner, ledger)?;
-                funds.check(operation.owner, ledger, &current, spend, &required)?;
-            }
-            if saved.resupply.is_none()
-                && let Some(ledger) = main_deposit_ledger(&saved)
-                && matches!(
-                    operation.phase,
-                    SupplyPhase::Crediting { .. } | SupplyPhase::Completed { .. }
-                )
-            {
-                main_transfers::spent(
-                    conn,
-                    ledger,
-                    DebitId::Deposit(saved.request.id.clone()),
-                    &main_transfers::deposit_debit(&saved, ledger)?,
-                )?;
+            if deposit_wallet(operation).is_some() && deposit_wallet(&saved).is_none() {
+                check_deposit(conn, operation)?;
             }
             supply_reservations::reserve_withdrawal(conn, &saved, operation, before)?;
             stored.transfer_ingress = saved.transfer_ingress.or(operation.transfer_ingress);
@@ -318,8 +290,7 @@ impl SqliteWalStore {
             if let Some(deposit) = &operation.resupply
                 && matches!(operation.phase, SupplyPhase::Completed { .. })
             {
-                let fees = operation.token.as_ref().unwrap_or(&deposit.proceeds.token).fee() * 2u8;
-                super::resupply::finish_resupply(conn, deposit, fees)?;
+                super::resupply::finish_resupply(conn, deposit)?;
             }
             Ok(())
         })
@@ -332,37 +303,53 @@ impl SqliteWalStore {
     }
 }
 
-pub(super) fn main_deposit_ledger(operation: &SupplyOperation) -> Option<Principal> {
-    if !matches!(
-        operation.request.action,
+/// Checks the signed wallet and fee-inclusive charge inside the admission transaction.
+pub(super) fn check_deposit(conn: &mut SqliteConnection, operation: &SupplyOperation) -> Result<Nat> {
+    let (wallet, ledger) = deposit_wallet(operation).ok_or_else(|| anyhow::anyhow!("missing deposit wallet"))?;
+    let funds = operation
+        .wallet_funds
+        .as_ref()
+        .ok_or(main_transfers::WalletHold::Unverified(ledger))?;
+    let required = main_transfers::deposit_debit(operation, ledger)?;
+    let current = main_transfers::obligations(conn, wallet, ledger)?;
+    funds.check(wallet, ledger, &current, &required)?;
+    Ok(required)
+}
+
+/// Returns the source of a prepared transfer until the ledger confirms or rejects it.
+fn deposit_wallet(operation: &SupplyOperation) -> Option<(Wallet, Principal)> {
+    let SupplyPhase::Funding { .. } = operation.effective_phase() else {
+        return None;
+    };
+    let wallet = match operation.request.action {
         SupplyAction::Deposit {
-            source: SupplyWallet::Main
-        }
-    ) {
-        return None;
-    }
-    let phase = operation.effective_phase();
-    if !matches!(phase, SupplyPhase::Funding { .. }) {
-        return None;
-    }
-    operation.token.as_ref().and_then(|token| ledger_of(token).ok())
+            source: SupplyWallet::Main,
+        } => Wallet::Main(operation.owner),
+        SupplyAction::Deposit {
+            source: SupplyWallet::Resupply,
+        } => Wallet::Resupply(operation.resupply.as_ref()?.proceeds.owner),
+        _ => return None,
+    };
+    Some((wallet, ledger_of(operation.token.as_ref()?).ok()?))
 }
 
 pub(super) fn pending_deposits(
     conn: &mut SqliteConnection,
-    owner: Principal,
+    wallet: Wallet,
     ledger: Principal,
 ) -> Result<Vec<SupplyOperation>> {
     let rows = diesel::sql_query(
         "SELECT state_json FROM supply_operations WHERE active = 1
-        AND CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.token.Icp.ledger') = ? ELSE 1 END",
+        AND CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.token.Icp.ledger') = ?
+            AND json_extract(state_json,'$.request.action.Deposit.source') = ? ELSE 1 END",
     )
     .bind::<Text, _>(ledger.to_text())
+    .bind::<Text, _>(wallet.deposit_source())
     .load::<JsonRow>(conn)?;
     let mut pending = Vec::new();
     for row in rows {
         let op = row.operation()?;
-        if op.owner == owner && op.resupply.is_none() && main_deposit_ledger(&op) == Some(ledger) {
+        if deposit_wallet(&op) == Some((wallet, ledger)) {
             pending.push(op);
         }
     }

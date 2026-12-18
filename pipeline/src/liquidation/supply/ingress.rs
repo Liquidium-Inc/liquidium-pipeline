@@ -28,6 +28,15 @@ impl SupplyOperations {
         expiry: u64,
     ) -> Result<SignedUpdate, String> {
         let config = &self.ctx.config;
+        if ![
+            config.liquidator_principal,
+            config.trader_principal,
+            config.resupply_principal,
+        ]
+        .contains(&destination)
+        {
+            return Err("withdrawal destination is not a configured account".into());
+        }
         let args = withdrawal_args(config.liquidator_principal, profile, pool, amount, destination, expiry)
             .map_err(|error| format!("cannot encode withdrawal {error:?}"))?;
         self.ctx

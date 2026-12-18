@@ -71,6 +71,7 @@ pub(crate) async fn send_deposit_funding(
 /// Returns the transfer amount after fitting the net supply credit to the pool cap.
 pub(super) fn resupply_transfer_amount(
     received: &Nat,
+    spendable: &Nat,
     fee: &Nat,
     lending_index: &Nat,
     total_supply: &Nat,
@@ -83,7 +84,7 @@ pub(super) fn resupply_transfer_amount(
     } else {
         lending_index.clone()
     };
-    let net = nat_saturating_sub(received, &(fee.clone() + fee.clone()));
+    let net = nat_saturating_sub(received.min(spendable), &(fee.clone() + fee.clone()));
     let net = match supply_cap {
         Some(cap) => net.min(nat_saturating_sub(cap, &total_supply.ray_mul(&index))),
         None => net,
@@ -116,34 +117,26 @@ impl SupplyOperations {
         profile: Principal,
     ) -> Result<(), PreparationError> {
         let pool = operation.request.pool;
-        let balance_service = match source {
-            SupplyWallet::Main => &self.ctx.main_service,
-            SupplyWallet::Trader => &self.ctx.trader_service,
-            SupplyWallet::Recovery => &self.ctx.recovery_service,
-            SupplyWallet::Bridge => &self.ctx.bridge_service,
-        };
-        let mut main_funds = None;
-        let spendable = if source == SupplyWallet::Main {
-            let funds = crate::liquidation::funding_policy::read_main(
-                &self.wal,
-                &self.ctx.agent,
-                operation.owner,
-                ledger_of(&token)?,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            let available = match &operation.resupply {
-                Some(deposit) => funds.available_for_refill(&deposit.proceeds.received),
-                None => funds.available(),
-            };
-            main_funds = Some(funds);
-            available
-        } else {
-            let balance = balance_service.get_balance(&token.asset_id()).await?;
-            match &operation.resupply {
-                Some(deposit) => balance.value.min(deposit.proceeds.received.clone()),
-                None => balance.value,
+        use crate::accounting::wallet::{Wallet, WalletFunds};
+        let asset = token.asset_id();
+        let mut wallet_funds = None;
+        let spendable = match source {
+            SupplyWallet::Main | SupplyWallet::Resupply => {
+                let wallet = if source == SupplyWallet::Main {
+                    Wallet::Main(operation.owner)
+                } else {
+                    Wallet::Resupply(self.ctx.config.resupply_principal)
+                };
+                let funds = WalletFunds::read(&self.wal, self.ctx.agent.as_ref(), wallet, ledger_of(&token)?)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let available = funds.available();
+                wallet_funds = Some(funds);
+                available
             }
+            SupplyWallet::Trader => self.ctx.trader_service.get_balance(&asset).await?.value,
+            SupplyWallet::Recovery => self.ctx.recovery_service.get_balance(&asset).await?.value,
+            SupplyWallet::Bridge => self.ctx.bridge_service.get_balance(&asset).await?.value,
         };
         let fee = token.fee();
         // Leaves the sending fee in the source wallet when depositing all available funds.
@@ -155,13 +148,14 @@ impl SupplyOperations {
             }
             let Some(amount) = resupply_transfer_amount(
                 &resupply.proceeds.received,
+                &spendable,
                 &fee,
                 &pool_state.lending_index,
                 &pool_state.total_supply_at_last_sync,
                 pool_state.supply_cap.as_ref(),
             ) else {
                 operation.phase = SupplyPhase::Rejected {
-                    reason: "proceeds retained, no refill fits the pool cap and fees".into(),
+                    reason: "waiting for spendable funds and room under the pool cap".into(),
                 };
                 return Ok(());
             };
@@ -197,8 +191,7 @@ impl SupplyOperations {
             },
             fee.clone(),
         )?;
-        operation.resupply_wallet_debit = operation.resupply.as_ref().map(|_| amount + fee);
-        operation.main_funds = main_funds;
+        operation.wallet_funds = wallet_funds;
         operation.phase = SupplyPhase::Funding {
             prepared,
             profile,
@@ -253,11 +246,29 @@ impl SupplyOperations {
         .map_err(|e| e.to_string())?;
         let subaccount = self.deposit_subaccount(profile, pool).await?;
         let sender = self.sender(source, &operation.request.id).await?;
-        if operation.resupply.is_some()
+        if let Some(batch) = &operation.resupply
             && operation.funding_attempt == LedgerTransferAttempt::First
-            && self.refill_pool(pool).await?.frozen
         {
-            return Self::finish_preparation(operation, Err(PreparationError::Frozen));
+            let state = self.refill_pool(pool).await?;
+            let fee = operation.token.as_ref().ok_or("missing refill token")?.fee();
+            let debit = &batch.proceeds.received;
+            let allowed = resupply_transfer_amount(
+                debit,
+                debit,
+                &fee,
+                &state.lending_index,
+                &state.total_supply_at_last_sync,
+                state.supply_cap.as_ref(),
+            );
+            if state.frozen {
+                return Self::finish_preparation(operation, Err(PreparationError::Frozen));
+            }
+            if !allowed.is_some_and(|amount| amount + fee == *debit) {
+                operation.phase = SupplyPhase::Rejected {
+                    reason: "pool capacity changed before sending, will prepare a new refill".into(),
+                };
+                return Ok(());
+            }
         }
         send_deposit_funding(&self.wal, operation, &sender, subaccount).await
     }
@@ -299,6 +310,7 @@ impl SupplyOperations {
     ) -> Result<IcpSender<IcpBackendImpl<ic_agent::Agent>>, String> {
         let identity = match wallet {
             SupplyWallet::Main => self.ctx.config.liquidator_identity.clone(),
+            SupplyWallet::Resupply => self.ctx.config.resupply_identity.clone(),
             SupplyWallet::Trader | SupplyWallet::Recovery => self.ctx.config.trader_identity.clone(),
             SupplyWallet::Bridge => self.ctx.config.bridge_ic_identity.clone(),
         };

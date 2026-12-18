@@ -217,7 +217,7 @@ pub(crate) async fn withdraw_amount(
             let available = if source == WithdrawSource::Main && Path::new(&ctx.config.db_path).exists() {
                 let store = SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 5_000)
                     .map_err(|error| error.to_string())?;
-                let funds = crate::accounting::wallet::MainFunds::preview(
+                let funds = crate::accounting::wallet::WalletFunds::preview(
                     &store,
                     ctx.config.liquidator_principal,
                     *ledger,
@@ -287,7 +287,7 @@ pub(crate) async fn withdraw_amount(
     Ok(ChainTokenAmount::from_raw(token.clone(), Nat::from(units)))
 }
 
-/// Uses the shared journal guard when a Main ICP send could spend resupply proceeds.
+/// Checks pending Main debits before sending ICP tokens.
 pub(crate) async fn send_withdrawal(
     ctx: &PipelineContext,
     source: WithdrawSource,

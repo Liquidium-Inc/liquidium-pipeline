@@ -271,22 +271,6 @@ async fn pool_and_profile_are_independent_but_the_same_borrower_and_debt_pool_co
     );
 
     wallet.liquidation.borrower = principal(6);
-    let error = journal
-        .store
-        .create_submitting("other-wallet", &wallet)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<SupplyJournalBlock>(),
-        Some(SupplyJournalBlock::WalletProceedsReserved { .. })
-    ));
-    for id in ["full", "other-pool", "other-profile"] {
-        journal
-            .store
-            .mark_failed(id, None, None, "Lending refused")
-            .await
-            .unwrap();
-    }
     journal.store.create_submitting("other-wallet", &wallet).await.unwrap();
     let error = journal.offer("supply-replacement", 6, 10).unwrap_err();
     assert!(
@@ -681,66 +665,8 @@ async fn stale_submitting_ingress_is_visible_without_restarting() {
 }
 
 #[tokio::test]
-async fn a_failed_collateral_delivery_only_guards_main_once_the_swap_can_start() {
+async fn unsettled_supply_proceeds_leave_main_funding_and_approvals_available() {
     use crate::liquidation::share_position_adapter::ledger_of;
-    use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
-
-    let journal = Journal::new();
-    let mut offer = supply_request(journal.key, 4, 10u8);
-    let owner = offer.liquidation.receiver_address;
-    let ledger = ledger_of(&offer.debt_asset).unwrap();
-    offer.collateral_asset = liquidium_pipeline_core::tokens::chain_token::ChainToken::Icp {
-        ledger: principal(93),
-        symbol: "X".into(),
-        decimals: 8,
-        fee: 1u8.into(),
-    };
-    offer.swap_args = Some(crate::swappers::model::SwapRequest {
-        pay_asset: offer.collateral_asset.asset_id(),
-        pay_amount: ChainTokenAmount::from_raw(offer.collateral_asset.clone(), 20u8.into()),
-        receive_asset: offer.debt_asset.asset_id(),
-        receive_address: Some(owner.to_text()),
-        max_slippage_bps: None,
-        venue_hint: None,
-    });
-    let store = &journal.store;
-    let incoming = || store.main_obligations(owner, ledger).unwrap().incoming;
-    journal.claim("missing", &offer, 200).unwrap();
-    let receipt = accepted(&offer, 10, 10, TransferStatus::Failed("delivery".into()));
-    store.mark_accepted("missing", "42", &receipt).await.unwrap();
-    assert_eq!(
-        store.get_result("42").await.unwrap().unwrap().status,
-        ResultStatus::WaitingCollateral
-    );
-    assert!(!incoming().pending());
-    assert!(store.main_approval_allowed(ledger).await.unwrap());
-    store.update_status("42", ResultStatus::Enqueued, false).await.unwrap();
-    let mut agent = MockPipelineAgent::new();
-    agent.expect_call_update::<Nat>().once().return_once(|_, method, _| {
-        assert_eq!(method, "icrc1_balance_of");
-        Ok(100u8.into())
-    });
-    crate::accounting::protect_swap(store, &agent, "42", &receipt)
-        .await
-        .unwrap();
-    let started = incoming();
-    assert!(started.pending());
-    assert_eq!(started.swaps[0].1.opening, 100u8);
-    store.update_status("42", ResultStatus::InFlight, false).await.unwrap();
-    assert_eq!(incoming(), started);
-    store.update_status("42", ResultStatus::Enqueued, false).await.unwrap();
-    crate::accounting::protect_swap(store, &agent, "42", &receipt)
-        .await
-        .unwrap();
-    assert_eq!(incoming(), started);
-    store.update_status("42", ResultStatus::Succeeded, false).await.unwrap();
-    assert!(!incoming().pending());
-}
-
-#[tokio::test]
-async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refill() {
-    use crate::liquidation::share_position_adapter::ledger_of;
-
     let journal = Journal::new();
     let mut supply = supply_request(journal.key, 4, 10u8);
     supply.swap_args = None;
@@ -750,36 +676,18 @@ async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refi
     supply.min_collateral_amount = 0u8.into();
     journal.claim("incoming", &supply, 200).unwrap();
     let funds =
-        || crate::accounting::wallet::MainFunds::preview(&journal.store, principal(8), ledger, 100u8.into()).unwrap();
-    assert_eq!(funds().available(), 88u8);
-    assert!(!journal.store.main_approval_allowed(ledger).await.unwrap());
-    assert!(journal.store.main_approval_allowed(principal(77)).await.unwrap());
-    let wallet = tests::request();
-    let error = journal.store.create_submitting("wallet", &wallet).await.unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<SupplyJournalBlock>(),
-        Some(SupplyJournalBlock::WalletProceedsReserved { .. })
-    ));
-
+        || crate::accounting::wallet::WalletFunds::preview(&journal.store, principal(8), ledger, 100u8.into()).unwrap();
+    assert_eq!(funds().available(), 100u8);
+    assert!(journal.store.main_approval_allowed(ledger).await.unwrap());
     let receipt = accepted(&supply, 10, 10, TransferStatus::Success);
     journal.store.mark_accepted("incoming", "42", &receipt).await.unwrap();
-    assert!(!journal.store.main_approval_allowed(ledger).await.unwrap());
-    for (status, released) in [
-        (ResultStatus::OperatorRequired, false),
-        (ResultStatus::FailedPermanent, true),
-        (ResultStatus::Succeeded, true),
-    ] {
-        journal
-            .store
-            .get_conn()
-            .unwrap()
-            .batch_execute(&format!(
-                "UPDATE liquidation_results SET status = {} WHERE liq_id = '42'",
-                status as i32
-            ))
-            .unwrap();
-        assert_eq!(journal.store.main_approval_allowed(ledger).await.unwrap(), released);
-    }
+    assert_eq!(funds().available(), 100u8);
+    assert!(journal.store.main_approval_allowed(ledger).await.unwrap());
+    journal
+        .store
+        .create_submitting("wallet", &tests::request())
+        .await
+        .unwrap();
 }
 
 #[test]

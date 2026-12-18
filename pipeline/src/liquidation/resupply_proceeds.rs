@@ -6,7 +6,7 @@ use crate::{
 
 use super::funding_policy::SelectedFunding;
 
-/// Returns only settled debt tokens attributable to this liquidation and its designated main wallet.
+/// Returns only settled debt tokens attributable to this liquidation and its saved repayment account.
 pub(crate) fn confirmed_debt_proceeds(receipt: &ExecutionReceipt, result: &FinalizerResult) -> Option<DebtProceeds> {
     let request = &receipt.request;
     let SelectedFunding::Supply { profile } = request.funding else {

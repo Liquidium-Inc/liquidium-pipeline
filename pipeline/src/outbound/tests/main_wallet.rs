@@ -66,7 +66,16 @@ async fn only_an_unchanged_unmasked_balance_releases_the_send() {
             .return_once(move |target, method, _| {
                 assert_eq!((*target, method), (ledger, "icrc1_balance_of"));
                 if changed {
-                    other.record_topup(ledger, 77, &10u8.into()).unwrap();
+                    let mut op = withdrawal();
+                    op.id = "other".into();
+                    op.approval = Some(crate::persistance::main_transfers::Approval {
+                        id: ic_agent::RequestId::new(&[1; 32]),
+                        expires_ns: 1,
+                        fee: 1u8.into(),
+                    });
+                    let funds = crate::accounting::wallet::WalletFunds::preview(&other, op.owner, ledger, 100u8.into())
+                        .unwrap();
+                    other.prepare_main_withdrawal(&op, &funds).unwrap();
                 }
                 Ok(balance.into())
             });

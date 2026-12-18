@@ -7,12 +7,12 @@ use crate::liquidation::{
 };
 
 impl SupplyOperations {
-    pub(crate) fn payout_destination(&self, swap: bool) -> candid::Principal {
-        if swap {
-            self.ctx.config.trader_principal
-        } else {
-            self.ctx.config.liquidator_principal
-        }
+    pub(crate) fn payout_destination(
+        &self,
+        request: &crate::executors::executor::ExecutorRequest,
+    ) -> candid::Principal {
+        let config = &self.ctx.config;
+        request.share_withdrawal_destination(config.liquidator_principal, config.trader_principal)
     }
 
     /// Settles every proven member of the requested payout in one journal transaction.

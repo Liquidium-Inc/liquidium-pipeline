@@ -574,16 +574,29 @@ fn refill_limits_the_transfer_to_cap_room_after_both_fees() {
     let fee = Nat::from(5u8);
     let index = Nat::from(RAY);
     let supply = Nat::from(910u32);
-    let capped = resupply_transfer_amount(&received, &fee, &index, &supply, Some(&1000u32.into()));
+    let capped = resupply_transfer_amount(&received, &received, &fee, &index, &supply, Some(&1000u32.into()));
     assert_eq!(capped, Some(95u8.into()));
-    let uncapped = resupply_transfer_amount(&received, &fee, &index, &supply, None);
+    let uncapped = resupply_transfer_amount(&received, &received, &fee, &index, &supply, None);
     assert_eq!(uncapped, Some(115u8.into()));
     assert_eq!(
-        resupply_transfer_amount(&received, &fee, &index, &supply, Some(&supply)),
+        resupply_transfer_amount(&received, &40u8.into(), &fee, &index, &supply, None),
+        Some(35u8.into())
+    );
+    assert_eq!(
+        resupply_transfer_amount(&received, &10u8.into(), &fee, &index, &supply, None),
+        None
+    );
+    assert_eq!(
+        resupply_transfer_amount(&received, &200u8.into(), &fee, &index, &supply, None),
+        uncapped
+    );
+    assert_eq!(
+        resupply_transfer_amount(&received, &received, &fee, &index, &supply, Some(&supply)),
         None
     );
     assert_eq!(
         resupply_transfer_amount(
+            &received,
             &received,
             &fee,
             &Nat::from(RAY * 2),
@@ -647,6 +660,7 @@ fn a_sweep_commits_all_outflows_once_or_none() {
         assert!(wal.supply_operation(&first.request.id).unwrap().unwrap().active());
         assert!(settle("second"));
         assert!(!settle("second"));
+        assert!(wal.save_supply_operation(&first).is_err());
         for id in [&first.request.id, &second.request.id] {
             let saved = wal.supply_operation(id).unwrap().unwrap();
             assert!(!saved.active());

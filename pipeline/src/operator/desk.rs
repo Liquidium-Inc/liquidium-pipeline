@@ -98,9 +98,9 @@ impl OperatorConsole for OperatorDesk {
             let service = self.supply.as_ref().ok_or("supply operations unavailable")?;
             let block = receipt.parse::<u64>().map_err(|_| "expected a ledger block")?;
             let query = crate::liquidation::withdrawal_payout::PayoutQuery::for_withdrawal(
-                meta.receipt.request.collateral_asset,
+                meta.receipt.request.collateral_asset.clone(),
                 holding.pool,
-                service.payout_destination(meta.receipt.request.swap_args.is_some()),
+                service.payout_destination(&meta.receipt.request),
                 outflow_id,
                 after_index,
                 &amount,
@@ -213,7 +213,11 @@ impl MultiVenueFinalizer {
         request: &ReconcileRequest,
     ) -> Result<Option<String>, String> {
         let is_show = matches!(request.action, ReconcileAction::Show);
-        let mismatch = payout_mismatch_refusal(&row.id, &wrapper.receipt.status);
+        let mismatch = payout_mismatch_refusal(
+            &row.id,
+            &wrapper.receipt.status,
+            wrapper.receipt.request.liquidation.receiver_address,
+        );
         if wrapper.receipt.request.liquidation.collateral_share_receiver.is_none() {
             // Shares that nobody asked for are a mismatch too, on a row without a share request.
             return match mismatch {
@@ -357,22 +361,18 @@ impl MultiVenueFinalizer {
     }
 }
 
-/// Returns the lines that `reconcile` shows for a row of the share payout.
-/// Returns why a row with a payout mismatch cannot be released, or `None` for any other row.
-/// The text says where the collateral may be, because each kind of mismatch points to a different place.
-fn payout_mismatch_refusal(row_id: &str, status: &ExecutionStatus) -> Option<String> {
+/// Explains where to check for collateral when the requested payout differs from the receipt.
+fn payout_mismatch_refusal(row_id: &str, status: &ExecutionStatus, receiver: candid::Principal) -> Option<String> {
     let ExecutionStatus::CollateralPayoutMismatch(mismatch) = status else {
         return None;
     };
     let where_to_look = match mismatch {
         CollateralPayoutError::MissingShareProfile => {
-            "The share request named the liquidator, so tokens that were paid may be in the liquidator's main \
-             account, not in the trader account."
-                .to_string()
+            format!("Check the requested token receiver {receiver} for a payment.")
         }
         CollateralPayoutError::WrongProfile { requested, credited } => format!(
             "Shares may be credited to profile {credited}, not to the requested profile {requested}. \
-             This does not mean that tokens arrived in the main account."
+             Check the requested token receiver {receiver} separately."
         ),
         CollateralPayoutError::SharesNotRequested => {
             "Shares were credited, but the request did not ask for shares, so tokens may not have arrived.".to_string()
@@ -417,8 +417,13 @@ fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
             });
         }
         None => {
-            lines.push("  the canister paid the collateral as tokens to the main account".to_string());
-            lines.push("  --release queues the row for the swap, which spends from the trader account".to_string());
+            lines.push(format!(
+                "  check the requested token receiver {} for collateral",
+                wrapper.receipt.request.liquidation.receiver_address
+            ));
+            if wrapper.receipt.request.swap_args.is_some() {
+                lines.push("  swaps spend collateral from Trader".to_string());
+            }
         }
     }
     lines.push(String::new());
@@ -604,31 +609,27 @@ mod tests {
     fn a_payout_mismatch_refusal_names_where_the_collateral_may_be() {
         let requested = Principal::management_canister();
         let credited = Principal::anonymous();
+        let receiver = Principal::from_slice(&[21]);
         let refusal = |mismatch| {
-            payout_mismatch_refusal("7", &ExecutionStatus::CollateralPayoutMismatch(mismatch)).expect("a refusal")
+            payout_mismatch_refusal("7", &ExecutionStatus::CollateralPayoutMismatch(mismatch), receiver)
+                .expect("a refusal")
         };
 
         let missing = refusal(CollateralPayoutError::MissingShareProfile);
         assert!(missing.contains("row 7 cannot be released"), "{missing}");
-        assert!(
-            missing.contains("liquidator's main account, not in the trader account"),
-            "{missing}"
-        );
+        assert!(missing.contains(&receiver.to_text()), "{missing}");
 
         let wrong = refusal(CollateralPayoutError::WrongProfile { requested, credited });
         assert!(
             wrong.contains(&format!("profile {credited}, not to the requested profile {requested}")),
             "{wrong}"
         );
-        assert!(
-            wrong.contains("does not mean that tokens arrived in the main account"),
-            "{wrong}"
-        );
+        assert!(wrong.contains(&receiver.to_text()), "{wrong}");
 
         let not_requested = refusal(CollateralPayoutError::SharesNotRequested);
         assert!(not_requested.contains("did not ask for shares"), "{not_requested}");
 
-        assert_eq!(payout_mismatch_refusal("7", &ExecutionStatus::Success), None);
+        assert_eq!(payout_mismatch_refusal("7", &ExecutionStatus::Success, receiver), None);
     }
 
     #[test]

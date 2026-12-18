@@ -40,7 +40,7 @@ fn journal_claims_survive_restart_and_new_chain_reads_include_topups() {
     let store = open();
     let ledger = Principal::from_slice(&[11]);
     let owner = Principal::from_slice(&[12]);
-    let read = |raw: u8| MainFunds::preview(&open(), owner, ledger, raw.into()).unwrap();
+    let read = |raw: u8| WalletFunds::preview(&open(), owner, ledger, raw.into()).unwrap();
     let funds = read(100);
     let mut first = withdrawal("first", owner, ledger);
     first.prepared = Some(send(ledger, 29));
@@ -56,24 +56,6 @@ fn journal_claims_survive_restart_and_new_chain_reads_include_topups() {
     assert_eq!(read(70).available(), 70u8);
     store.prepare_main_withdrawal(&second, &read(150)).unwrap();
     assert_eq!(read(150).available(), 79u8);
-}
-
-#[test]
-fn recorded_topup_never_adds_money_to_the_chain_balance() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
-    let ledger = Principal::from_slice(&[11]);
-    let owner = Principal::from_slice(&[12]);
-    for _ in 0..2 {
-        store.record_topup(ledger, 15, &75u8.into()).unwrap();
-        assert!(store.verified_topup(ledger, 15, &75u8.into()).unwrap());
-        assert_eq!(
-            MainFunds::preview(&store, owner, ledger, 20u8.into())
-                .unwrap()
-                .available(),
-            20u8
-        );
-    }
 }
 
 #[test]
@@ -106,12 +88,12 @@ fn a_deposit_reserves_its_saved_send_once_and_releases_at_crediting() {
         profile: owner,
         source_account: owner.into(),
     };
-    let read = || MainFunds::preview(&store, owner, ledger, 100u8.into()).unwrap();
+    let read = || WalletFunds::preview(&store, owner, ledger, 100u8.into()).unwrap();
     assert!(store.save_supply_operation(&op).is_err());
-    op.main_funds = Some(read());
+    op.wallet_funds = Some(read());
     store.save_supply_operation(&op).unwrap();
     let mut saved = store.supply_operation("deposit").unwrap().unwrap();
-    assert!(saved.main_funds.is_none());
+    assert!(saved.wallet_funds.is_none());
     store.save_supply_operation(&saved).unwrap();
     assert_eq!(read().available(), 70u8);
     saved.phase = SupplyPhase::Crediting {
@@ -130,7 +112,7 @@ fn a_completed_send_during_a_balance_read_invalidates_only_that_ledger() {
     let ledger = Principal::from_slice(&[11]);
     let owner = Principal::from_slice(&[12]);
     let other = Principal::from_slice(&[13]);
-    let snapshot = |ledger| MainFunds::preview(&store, owner, ledger, 100u8.into()).unwrap();
+    let snapshot = |ledger| WalletFunds::preview(&store, owner, ledger, 100u8.into()).unwrap();
     let initial = snapshot(ledger);
     let unaffected = snapshot(other);
     let mut op = withdrawal("during", owner, ledger);
@@ -140,20 +122,18 @@ fn a_completed_send_during_a_balance_read_invalidates_only_that_ledger() {
     assert!(
         initial
             .check(
-                owner,
+                Wallet::Main(owner),
                 ledger,
                 &store.main_obligations(owner, ledger).unwrap(),
-                Spend::Free,
                 &100u8.into()
             )
             .is_err()
     );
     unaffected
         .check(
-            owner,
+            Wallet::Main(owner),
             other,
             &store.main_obligations(owner, other).unwrap(),
-            Spend::Free,
             &100u8.into(),
         )
         .unwrap();
@@ -165,7 +145,7 @@ async fn main_requests_stay_out_of_liquidation_recovery() {
     let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
     let ledger = Principal::from_slice(&[11]);
     let owner = Principal::from_slice(&[12]);
-    let funds = MainFunds::preview(&store, owner, ledger, 100u8.into()).unwrap();
+    let funds = WalletFunds::preview(&store, owner, ledger, 100u8.into()).unwrap();
     let mut op = withdrawal("send", owner, ledger);
     op.prepared = Some(send(ledger, 29));
     store.prepare_main_withdrawal(&op, &funds).unwrap();
@@ -184,15 +164,13 @@ async fn main_requests_stay_out_of_liquidation_recovery() {
         fee: 2u8.into(),
     });
     store.prepare_main_withdrawal(&approval, &funds).unwrap();
-    store.record_topup(ledger, 9, &15u8.into()).unwrap();
-    assert!(store.record_topup(ledger, 9, &16u8.into()).is_err());
     assert_eq!(store.recover_submitting_as_ambiguous("restart").await.unwrap(), 0);
     assert!(store.pending_debts().unwrap().is_empty());
     assert!(store.get_intent(&op.id).await.unwrap().is_none());
     assert!(store.list_ambiguous().await.unwrap().is_empty());
     assert!(store.list_ambiguous_supply().await.unwrap().is_empty());
     assert_eq!(
-        MainFunds::preview(&store, owner, ledger, 100u8.into())
+        WalletFunds::preview(&store, owner, ledger, 100u8.into())
             .unwrap()
             .available(),
         68u8
@@ -201,12 +179,11 @@ async fn main_requests_stay_out_of_liquidation_recovery() {
     assert!(track().is_err());
     assert_eq!(store.pending_main_withdrawals().unwrap().len(), 1);
     assert_eq!(
-        MainFunds::preview(&store, owner, ledger, 100u8.into())
+        WalletFunds::preview(&store, owner, ledger, 100u8.into())
             .unwrap()
             .available(),
         98u8
     );
-    assert!(store.finish_main_withdrawal(&format!("topup/{ledger}/9")).is_err());
 }
 
 #[test]
@@ -216,7 +193,7 @@ fn an_expired_approval_invalidates_earlier_reads_and_only_holds_its_fee() {
     let ledger = Principal::from_slice(&[11]);
     let owner = Principal::from_slice(&[12]);
     let mut op = withdrawal("approval/test", owner, ledger);
-    let read = |raw: u8| MainFunds::preview(&store, owner, ledger, raw.into()).unwrap();
+    let read = |raw: u8| WalletFunds::preview(&store, owner, ledger, raw.into()).unwrap();
     let approval = Approval {
         id: ic_agent::RequestId::new(&[4; 32]),
         expires_ns: 1_000_000_000_000,

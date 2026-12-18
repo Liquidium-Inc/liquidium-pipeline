@@ -44,6 +44,9 @@ impl SupplyOperations {
 
     /// Journals a new operation or returns its existing record when the request matches.
     async fn submit(&self, request: SupplyRequest) -> Result<SupplyOperation, SupplyError> {
+        if request.action.uses_resupply() {
+            return Err(SupplyError::Invalid("only automatic refills can spend Resupply".into()));
+        }
         let _guard = supply_lock::acquire(request.pool).await;
         // Returns the original intent for repeated submissions of the same request.
         if let Some(saved) = self.wal.supply_operation(&request.id).map_err(storage_error)? {

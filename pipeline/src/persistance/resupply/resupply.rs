@@ -1,3 +1,4 @@
+//! Groups outstanding debt proceeds by position and charges each confirmed refill once.
 use anyhow::{Context, Result, ensure};
 use candid::{Nat, Principal};
 use diesel::{
@@ -5,17 +6,20 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Integer, Nullable, Text},
 };
-use liquidium_pipeline_core::tokens::chain_token::ChainToken;
+use liquidium_pipeline_core::tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::liquidation::{
     share_position_adapter::ledger_of,
     supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
 };
 
-use super::{LiqMetaWrapper, ResultStatus, now_secs, sqlite::SqliteWalStore, supply_records::supply_pool_is_owned};
-
-use crate::accounting::{Incoming, Provisional};
+use super::{
+    ResultStatus, now_secs,
+    sqlite::SqliteWalStore,
+    supply_records::{check_deposit, supply_pool_is_owned},
+};
 
 #[cfg(test)]
 #[path = "tests/persistence.rs"]
@@ -31,15 +35,97 @@ pub struct DebtProceeds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ResupplyDeposit {
+pub(crate) struct RefillPart {
     pub liquidation_id: String,
+    pub amount: Nat,
+    pub fee: Nat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ResupplyDeposit {
     pub proceeds: DebtProceeds,
+    pub parts: Vec<RefillPart>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Refill {
-    operation_id: Option<String>,
     proceeds: DebtProceeds,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining: Option<Nat>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Destination {
+    owner: Principal,
+    profile: Principal,
+    pool: Principal,
+    ledger: Principal,
+    decimals: u8,
+}
+
+impl DebtProceeds {
+    fn destination(&self) -> Result<Destination> {
+        Ok(Destination {
+            owner: self.owner,
+            profile: self.profile,
+            pool: self.pool,
+            ledger: ledger_of(&self.token).map_err(anyhow::Error::msg)?,
+            decimals: self.token.decimals(),
+        })
+    }
+}
+
+impl Refill {
+    fn pending(json: &str) -> Result<(Destination, Self)> {
+        let refill: Self = serde_json::from_str(json)?;
+        Ok((refill.proceeds.destination()?, refill))
+    }
+}
+
+impl ResupplyDeposit {
+    /// Builds an unsaved request so a full or frozen pool never reserves a worker slot.
+    pub(crate) fn into_operation(self, main: Principal, lending: Principal, network: &str) -> SupplyOperation {
+        let request = SupplyRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            pool: self.proceeds.pool,
+            action: SupplyAction::Deposit {
+                source: SupplyWallet::Resupply,
+            },
+            amount: ChainTokenAmount::from_raw(self.proceeds.token.clone(), self.proceeds.received.clone()).formatted(),
+        };
+        let mut operation = SupplyOperation::new(request, main, lending, network.to_owned());
+        operation.resupply = Some(self);
+        operation
+    }
+
+    /// Takes the oldest proceeds first and splits both fees proportionally without rounding loss.
+    fn allocate(&mut self, conn: &mut SqliteConnection, debit: Nat, fees: Nat) -> Result<()> {
+        ensure!(debit > fees && debit <= self.proceeds.received, "invalid refill debit");
+        let destination = self.proceeds.destination()?;
+        let mut total = Nat::default();
+        let mut charged = Nat::default();
+        let mut used = 0;
+        for part in &mut self.parts {
+            let saved = saved_refill(conn, &part.liquidation_id)?.context("missing refill proceeds")?;
+            ensure!(
+                saved.proceeds.destination()? == destination && saved.remaining.as_ref() == Some(&part.amount),
+                "refill proceeds changed during preparation"
+            );
+            part.amount = part.amount.clone().min(debit.clone() - total.clone());
+            total += part.amount.clone();
+            let cumulative_fee = total.clone() * fees.clone() / debit.clone();
+            part.fee = cumulative_fee.clone() - charged;
+            charged = cumulative_fee;
+            used += 1;
+            if total == debit {
+                break;
+            }
+        }
+        ensure!(total == debit && charged == fees, "incomplete refill allocation");
+        self.parts.truncate(used);
+        self.proceeds.received = debit;
+        Ok(())
+    }
 }
 
 #[derive(QueryableByName)]
@@ -58,7 +144,7 @@ fn saved_refill(conn: &mut SqliteConnection, liq_id: &str) -> Result<Option<Refi
 }
 
 impl SqliteWalStore {
-    /// Saves the confirmed proceeds and the refill ID with the successful result.
+    /// Saves the original proceeds once so repeated finalization cannot reset a partial refill.
     pub(super) fn finish_and_enqueue_resupply(&self, liq_id: &str, proceeds: DebtProceeds) -> Result<()> {
         self.ensure_writable()?;
         ledger_of(&proceeds.token).map_err(anyhow::Error::msg)?;
@@ -70,9 +156,8 @@ impl SqliteWalStore {
                 );
                 return Ok(());
             }
-            let covers_fees = proceeds.received > proceeds.token.fee() * 2u8;
             let refill = Refill {
-                operation_id: covers_fees.then(|| uuid::Uuid::new_v4().to_string()),
+                remaining: Some(proceeds.received.clone()),
                 proceeds,
             };
             let changed = diesel::sql_query(
@@ -89,79 +174,88 @@ impl SqliteWalStore {
         })
     }
 
-    /// Returns pending refills that do not yet have a supply operation.
-    #[cfg(test)]
+    /// Groups only unspent proceeds and leaves active refills to their original recovery path.
     pub(crate) fn queued_resupply(&self) -> Result<Vec<ResupplyDeposit>> {
-        Ok(self
-            .queued_resupply_after(0)?
-            .into_iter()
-            .map(|(_, deposit)| deposit)
-            .collect())
-    }
-
-    /// Reads one page so a blocked refill cannot hide later work on other pools.
-    pub(crate) fn queued_resupply_after(&self, cursor: i64) -> Result<Vec<(i64, ResupplyDeposit)>> {
         #[derive(QueryableByName)]
         struct Queued {
-            #[diesel(sql_type = BigInt)]
-            cursor: i64,
             #[diesel(sql_type = Text)]
             liq_id: String,
             #[diesel(sql_type = Text)]
             resupply_json: String,
         }
-        diesel::sql_query(
-            "SELECT rowid AS cursor, liq_id, resupply_json FROM liquidation_results
-             WHERE rowid > ? AND resupply_json IS NOT NULL AND json_extract(resupply_json, '$.operation_id') IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM supply_operations WHERE operation_id = json_extract(resupply_json, '$.operation_id'))
-             ORDER BY rowid LIMIT 100",
+        let mut conn = self.get_conn()?;
+        let mut batches = BTreeMap::new();
+        let rows = diesel::sql_query(
+            "SELECT liq_id, resupply_json FROM liquidation_results
+             WHERE json_valid(resupply_json) AND json_type(resupply_json, '$.remaining') IS NOT NULL ORDER BY rowid",
         )
-        .bind::<BigInt, _>(cursor)
-        .load::<Queued>(&mut self.get_conn()?)?
-        .into_iter()
-        .map(|row| {
-            let refill: Refill = serde_json::from_str(&row.resupply_json)?;
-            Ok((row.cursor, ResupplyDeposit { liquidation_id: row.liq_id, proceeds: refill.proceeds }))
-        })
-        .collect()
+        .load::<Queued>(&mut conn)?;
+        for row in rows {
+            let (destination, refill) = match Refill::pending(&row.resupply_json) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    tracing::warn!(liquidation_id = %row.liq_id, %error, "Skipping unreadable refill");
+                    continue;
+                }
+            };
+            let Some(amount) = refill.remaining else { continue };
+            let batch = batches.entry(destination).or_insert_with(|| {
+                let mut proceeds = refill.proceeds;
+                proceeds.received = Nat::default();
+                ResupplyDeposit {
+                    proceeds,
+                    parts: Vec::new(),
+                }
+            });
+            batch.proceeds.received += amount.clone();
+            batch.parts.push(RefillPart {
+                liquidation_id: row.liq_id,
+                amount,
+                fee: Nat::default(),
+            });
+        }
+        let mut ready = Vec::new();
+        for batch in batches.into_values() {
+            if !supply_pool_is_owned(&mut conn, batch.proceeds.pool)? {
+                ready.push(batch);
+            }
+        }
+        Ok(ready)
     }
 
-    /// Creates the fixed supply operation once its pool is available.
-    pub(crate) fn start_resupply(&self, deposit: ResupplyDeposit, lending: Principal, ic_url: &str) -> Result<()> {
+    /// Rechecks the balance, pool and contributors before saving the exact first transfer.
+    pub(crate) fn start_resupply(&self, mut operation: SupplyOperation) -> Result<()> {
         self.ensure_writable()?;
         self.get_conn()?.immediate_transaction(|conn| {
-            if supply_pool_is_owned(conn, deposit.proceeds.pool)? {
+            if supply_pool_is_owned(conn, operation.request.pool)? {
                 return Ok(());
             }
-            let Some(Refill {
-                operation_id: Some(id),
-                proceeds,
+            let SupplyPhase::Funding {
+                profile,
+                source_account,
                 ..
-            }) = saved_refill(conn, &deposit.liquidation_id)?
+            } = &operation.phase
             else {
-                return Ok(());
+                anyhow::bail!("refill has no prepared transfer");
             };
             ensure!(
-                deposit.proceeds == proceeds,
-                "resupply proceeds changed before scheduling"
+                operation.valid_refill_source(source_account.owner) && source_account.subaccount.is_none(),
+                "invalid refill source"
             );
-            let request = SupplyRequest {
-                id,
-                pool: proceeds.pool,
-                action: SupplyAction::Deposit {
-                    source: SupplyWallet::Main,
-                },
-                amount: liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount::from_raw(
-                    proceeds.token.clone(),
-                    proceeds.received.clone(),
-                )
-                .formatted(),
-            };
-            let mut operation = SupplyOperation::new(request, proceeds.owner, lending, ic_url.to_owned());
-            operation.resupply = Some(deposit);
+            let token = operation.token.as_ref().context("missing refill token")?;
+            let ledger = ledger_of(token).map_err(anyhow::Error::msg)?;
+            let debit = check_deposit(conn, &operation)?;
+            let batch = operation.resupply.as_mut().context("missing refill allocation")?;
+            ensure!(
+                batch.proceeds.profile == *profile
+                    && batch.proceeds.destination()?.ledger == ledger
+                    && batch.proceeds.token.decimals() == token.decimals(),
+                "refill destination changed"
+            );
+            batch.allocate(conn, debit.clone(), token.fee() * 2u8)?;
+            operation.request.amount = ChainTokenAmount::from_raw(token.clone(), debit).formatted();
             diesel::sql_query(
-                "INSERT INTO supply_operations(operation_id, pool, active, state_json) VALUES (?, ?, 1, ?) \
-                 ON CONFLICT(operation_id) DO NOTHING",
+                "INSERT INTO supply_operations(operation_id, pool, active, state_json) VALUES (?, ?, 1, ?)",
             )
             .bind::<Text, _>(&operation.request.id)
             .bind::<Text, _>(operation.request.pool.to_text())
@@ -185,160 +279,49 @@ fn has_refill_column(conn: &mut SqliteConnection) -> Result<bool> {
     .present)
 }
 
-pub(super) fn wallet_has_reserved_proceeds(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    Ok(wallet_receipt_pending(conn, ledger)? || reserved_proceeds(conn, ledger, None)? != 0u8)
-}
-
-/// Protects debt tokens that can arrive in Main before a refill is queued.
-pub(super) fn wallet_receipt_pending(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    Ok(wallet_receipt_bound(conn, ledger)?.pending())
-}
-
-/// Reads only swap snapshots so confirming a debit never depends on decoding another receipt.
-pub(super) fn swap_openings(conn: &mut SqliteConnection, ledger: Principal) -> Result<Vec<(String, Provisional)>> {
+/// Reads just the profit field so an unrelated receipt error cannot stall the entire batch.
+fn adjusted_profit(conn: &mut SqliteConnection, part: &RefillPart) -> Result<Option<String>> {
     #[derive(QueryableByName)]
-    struct SavedOpening {
-        #[diesel(sql_type = Text)]
-        intent_id: String,
-        #[diesel(sql_type = Text)]
-        opening: String,
-    }
-
-    let rows = diesel::sql_query(
-        "SELECT intent.intent_id, json_extract(intent.scope_json, '$.opening') AS opening
-         FROM liquidation_intents AS intent
-         LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
-         WHERE intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?
-           AND CASE WHEN json_valid(intent.scope_json) THEN
-             json_extract(intent.scope_json, '$.ledger') = ?
-             AND json_type(intent.scope_json, '$.opening') = 'object' END
-         ORDER BY intent.intent_id",
-    )
-    .bind::<Integer, _>(super::LiquidationIntentStatus::Accepted as i32)
-    .bind::<Integer, _>(ResultStatus::Succeeded as i32)
-    .bind::<Integer, _>(ResultStatus::FailedPermanent as i32)
-    .bind::<Text, _>(ledger.to_text())
-    .load::<SavedOpening>(conn)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            let opening = serde_json::from_str(&row.opening).unwrap_or_else(|error| {
-                tracing::warn!(intent_id = %row.intent_id, %error, "Cannot verify the swap opening");
-                Provisional::default()
-            });
-            (row.intent_id, opening)
-        })
-        .collect())
-}
-
-/// Reads direct returns separately from swaps that have reached their first venue call.
-pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principal) -> Result<Incoming> {
-    #[derive(QueryableByName)]
-    struct PendingReceipt {
-        #[diesel(sql_type = Text)]
-        request_json: String,
+    struct Profit {
         #[diesel(sql_type = Nullable<Text>)]
-        amounts: Option<String>,
+        realized: Option<String>,
     }
-    let rows = diesel::sql_query(
-        "SELECT intent.request_json, CASE WHEN json_valid(intent.receipt_json)
-             THEN json_extract(intent.receipt_json, '$.liquidation_result.amounts') END AS amounts
-         FROM liquidation_intents AS intent
-         LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
-         WHERE CASE WHEN json_valid(intent.scope_json) THEN
-           json_extract(intent.scope_json, '$.ledger') = ?
-           AND json_type(intent.scope_json, '$.supply_ingress') = 'object'
-           AND json_extract(intent.scope_json, '$.proceeds') = 'Collateral' END
-         AND (intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?))",
+    let row = diesel::sql_query(
+        "SELECT CASE WHEN json_valid(meta_json) THEN
+          json_extract(meta_json, '$.profit_snapshot.realized_profit_raw') END AS realized
+         FROM liquidation_results WHERE liq_id = ?",
     )
-    .bind::<Text, _>(ledger.to_text())
-    .bind::<Integer, _>(super::LiquidationIntentStatus::Submitting as i32)
-    .bind::<Integer, _>(super::LiquidationIntentStatus::Ambiguous as i32)
-    .bind::<Integer, _>(super::LiquidationIntentStatus::Accepted as i32)
-    .bind::<Integer, _>(ResultStatus::Succeeded as i32)
-    .bind::<Integer, _>(ResultStatus::FailedPermanent as i32)
-    .load::<PendingReceipt>(conn)?;
-    let mut collateral = Nat::default();
-    for row in rows {
-        collateral += match row.amounts {
-            Some(amounts) => crate::accounting::confirmed_return(serde_json::from_str(&amounts)?),
-            None => crate::accounting::direct_return(&serde_json::from_str(&row.request_json)?),
-        };
-    }
-    Ok(Incoming {
-        collateral,
-        swaps: swap_openings(conn, ledger)?,
-    })
+    .bind::<Text, _>(&part.liquidation_id)
+    .get_result::<Profit>(conn)?;
+    let Some(realized) = row.realized else { return Ok(None) };
+    let Ok(previous) = realized.parse::<candid::Int>() else {
+        tracing::warn!(liquidation_id = %part.liquidation_id, "Cannot adjust malformed profit, fee retained in refill");
+        return Ok(None);
+    };
+    Ok(Some((previous.0 - candid::Int::from(part.fee.clone()).0).to_string()))
 }
 
-pub(super) fn reserved_proceeds(
-    conn: &mut SqliteConnection,
-    ledger: Principal,
-    owner: Option<Principal>,
-) -> Result<Nat> {
-    #[derive(QueryableByName)]
-    struct WalletReservation {
-        #[diesel(sql_type = Text)]
-        resupply_json: String,
-        #[diesel(sql_type = Nullable<Text>)]
-        state_json: Option<String>,
-    }
-    let rows = diesel::sql_query(
-        "SELECT resupply_json, operation.state_json FROM liquidation_results
-         LEFT JOIN supply_operations operation ON operation.operation_id = json_extract(resupply_json, '$.operation_id')
-         WHERE resupply_json IS NOT NULL AND json_extract(resupply_json, '$.operation_id') IS NOT NULL
-         AND json_extract(resupply_json, '$.proceeds.token.Icp.ledger') = ? AND operation.active IS NOT 0",
-    )
-    .bind::<Text, _>(ledger.to_text())
-    .load::<WalletReservation>(conn)?;
-    let mut reserved = Nat::from(0u8);
-    for row in rows {
-        let Refill { proceeds, .. } = serde_json::from_str(&row.resupply_json)?;
-        if owner.is_some_and(|owner| owner != proceeds.owner) {
-            continue;
-        }
-        if let Some(state) = row.state_json {
-            let operation: SupplyOperation = serde_json::from_str(&state)?;
-            let phase = operation.effective_phase();
-            // Releases wallet funds once the ledger transfer lands. The pool guard still protects share credit.
-            if matches!(phase, SupplyPhase::Crediting { .. }) {
-                continue;
-            }
-            if let Some(amount) = operation.resupply_wallet_debit {
-                reserved += amount;
-                continue;
-            }
-        }
-        reserved += proceeds.received;
-    }
-    Ok(reserved)
-}
-
-fn saved_metadata(conn: &mut SqliteConnection, liq_id: &str) -> Result<LiqMetaWrapper> {
-    #[derive(QueryableByName)]
-    struct Metadata {
-        #[diesel(sql_type = Text)]
-        meta_json: String,
-    }
-    let row = diesel::sql_query("SELECT meta_json FROM liquidation_results WHERE liq_id = ?")
-        .bind::<Text, _>(liq_id)
-        .get_result::<Metadata>(conn)?;
-    Ok(serde_json::from_str(&row.meta_json)?)
-}
-
-pub(super) fn finish_resupply(conn: &mut SqliteConnection, deposit: &ResupplyDeposit, fees: Nat) -> Result<()> {
-    let mut meta = saved_metadata(conn, &deposit.liquidation_id)?;
-    if let Some(snapshot) = meta.profit_snapshot.as_mut()
-        && let Some(realized) = snapshot.realized_profit_raw.as_mut()
-    {
-        let previous = realized.parse::<candid::Int>().context("decode realized profit")?;
-        *realized = (previous.0 - candid::Int::from(fees).0).to_string();
-        snapshot.updated_at = now_secs();
-        diesel::sql_query("UPDATE liquidation_results SET meta_json = ?, updated_at = ? WHERE liq_id = ?")
-            .bind::<Text, _>(serde_json::to_string(&meta)?)
-            .bind::<BigInt, _>(now_secs())
-            .bind::<Text, _>(&deposit.liquidation_id)
-            .execute(conn)?;
+/// Retires only the credited batch and keeps each remainder eligible for the next worker tick.
+pub(super) fn finish_resupply(conn: &mut SqliteConnection, deposit: &ResupplyDeposit) -> Result<()> {
+    for part in &deposit.parts {
+        let id = &part.liquidation_id;
+        let mut refill = saved_refill(conn, id)?.context("missing refill proceeds")?;
+        let remaining = refill.remaining.context("refill already consumed")?;
+        ensure!(remaining >= part.amount, "refill exceeds remaining proceeds");
+        refill.remaining = (remaining > part.amount).then(|| remaining - part.amount.clone());
+        let profit = adjusted_profit(conn, part)?;
+        let now = now_secs();
+        diesel::sql_query(
+            "UPDATE liquidation_results SET resupply_json = ?1,
+              meta_json = CASE WHEN ?2 IS NULL THEN meta_json ELSE
+                json_set(meta_json, '$.profit_snapshot.realized_profit_raw', ?2, '$.profit_snapshot.updated_at', ?3) END,
+              updated_at = ?3 WHERE liq_id = ?4",
+        )
+        .bind::<Text, _>(serde_json::to_string(&refill)?)
+        .bind::<Nullable<Text>, _>(profit)
+        .bind::<BigInt, _>(now)
+        .bind::<Text, _>(id)
+        .execute(conn)?;
     }
     Ok(())
 }
@@ -348,8 +331,8 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
         conn.batch_execute("ALTER TABLE liquidation_results ADD COLUMN resupply_json TEXT")?;
     }
     conn.batch_execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_refill_operation
-         ON liquidation_results(json_extract(resupply_json, '$.operation_id')) WHERE resupply_json IS NOT NULL;",
+        "CREATE INDEX IF NOT EXISTS idx_refill_pending ON liquidation_results(liq_id)
+         WHERE json_valid(resupply_json) AND json_type(resupply_json, '$.remaining') IS NOT NULL;",
     )?;
     Ok(())
 }

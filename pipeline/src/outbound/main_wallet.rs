@@ -148,14 +148,12 @@ async fn finish(
             return Err(format!("Main withdrawal {} still pending: {reason}", withdrawal.id));
         }
     };
-    store
-        .finish_main_attempt(&withdrawal.id, result.is_ok())
-        .map_err(|error| {
-            format!(
-                "Main withdrawal {} finished with {result:?}; journal update failed: {error}",
-                withdrawal.id
-            )
-        })?;
+    store.finish_main_withdrawal(&withdrawal.id).map_err(|error| {
+        format!(
+            "Main withdrawal {} finished with {result:?}; journal update failed: {error}",
+            withdrawal.id
+        )
+    })?;
     result
 }
 
@@ -331,17 +329,13 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
                 ctx.agent.read_ingress_status(withdrawal.ledger, &approval.id),
             )
             .await;
-            let charged = match status {
-                Ok(Ok(RequestStatusResponse::Rejected(_))) => false,
-                Ok(Ok(RequestStatusResponse::Replied(reply))) => {
-                    use icrc_ledger_types::icrc2::approve::ApproveError;
-                    !matches!(candid::decode_one::<Result<Nat, ApproveError>>(&reply.arg), Ok(Err(_)))
-                }
+            match status {
+                Ok(Ok(RequestStatusResponse::Rejected(_) | RequestStatusResponse::Replied(_))) => {}
                 Ok(Ok(RequestStatusResponse::Received | RequestStatusResponse::Processing)) => break,
                 _ if !approval.expired(now_ts()) => break,
-                _ => true,
-            };
-            store.finish_main_attempt(&withdrawal.id, charged)?;
+                _ => {}
+            }
+            store.finish_main_withdrawal(&withdrawal.id)?;
             break;
         }
         let Some(prepared) = withdrawal.prepared.as_ref() else {
@@ -385,33 +379,6 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
         break;
     }
     Ok(())
-}
-
-/// Verifies an operator transfer tagged for Main before making it available.
-pub(crate) async fn confirm_topup(ctx: &PipelineContext, ledger: Principal, block: u64) -> anyhow::Result<()> {
-    use anyhow::{Context, ensure};
-    let owner = ctx.config.liquidator_principal;
-    let store = SqliteWalStore::new(&ctx.config.db_path)?;
-    let history = IndexLedgerHistory::new(ctx.agent.clone());
-    let (entry, _) = history
-        .transfer_at(ledger, owner.into(), block)
-        .await
-        .map_err(anyhow::Error::msg)?
-        .context("top-up block not found")?;
-    ensure!(
-        entry.index == block
-            && is_default_account(&entry.to, owner)
-            && !is_default_account(&entry.from, owner)
-            && entry.amount != 0u8
-            && entry.memo.as_deref() == Some(b"liquidium-topup"),
-        "expected an incoming Main transfer with memo liquidium-topup"
-    );
-    store.record_topup_at(
-        ledger,
-        block,
-        &entry.amount,
-        (entry.timestamp_nanos.unwrap_or_default() / 1_000_000_000) as i64,
-    )
 }
 
 #[cfg(test)]

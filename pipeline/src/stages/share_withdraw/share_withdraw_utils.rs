@@ -3,11 +3,11 @@ use super::*;
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub(super) fn destination(&self, entry: &HeldRow) -> Principal {
-        if entry.wrapper.receipt.request.swap_args.is_some() {
-            self.trader
-        } else {
-            self.liquidator
-        }
+        entry
+            .wrapper
+            .receipt
+            .request
+            .share_withdrawal_destination(self.liquidator, self.trader)
     }
 
     /// Returns the least withdraw that the bot sends for the row's collateral.

@@ -223,7 +223,7 @@ impl SqliteWalStore {
                 let Ok(meta) = super::liquidation_metadata(&row.meta_json) else { continue };
                 let Some(holding) = &meta.share_holding else { continue };
                 let request = &meta.receipt.request;
-                let destination = if request.swap_args.is_some() { trader } else { main };
+                let destination = request.share_withdrawal_destination(main, trader);
                 if holding.pool == query.pool && destination == query.destination
                     && request.collateral_asset.asset_id() == query.token.asset_id()
                 {

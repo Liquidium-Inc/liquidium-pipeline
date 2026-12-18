@@ -29,7 +29,7 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 - **Pipeline Architecture** — Composable async stages for discovery, strategy filtering, execution, multi-venue swap finalization, and CSV export.
 - **Multi-Venue Swaps** — Configurable ordered venues across ICPSwap, MEXC, Rift, and Kraken (`ENABLED_SWAP_VENUES`).
 - **Multi-Chain Bridges** — Built-in ckETH/ckERC20, ckBTC, and ckSOL bridge settlement backends.
-- **Multi-Account Isolation** — Separate liquidator, trader, recovery, per-liquidation ICPSwap child, and bridge identities derived from one mnemonic.
+- **Multi-Account Isolation** — Separate liquidator, Resupply, trader, recovery, per-liquidation ICPSwap child, and bridge identities derived from one mnemonic.
 - **Persistent SQLite WAL** — Resumable, crash-safe execution with operator reconciliation for ambiguous custody.
 - **CLI & Attachable TUI** — Manage daemon pause/resume, balances, withdrawals, reconciliation, and identities.
 
@@ -63,7 +63,7 @@ flowchart LR
 | Responsibility | Entry point | Decision |
 |---|---|---|
 | Discovery and pricing | [Liquidation loop](pipeline/src/commands/liquidation_loop.rs) and [strategy](pipeline/src/stages/simple_strategy.rs) | Choose the largest feasible offer, breaking ties in configured order. |
-| Accounting | [Accounting](pipeline/src/accounting.rs) and [journal](pipeline/src/persistance/liquidation_intake.rs) | Calculate capacity per Main account and ledger or per profile and pool. Recheck competing claims at admission. |
+| Accounting | [Accounting](pipeline/src/accounting.rs) and [journal](pipeline/src/persistance/liquidation_intake.rs) | Calculate capacity by wallet and ledger or by profile and pool. Recheck competing claims at admission. |
 | Execution | [Executor](pipeline/src/stages/executor) | Protect the borrower and debt pool across both funding modes. Save the exact request and claim before submission. |
 | Recovery | [Execution worker](pipeline/src/commands/execution_worker.rs) | Check uncertain requests independently of the next discovery cycle. Keep their claims until evidence settles them. |
 | Settlement | [Share watcher](pipeline/src/stages/share_withdraw) and [finalizer](pipeline/src/stages/finalize.rs) | Track collateral, swaps and refills separately from accepted repayments. |
@@ -108,9 +108,10 @@ flowchart TD
     U -->|Shares| W[Record holding and withdraw when liquidity returns]
     W --> V
     V --> X{Original funding source}
-    X -->|Wallet| Y[Keep existing proceeds destination]
-    X -->|Supply| Z[Journal resupply of recovered debt tokens and profit]
-    Z --> AA[Confirm deposit credit without duplicate transfers]
+    X -->|Wallet| Y[Return debt tokens to Main]
+    X -->|Supply| Z[Record confirmed debt tokens in Resupply]
+    Z --> Refill[Refill the original position as capacity opens]
+    Refill --> AA[Confirm deposit credit without duplicate transfers]
 ```
 
 ---
@@ -159,7 +160,7 @@ See [`config.env`](config.env) for the complete, annotated list of configuration
 - **Funding order.** Set `LIQUIDATION_PREFERENCE=wallet,supply`, `supply,wallet`, or a single source. The bot uses the largest feasible repayment from one source, breaking ties in configured order. It recalculates collateral and profit for smaller offers. An unresolved repayment excludes only another attempt on the same borrower and debt pool and the funds claimed by that request.
 - **Supply account.** The bot uses the ICP caller's registered lending profile. Set `LIQUIDATION_FUNDING_PROFILE` to pin it. The profile must have no outstanding debt, differ from the borrower, and cover the full offer in the debt asset. Frozen pools can still qualify for supply-funded liquidations.
 - **Supply authorization.** `SUPPLY_COLLATERAL_SLIPPAGE_BPS` defaults to `500` and applies to gross collateral after share rounding. `SUPPLY_LIQUIDATION_EXPIRY_SECS` defaults to `120` and accepts `1` to `300` seconds. Emergency-pause permissions apply to the caller principal.
-- **Replenishment.** After a supply-funded liquidation settles, the bot reserves the confirmed debt-token proceeds, including profit, and deposits them into the funding profile after fees. Wallet liquidations, Main withdrawals and new deposits can use the verified remainder after claims and fees. A confirmed transfer retires the Main claim. The next position read includes newly credited shares. Proceeds too small to cover both fees stay in the wallet.
+- **Replenishment.** Supply-funded liquidations return debt tokens and profit to Resupply. The worker retries unspent proceeds on later ticks, even after a restart or without a new liquidation. A full or frozen pool leaves the funds in Resupply and the pool available for other operations. The next position read includes newly credited shares.
 
 ### Parked Rows & Operator Reconciliation
 
@@ -197,7 +198,9 @@ For a signed wallet request whose certified status is unknown or done after expi
 
 ## Identity Management
 
-All operational (liquidator, trader, recovery subaccount, per-liquidation ICPSwap children) and bridge (EVM, ICP, BTC, Solana) keys are deterministically derived from `MNEMONIC_FILE` (see `connectors/src/crypto/derivation.rs`).
+All operational (liquidator, trader, Resupply, recovery subaccount, per-liquidation ICPSwap children) and bridge (EVM, ICP, BTC, Solana) keys are deterministically derived from `MNEMONIC_FILE` (see `connectors/src/crypto/derivation.rs`).
+
+Main, Trader and Resupply use the ICP derivation helper with paths `m/44'/60'/0'/0/0`, `m/44'/60'/0'/0/1` and `m/44'/60'/0'/0/2` respectively. Main remains the Lending caller. Only automatic refills spend Resupply. If your exchange restricts withdrawal destinations, allow the Resupply address for the assets you use before enabling supply funding.
 
 ```bash
 # Generate a new BIP39 mnemonic
@@ -238,7 +241,7 @@ LIQUIDATION_PREFERENCE=supply,wallet liquidator liquidation-dry-run \
 
 The command uses read-only canister calls and opens `DB_PATH` read-only if it exists. It reports the funding selection, caller and profile, payout mode, native amounts, and supply authorization lifetime. Quotes use the current on-chain price and position views. The daemon checks the reservation again before it submits.
 
-Supply quotes budget both the transfer and sweep fee. After a refill completes, the worker appends one `ResupplyFee` entry to `executions.csv` with `resupply:<liquidation-id>` in the transaction column. Sum realized profit across all entries and exclude fee entries from trade counts. The TUI does this automatically.
+Supply quotes budget both the transfer and sweep fee. After a refill completes, the worker splits both fees in proportion to each liquidation’s contribution. It appends each nonzero charge to `executions.csv` as a `ResupplyFee` entry with `resupply:<liquidation-id>:<operation-id>` in the transaction column. A partial refill and a later refill of the remainder have distinct operation IDs. Sum realized profit across all entries and exclude fee entries from trade counts. The TUI does this automatically.
 
 ### Reconcile a missing wallet offer
 
@@ -291,19 +294,15 @@ When Lending confirms a share payout, the bot reserves up to one share per nativ
 
 A manual withdrawal of `all` uses only free shares. Once Lending accepts a withdrawal the bot tracks its payout separately. A direct payout must match its memo. A combined sweep must account for every input and the actual fee, including any balance carried over from a skipped sweep. The journal saves all members together. Closing an unresolved payout records a reason without reporting any tokens received.
 
-Main funding starts with a fresh ledger balance. The bot subtracts pending debits, fees, refill reservations and unverified incoming proceeds. A missing reply can temporarily reduce the amount available twice if the ledger has already applied the debit. For example, a balance of 70 with a pending 30 leaves 40 available until the outcome is confirmed.
+Main funding starts with a fresh ledger balance. The bot subtracts pending wallet repayments, Main sends, manual deposits from Main and their fees. For example, a balance of 70 with a pending 30 leaves 40 available until the outcome is confirmed. A top-up is available on the next fresh read. The existing `liquidation_intents` journal also records Main sends and approval fees under separate statuses so the liquidation worker skips them.
 
-The existing `liquidation_intents` journal also records Main sends, approval fees and verified top-ups. Main entries use separate statuses so the liquidation worker skips them. If a send times out, use its original ID to check the outcome before submitting another transfer.
+Wallet-funded liquidations return debt tokens to Main. Supply-funded liquidations return them to Resupply. If the collateral is already the debt asset, the token payout or share withdrawal goes directly to that wallet. Otherwise Trader receives the collateral and the swap sends the output to the chosen wallet.
 
-For supply-funded liquidations, the intent holds the signed request and the shares reserved at signing. The liquidation result records confirmed proceeds and the refill ID. The supply operation with that ID tracks the deposit through completion.
+The liquidation journal records the original proceeds and how much remains. The worker combines proceeds only for the same Resupply wallet, ledger, pool and Lending profile, taking the oldest first. It limits each debit to the confirmed proceeds and the live balance after pending transfers. The net deposit must fit under the pool cap after both fees. Amounts too small to mint shares wait for more proceeds.
 
-Before a supply-funded swap can return debt tokens to Main, the finalizer saves the free balance in the existing intent. The [reconciler](pipeline/src/accounting/reconciler.rs) first subtracts confirmed refills and same-token collateral. It then reserves the increase above the lowest adjusted opening balance, up to the combined expected swap output. If an estimate is unavailable, it protects the full increase. For example, with 100 free, 50 reserved for a confirmed refill and 20 expected from another swap, a balance of 170 leaves 100 available. A confirmed debit lowers the opening balance unless the opening read already included it. A rejected send leaves it unchanged.
+The worker saves the exact transfer and each contribution together before sending. A pending transfer claims its amount and fee only on that ledger in Resupply. A definite refusal makes the proceeds eligible again. An unknown outcome keeps the original transfer reserved. Once the transfer lands, the worker waits for the Lending deposit event before deducting the contributions and recording fees. A delayed swap or refill leaves Main available. For example, if Main holds 100 and Resupply holds 30 with a pending transfer costing 30, the full 100 in Main can fund another liquidation.
 
-For example, Main starts at 100 and a transfer of 30 lands before the swap sees 70. Until the transfer is confirmed, its claim still leaves only 40 spendable. Confirmation restores 70 available. The bot applies this adjustment only if the drop exactly matches all outstanding debits with no intervening journal settlement. If the evidence is incomplete, it keeps the conservative estimate. The balance alone never releases a claim.
-
-Same-token returns use the planned repayment plus positive expected profit or the minimum collateral, whichever is larger, until Lending replies. Estimates can differ from actual proceeds. An outside withdrawal can mask a return and a top-up can look like one. This calculation sizes offers. Only settlement evidence confirms a refill.
-
-The Balances view shows pending claims and expected returns. Send an independent top-up with memo `liquidium-topup` and run `liquidator main-topup <ledger> <block>` to verify it. Each verified block raises the opening balance once for swaps that started before the transfer. Spending remains capped by the live balance.
+Use `liquidator account show` to check the addresses, and `liquidator balance` or the TUI Balances view to check both balances. A saved refill with a different recipient requires review. The worker never switches its source wallet.
 
 The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
 

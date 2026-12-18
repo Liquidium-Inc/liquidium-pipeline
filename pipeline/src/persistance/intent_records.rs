@@ -16,7 +16,6 @@ pub enum LiquidationIntentStatus {
     Ambiguous = 3,
     MainPending = 4,
     MainResolved = 5,
-    MainTopUp = 6,
 }
 
 impl TryFrom<i32> for LiquidationIntentStatus {
@@ -30,7 +29,6 @@ impl TryFrom<i32> for LiquidationIntentStatus {
             3 => Ok(Self::Ambiguous),
             4 => Ok(Self::MainPending),
             5 => Ok(Self::MainResolved),
-            6 => Ok(Self::MainTopUp),
             _ => anyhow::bail!("unknown liquidation intent status {value}"),
         }
     }

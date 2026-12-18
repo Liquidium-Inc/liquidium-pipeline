@@ -138,6 +138,14 @@ where
     R: TokenRegistryTrait,
     U: CollateralServiceTrait,
 {
+    /// Returns the account that receives the debt asset after liquidation.
+    fn proceeds_owner(&self, funding: SelectedFunding) -> Principal {
+        match funding {
+            SelectedFunding::Wallet => self.config.get_liquidator_principal(),
+            SelectedFunding::Supply { .. } => self.config.get_resupply_principal(),
+        }
+    }
+
     pub fn new(
         config: Arc<C>,
         registry: Arc<R>,
@@ -593,8 +601,7 @@ where
                     debt_pool_id: debt_position.pool_id,
                     collateral_pool_id: debt_position.pool_id,
                     debt_amount: repay_amount.clone(),
-                    // No swap follows, so the main account that paid gets it back directly (audit L03).
-                    receiver_address: self.config.get_liquidator_principal(),
+                    receiver_address: self.proceeds_owner(selection.funding),
                     buy_bad_debt: true,
                     collateral_share_receiver: None,
                 },
@@ -866,6 +873,7 @@ where
             let price_coll_ray = estimation.ref_price.clone();
             let price_debt_ray = estimation.debt_price.clone();
             let max_slippage_bps = self.config.get_max_allowed_dex_slippage();
+            let proceeds_owner = self.proceeds_owner(selection.funding);
             let swap_needed = estimation.received_collateral != 0u32 && !same_asset;
             let (swap_args, amount_received, price) = if !swap_needed {
                 (None, amount_in.value.clone(), 1f64)
@@ -874,7 +882,7 @@ where
                     pay_asset: collateral_token.asset_id(),
                     pay_amount: amount_in.clone(),
                     receive_asset: repayment_token.asset_id(),
-                    receive_address: Some(self.config.get_liquidator_principal().to_string()),
+                    receive_address: Some(proceeds_owner.to_text()),
                     max_slippage_bps: Some(max_slippage_bps),
                     venue_hint: None,
                 };
@@ -973,12 +981,11 @@ where
                 .map_err(|error| error.to_string())?;
 
             // The trader account receives collateral for a swap (audit L03).
-            // A share payout credits the resolved lending profile; change still goes to the main account.
             let pays_trader = swap_args.is_some() && collateral_share_receiver.is_none();
             let collateral_receiver = if pays_trader {
                 self.config.get_trader_principal()
             } else {
-                self.config.get_liquidator_principal()
+                proceeds_owner
             };
             result.push(ExecutorRequest {
                 funding: selection.funding,
@@ -1502,6 +1509,8 @@ mod tests {
         let mut cfg = MockConfigTrait::new();
         cfg.expect_get_trader_principal().return_const(p("aaaaa-aa"));
         cfg.expect_get_liquidator_principal().return_const(p("2vxsx-fae"));
+        cfg.expect_get_resupply_principal()
+            .return_const(Principal::from_slice(&[21]));
         cfg.expect_should_buy_bad_debt().return_const(false);
         cfg.expect_get_max_allowed_dex_slippage().return_const(2000u32);
         cfg.expect_get_lending_canister()
@@ -1632,7 +1641,7 @@ mod tests {
             ("supply,wallet", SelectedFunding::Supply { profile }),
         ] {
             for liquidity in [0u64, 200_000_000] {
-                let (strategy, user) = swap_case();
+                let (strategy, mut user) = swap_case();
                 let debt = &user.positions[0];
                 let AssetType::CkAsset(ledger) = debt.asset_type else {
                     panic!("expected ICP debt ledger");
@@ -1651,11 +1660,11 @@ mod tests {
                 let mut positions = MockSharePositions::new();
                 positions
                     .expect_available_liquidity()
-                    .once()
+                    .times(2)
                     .returning(move |_| Ok(liquidity.into()));
                 positions
                     .expect_position()
-                    .times(usize::from(expected != SelectedFunding::Wallet))
+                    .times(2 * usize::from(expected != SelectedFunding::Wallet))
                     .returning(move |_, _, ledger| {
                         Ok(crate::liquidation::share_position_adapter::SharePosition {
                             ledger,
@@ -1665,18 +1674,33 @@ mod tests {
                         })
                     });
                 let positions = Arc::new(positions);
-                let planned = strategy
+                let strategy = strategy
                     .with_funding(
                         FundingConfig::parse(Some(preference), None, None, None).unwrap(),
                         eligible,
                         LiquidityPayoutPolicy::new(positions.clone(), 0),
                     )
-                    .with_share_payout(profile, LiquidityPayoutPolicy::new(positions, 0))
-                    .process(&vec![user])
-                    .await
-                    .unwrap();
+                    .with_share_payout(profile, LiquidityPayoutPolicy::new(positions, 0));
+                let planned = strategy.process(&vec![user.clone()]).await.unwrap();
                 assert_eq!(planned.len(), 1);
                 assert_eq!(planned[0].funding, expected);
+                let main = p("2vxsx-fae");
+                let trader = p("aaaaa-aa");
+                let owner = if expected == SelectedFunding::Wallet {
+                    main
+                } else {
+                    Principal::from_slice(&[21])
+                };
+                let request = &planned[0];
+                assert_eq!(
+                    request.swap_args.as_ref().unwrap().receive_address,
+                    Some(owner.to_text())
+                );
+                assert_eq!(request.share_withdrawal_destination(main, trader), trader);
+                assert_eq!(
+                    request.liquidation.receiver_address,
+                    if liquidity == 0 { owner } else { trader }
+                );
                 assert_eq!(
                     planned[0].liquidation.collateral_share_receiver,
                     (liquidity == 0).then_some(profile)
@@ -1685,6 +1709,25 @@ mod tests {
                     assert!(!planned[0].debt_approval_needed);
                     assert_eq!(planned[0].min_collateral_amount, Nat::from(190_000_000u64));
                 }
+
+                user.positions[1] = mk_position(
+                    user.positions[1].pool_id,
+                    user.account,
+                    ledger,
+                    0,
+                    200_000_000,
+                    Assets::USDC,
+                );
+                let direct = strategy.process(&vec![user]).await.unwrap();
+                assert_eq!(direct.len(), 1);
+                assert_eq!(direct[0].funding, expected);
+                assert_eq!(
+                    direct[0].liquidation.collateral_share_receiver,
+                    (liquidity == 0).then_some(profile)
+                );
+                assert!(direct[0].swap_args.is_none());
+                assert_eq!(direct[0].liquidation.receiver_address, owner);
+                assert_eq!(direct[0].share_withdrawal_destination(main, trader), owner);
             }
         }
     }

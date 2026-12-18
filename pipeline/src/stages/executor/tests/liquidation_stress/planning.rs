@@ -69,6 +69,12 @@ async fn plan(fixture: &Arc<Fixture>, mode: Mode) -> Vec<ExecutorRequest> {
     let plans = strategy.process(&users).await.unwrap();
     assert_eq!(plans.len(), users.len());
     for req in &plans {
+        let owner = if mode.supply() {
+            Principal::from_slice(&[21])
+        } else {
+            Principal::anonymous()
+        };
+        assert_eq!(req.swap_args.as_ref().unwrap().receive_address, Some(owner.to_text()));
         assert_eq!(req.liquidation.collateral_share_receiver.is_some(), mode.shares());
         assert_eq!(matches!(req.funding, SelectedFunding::Supply { .. }), mode.supply());
     }

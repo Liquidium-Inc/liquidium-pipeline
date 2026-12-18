@@ -2,7 +2,7 @@
 use super::{supply_authorization::funding_profile, *};
 use crate::{
     liquidation::{
-        funding_policy::MainFunds,
+        funding_policy::WalletFunds,
         intent_recovery::IntentRecovery,
         share_position_adapter::{MockSharePositions, SharePosition, WithdrawAccepted},
         supply_reservations::SupplyPositionKey,
@@ -156,8 +156,8 @@ impl Fixture {
             .unwrap()
     }
 
-    fn main(&self, i: usize) -> MainFunds {
-        MainFunds::preview(
+    fn main(&self, i: usize) -> WalletFunds {
+        WalletFunds::preview(
             &self.wal,
             self.chain.owner(),
             ledger(i),

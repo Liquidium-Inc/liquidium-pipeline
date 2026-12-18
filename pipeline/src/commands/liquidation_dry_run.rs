@@ -196,7 +196,7 @@ async fn quote(
         }
         let available = match &reservations.0 {
             Some(wal) => {
-                crate::liquidation::funding_policy::MainFunds::preview(wal, caller, ledger, balance)?.available()
+                crate::liquidation::funding_policy::WalletFunds::preview(wal, caller, ledger, balance)?.available()
             }
             None => balance,
         };

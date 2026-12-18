@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use candid::{Nat, Principal};
+use candid::Nat;
 use diesel::{
     prelude::*,
     sql_types::{BigInt, Bool, Integer, Text},
@@ -43,8 +43,6 @@ pub(crate) enum SupplyJournalBlock {
     InvalidWithdrawalClaim { position: SupplyPositionKey },
     #[error("supply position {position:?} has collateral whose share count has not been reconciled")]
     UnattributedCollateral { position: SupplyPositionKey },
-    #[error("wallet funds on ledger {ledger} are reserved for supply replenishment")]
-    WalletProceedsReserved { ledger: Principal },
 }
 
 /// Identifies settled debits and held collateral before a confirmed position read.

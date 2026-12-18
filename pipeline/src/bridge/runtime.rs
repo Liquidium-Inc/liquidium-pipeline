@@ -134,7 +134,8 @@ impl BridgeRuntime {
                 bridge_solana_address.clone(),
                 DEFAULT_SOLANA_BRIDGE_FEE_BUFFER_LAMPORTS,
             )
-            .with_repayment_owner(config.liquidator_principal),
+            .with_repayment_owner(config.liquidator_principal)
+            .with_repayment_owner(config.resupply_principal),
         );
         Ok(Arc::new(Self {
             backend: Arc::new(RoutedBridgeBackend {

@@ -2943,15 +2943,12 @@ mod share_row_reconcile {
         use crate::liquidation::collateral_payout_utils::CollateralPayoutError;
 
         let credited = Principal::management_canister();
-        for (mismatch, expected) in [
-            (CollateralPayoutError::MissingShareProfile, "liquidator's main account"),
-            (
-                CollateralPayoutError::WrongProfile {
-                    requested: Principal::anonymous(),
-                    credited,
-                },
-                "does not mean that tokens arrived in the main account",
-            ),
+        for mismatch in [
+            CollateralPayoutError::MissingShareProfile,
+            CollateralPayoutError::WrongProfile {
+                requested: Principal::anonymous(),
+                credited,
+            },
         ] {
             let mut receipt = share_request_receipt();
             receipt.status = ExecutionStatus::CollateralPayoutMismatch(mismatch);
@@ -2968,7 +2965,10 @@ mod share_row_reconcile {
                 .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
                 .await
                 .expect_err("the release is refused");
-            assert!(error.contains(expected), "{error}");
+            assert!(
+                error.contains(&receipt.request.liquidation.receiver_address.to_text()),
+                "{error}"
+            );
             assert_eq!(status(&wal), ResultStatus::OperatorRequired);
         }
     }
@@ -3104,7 +3104,12 @@ mod share_row_reconcile {
             .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
             .await
             .expect("release");
-        assert!(report.contains("paid the collateral as tokens"), "{report}");
+        let receiver = receipt.request.liquidation.receiver_address;
+        assert!(
+            report.contains(&format!("requested token receiver {receiver}")),
+            "{report}"
+        );
+        assert!(report.contains("swaps spend collateral from Trader"), "{report}");
         assert_eq!(status(&wal), ResultStatus::Enqueued);
     }
 

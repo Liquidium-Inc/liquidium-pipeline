@@ -188,27 +188,6 @@ pub struct HoldingAttempt {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait WalStore: Send + Sync {
-    /// Returns a checkpoint only before the first swap that can deliver proceeds to Main.
-    async fn swap_checkpoint(
-        &self,
-        _id: &str,
-        _owner: candid::Principal,
-        _ledger: candid::Principal,
-    ) -> Result<Option<crate::accounting::SwapCheckpoint>> {
-        anyhow::bail!("swap accounting is unavailable in this store")
-    }
-
-    /// Saves the pre-swap observation if the same journal state still applies.
-    async fn save_swap_opening(
-        &self,
-        _id: &str,
-        _before: crate::accounting::SwapCheckpoint,
-        _observed: candid::Nat,
-        _expected: Option<candid::Nat>,
-    ) -> Result<()> {
-        anyhow::bail!("swap accounting is unavailable in this store")
-    }
-
     /// Returns true while an unresolved supply-funded liquidation can change the pool's shares.
     async fn pending_supply_share_change(&self, pool: candid::Principal) -> Result<bool>;
     /// Returns pools with an unbounded withdrawal on any page of held or parked rows.

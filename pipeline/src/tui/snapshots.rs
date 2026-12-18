@@ -46,8 +46,9 @@ pub(super) async fn fetch_balances_snapshot(
             .then(a.address.cmp(&b.address))
     });
 
-    let (main_results, trader_results, recovery_results, bridge_results) = tokio::join!(
+    let (main_results, resupply_results, trader_results, recovery_results, bridge_results) = tokio::join!(
         ctx.main_service.sync_assets(&asset_ids),
+        ctx.resupply_service.sync_assets(&asset_ids),
         ctx.trader_service.sync_assets(&asset_ids),
         ctx.recovery_service.sync_assets(&asset_ids),
         ctx.bridge_service.sync_assets(&asset_ids),
@@ -65,23 +66,17 @@ pub(super) async fn fetch_balances_snapshot(
         rows.push(BalanceRowData {
             asset: asset_id.clone(),
             main: main_cell,
-            funding: wallet.as_ref().and_then(|store| {
-                let ledger = Principal::from_text(&asset_id.address).ok()?;
-                let journal = store.main_obligations(ctx.config.liquidator_principal, ledger).ok()?;
-                let mut details = format!("Main reserved for resupply {} raw", journal.reserved);
-                if journal.incoming.collateral != 0u8 {
-                    details.push_str(&format!(" · pending collateral {} raw", journal.incoming.collateral));
+            funding: Principal::from_text(&asset_id.address).ok().map(|ledger| {
+                let mut details = format!("Resupply {}", format::format_balance_result(resupply_results.get(idx)));
+                if let Some(journal) = wallet
+                    .as_ref()
+                    .and_then(|store| store.main_obligations(ctx.config.liquidator_principal, ledger).ok())
+                {
+                    for debit in journal.debits {
+                        details.push_str(&format!(" · Main claimed {} by {}", debit.amount, debit.id.id()));
+                    }
                 }
-                for (id, claim) in journal.incoming.swaps {
-                    let expected = claim
-                        .expected
-                        .map_or_else(|| "unknown".into(), |amount| amount.to_string());
-                    details.push_str(&format!(" · expected {expected} by {id} · verify top-ups"));
-                }
-                for debit in journal.debits {
-                    details.push_str(&format!(" · claimed {} by {}", debit.amount, debit.id.id()));
-                }
-                Some(details)
+                details
             }),
             trader: trader_cell,
             recovery: recovery_cell,

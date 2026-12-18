@@ -1,4 +1,4 @@
-//! Advances saved manual supply operations from the execution worker.
+//! Advances manual operations and automatic refills from the execution worker.
 use super::{share_position_adapter::LendingSharePositions, supply_lock};
 use crate::{
     context::PipelineContext,
@@ -8,7 +8,7 @@ use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerH
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -41,7 +41,6 @@ pub use state::{SupplyAction, SupplyCommand, SupplyError, SupplyOperation, Suppl
 
 const OPERATION_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const TICK_BUDGET: Duration = Duration::from_secs(60);
-const RESUPPLY_START_BUDGET: Duration = Duration::from_secs(10);
 const OPERATION_REVIEW_SECS: i64 = 3_600;
 pub(crate) const CLOCK_MARGIN_SECS: i64 = 120;
 const LEDGER_WINDOW_SECS: i64 = 86_400;
@@ -59,7 +58,7 @@ pub struct SupplyOperations {
     wal: Arc<SqliteWalStore>,
     positions: LendingSharePositions<ic_agent::Agent>,
     history: Arc<IndexLedgerHistory<ic_agent::Agent>>,
-    resupply_cursor: AtomicI64,
+    resupply_cursor: AtomicUsize,
     operation_cursor: AtomicUsize,
 }
 
@@ -77,7 +76,7 @@ impl SupplyOperations {
             wal,
             positions,
             history,
-            resupply_cursor: AtomicI64::new(0),
+            resupply_cursor: AtomicUsize::new(0),
             operation_cursor: AtomicUsize::new(0),
         })
     }
@@ -145,32 +144,46 @@ impl SupplyOperations {
         Ok(())
     }
 
-    /// Visits queued refills in bounded pages so busy pools leave time for other supply work.
+    /// Prepares independent pools concurrently and rotates past slow reads on later ticks.
     async fn start_queued_resupplies(&self) -> anyhow::Result<()> {
+        use futures::{stream, StreamExt};
         let started = Instant::now();
-        let page = self
-            .wal
-            .queued_resupply_after(self.resupply_cursor.load(Ordering::Relaxed))?;
-        if page.is_empty() {
-            self.resupply_cursor.store(0, Ordering::Relaxed);
-        }
-        for (cursor, deposit) in page {
-            let remaining = RESUPPLY_START_BUDGET.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                break;
+        let config = &self.ctx.config;
+        let mut batches = self.wal.queued_resupply()?;
+        batches.retain(|batch| {
+            let matches = batch.proceeds.owner == config.resupply_principal;
+            if !matches {
+                tracing::warn!(pool = %batch.proceeds.pool, owner = %batch.proceeds.owner, "Refill belongs to another wallet");
             }
-            self.resupply_cursor.store(cursor, Ordering::Relaxed);
-            let pool = deposit.proceeds.pool;
-            let Ok(_guard) =
-                tokio::time::timeout(remaining.min(Duration::from_secs(1)), supply_lock::acquire(pool)).await
-            else {
-                continue;
-            };
-            if deposit.proceeds.owner == self.ctx.config.liquidator_principal {
-                self.wal
-                    .start_resupply(deposit, self.ctx.config.lending_canister, &self.ctx.config.ic_url)?;
-            }
+            matches
+        });
+        if batches.is_empty() {
+            return Ok(());
         }
+        let start = self.resupply_cursor.load(Ordering::Relaxed) % batches.len();
+        batches.rotate_left(start);
+        stream::iter(batches)
+            .for_each_concurrent(4, |batch| async move {
+                let remaining = OPERATION_STEP_TIMEOUT.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return;
+                }
+                self.resupply_cursor.fetch_add(1, Ordering::Relaxed);
+                let pool = batch.proceeds.pool;
+                let mut operation =
+                    batch.into_operation(config.liquidator_principal, config.lending_canister, &config.ic_url);
+                match tokio::time::timeout(remaining, self.prepare(&mut operation)).await {
+                    Ok(Ok(())) if matches!(operation.phase, SupplyPhase::Funding { .. }) => {
+                        if let Err(error) = self.wal.start_resupply(operation) {
+                            tracing::warn!(%pool, %error, "Could not reserve refill");
+                        }
+                    }
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%pool, %error, "Refill preparation deferred"),
+                    Err(_) => tracing::warn!(%pool, "Refill preparation timed out"),
+                }
+            })
+            .await;
         Ok(())
     }
 
@@ -196,7 +209,7 @@ impl SupplyOperations {
             operation = reload_timed_out_operation(&self.wal, &saved.request.id)?;
         }
         if let Err(error) = self.wal.save_supply_operation(&operation) {
-            if error.is::<crate::persistance::main_transfers::MainWalletHold>() {
+            if error.is::<crate::persistance::main_transfers::WalletHold>() {
                 tracing::debug!(operation_id = %saved.request.id, %error, "Deferring supply funding");
                 return Ok(());
             }
@@ -216,7 +229,7 @@ impl SupplyOperations {
                 operation_id = %operation.request.id,
                 pool = %operation.request.pool,
                 status = operation.status(),
-                "Manual supply operation changed status"
+                "Supply operation changed status"
             );
         }
         Ok(())
@@ -224,6 +237,10 @@ impl SupplyOperations {
 
     /// Stops on configuration changes and parks unresolved failures after the review deadline.
     async fn advance_operation(&self, operation: &mut SupplyOperation) {
+        if !operation.valid_refill_source(self.ctx.config.resupply_principal) {
+            operation.park("refill source changed; verify the saved transfer before rechecking");
+            return;
+        }
         if operation.owner != self.ctx.config.liquidator_principal
             || operation.lending_canister != self.ctx.config.lending_canister
             || operation.ic_url != self.ctx.config.ic_url

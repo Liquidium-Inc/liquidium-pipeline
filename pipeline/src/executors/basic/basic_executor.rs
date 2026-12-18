@@ -215,7 +215,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             let bytes = self.agent.call_signed_update(&update).await?;
             let reply = candid::decode_one::<Result<Nat, ApproveError>>(&bytes).map_err(|error| error.to_string())?;
             store
-                .finish_main_attempt(&operation.id, reply.is_ok())
+                .finish_main_withdrawal(&operation.id)
                 .map_err(|error| error.to_string())?;
             reply
         } else {

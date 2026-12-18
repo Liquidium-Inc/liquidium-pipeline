@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SupplyWallet {
     Main,
+    Resupply,
     Trader,
     Recovery,
     Bridge,
@@ -24,6 +25,7 @@ impl SupplyWallet {
     pub fn account(self, ctx: &PipelineContext) -> Account {
         match self {
             Self::Main => ctx.config.liquidator_principal.into(),
+            Self::Resupply => ctx.config.resupply_principal.into(),
             Self::Trader => ctx.config.trader_principal.into(),
             Self::Recovery => ctx.config.get_recovery_account(),
             Self::Bridge => ctx.config.bridge_ic_account(),
@@ -35,6 +37,17 @@ impl SupplyWallet {
 pub enum SupplyAction {
     Deposit { source: SupplyWallet },
     Withdraw,
+}
+
+impl SupplyAction {
+    pub(super) fn uses_resupply(&self) -> bool {
+        matches!(
+            self,
+            Self::Deposit {
+                source: SupplyWallet::Resupply
+            }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,10 +177,8 @@ pub struct SupplyOperation {
     pub(crate) deposit_profile: Option<Principal>,
     #[serde(default)]
     pub(crate) transfer_ingress: Option<ic_agent::RequestId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) debit_read: Option<crate::accounting::wallet::DebitRead>,
     #[serde(skip)]
-    pub(crate) main_funds: Option<crate::liquidation::funding_policy::MainFunds>,
+    pub(crate) wallet_funds: Option<crate::liquidation::funding_policy::WalletFunds>,
     /// Restores existing deposits as replays because their first send may have run.
     #[serde(default)]
     pub(super) funding_attempt: LedgerTransferAttempt,
@@ -177,11 +188,21 @@ pub struct SupplyOperation {
     pub(super) deposit_sweep: Option<u64>,
     #[serde(default)]
     pub(crate) resupply: Option<crate::persistance::resupply::ResupplyDeposit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) resupply_wallet_debit: Option<candid::Nat>,
 }
 
 impl SupplyOperation {
+    /// Allows Resupply to sign only the refill recorded for this account and pool.
+    pub(crate) fn valid_refill_source(&self, owner: Principal) -> bool {
+        match &self.resupply {
+            Some(deposit) => {
+                self.request.action.uses_resupply()
+                    && deposit.proceeds.owner == owner
+                    && deposit.proceeds.pool == self.request.pool
+            }
+            None => !self.request.action.uses_resupply(),
+        }
+    }
+
     pub fn new(request: SupplyRequest, owner: Principal, lending_canister: Principal, ic_url: String) -> Self {
         Self {
             request,
@@ -198,13 +219,11 @@ impl SupplyOperation {
             withdrawal_claim: None,
             deposit_profile: None,
             transfer_ingress: None,
-            main_funds: None,
-            debit_read: None,
+            wallet_funds: None,
             credit_event_cursor: None,
             deposit_sweep: None,
             funding_attempt: LedgerTransferAttempt::First,
             resupply: None,
-            resupply_wallet_debit: None,
         }
     }
 

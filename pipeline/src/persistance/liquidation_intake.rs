@@ -9,7 +9,7 @@ use diesel::{
 use ic_agent::agent::signed::SignedUpdate;
 
 use crate::{
-    accounting::wallet::{DebitId, DebitRead, Spend},
+    accounting::wallet::Wallet,
     executors::executor::ExecutorRequest,
     liquidation::{
         funding_policy::SelectedFunding,
@@ -25,10 +25,7 @@ use crate::{
 
 use crate::liquidation::collateral_payout_utils::{CollateralPayout, classify_collateral_payout};
 
-use super::{
-    sqlite::SqliteWalStore,
-    supply_reservations::{self, SupplyJournalBlock},
-};
+use super::{sqlite::SqliteWalStore, supply_reservations};
 use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, TransferStatus};
 
 #[path = "liquidation_intake/main_transfers.rs"]
@@ -204,20 +201,10 @@ pub(super) struct IntentScope {
     pub debt_pool: Principal,
     pub ledger: Option<Principal>,
     pub debit: candid::Nat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub debit_read: Option<DebitRead>,
     pub collateral_pool: Principal,
     pub receiver: Option<Principal>,
-    pub proceeds: MainProceeds,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supply_claim: Option<supply_reservations::SupplyClaim>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(super) enum MainProceeds {
-    None,
-    Collateral,
-    Swap,
 }
 
 impl IntentScope {
@@ -230,12 +217,6 @@ impl IntentScope {
     }
 
     pub fn from_request(request: &ExecutorRequest) -> Self {
-        let debt = request.debt_asset.asset_id();
-        let proceeds = match &request.swap_args {
-            Some(swap) if swap.receive_asset == debt && swap.receive_address.is_some() => MainProceeds::Swap,
-            None if request.collateral_asset.asset_id() == debt => MainProceeds::Collateral,
-            _ => MainProceeds::None,
-        };
         let liquidation = &request.liquidation;
         Self {
             funding: request.funding,
@@ -245,9 +226,7 @@ impl IntentScope {
             debit: liquidation.debt_amount.clone() + request.debt_asset.fee(),
             collateral_pool: liquidation.collateral_pool_id,
             receiver: liquidation.collateral_share_receiver,
-            proceeds,
             supply_claim: None,
-            debit_read: None,
         }
     }
 
@@ -287,9 +266,7 @@ impl IntentScope {
             debit: liquidation.debt_amount + debt_asset.fee(),
             collateral_pool: liquidation.collateral_pool_id,
             receiver: liquidation.collateral_share_receiver,
-            proceeds: MainProceeds::None,
             supply_claim: None,
-            debit_read: None,
         })
     }
 }
@@ -366,7 +343,6 @@ enum Submission<'a> {
     Wallet {
         update: &'a SignedUpdate,
         fee: &'a candid::Nat,
-        before: DebitRead,
     },
     Supply {
         update: &'a SignedUpdate,
@@ -397,8 +373,7 @@ fn insert_submitting(
         supply_before: None,
     };
     match proof {
-        Submission::Wallet { update, fee, before } => {
-            evidence.scope.debit_read = Some(before);
+        Submission::Wallet { update, fee } => {
             evidence.scope.debit = request.liquidation.debt_amount.clone() + fee.clone();
             evidence.wallet_ingress = Some(update);
         }
@@ -453,7 +428,7 @@ impl SqliteWalStore {
         request: &ExecutorRequest,
         update: &SignedUpdate,
         fee: &candid::Nat,
-        funds: &crate::liquidation::funding_policy::MainFunds,
+        funds: &crate::liquidation::funding_policy::WalletFunds,
     ) -> Result<()> {
         self.ensure_writable()?;
         let ledger = ledger_of(&request.debt_asset).map_err(anyhow::Error::msg)?;
@@ -461,17 +436,8 @@ impl SqliteWalStore {
         self.get_conn()?.immediate_transaction(|conn| {
             let open = check_intent_conflicts(conn, request, None)?;
             let current = main_transfers::obligations_with_open(conn, update.sender, ledger, open)?;
-            funds.check(update.sender, ledger, &current, Spend::Free, &required)?;
-            insert_submitting(
-                conn,
-                id,
-                request,
-                Submission::Wallet {
-                    update,
-                    fee,
-                    before: funds.debit_read(),
-                },
-            )
+            funds.check(Wallet::Main(update.sender), ledger, &current, &required)?;
+            insert_submitting(conn, id, request, Submission::Wallet { update, fee })
         })
     }
 
@@ -526,10 +492,7 @@ impl SqliteWalStore {
 impl LiquidationIntentStore for SqliteWalStore {
     async fn main_approval_allowed(&self, ledger: candid::Principal) -> Result<bool> {
         let mut conn = self.get_conn()?;
-        conn.transaction(|conn| {
-            Ok(!main_transfers::main_withdrawal_pending(conn, ledger)?
-                && !super::resupply::wallet_has_reserved_proceeds(conn, ledger)?)
-        })
+        Ok(!main_transfers::main_withdrawal_pending(&mut conn, ledger)?)
     }
 
     async fn supply_checkpoint(&self, key: SupplyPositionKey) -> Result<supply_reservations::SupplyCheckpoint> {
@@ -545,10 +508,7 @@ impl LiquidationIntentStore for SqliteWalStore {
                 && let Ok(ledger) = ledger_of(&request.debt_asset)
             {
                 if main_transfers::main_withdrawal_pending(conn, ledger)? {
-                    return Err(main_transfers::MainWalletHold::Withdrawal(ledger).into());
-                }
-                if super::resupply::wallet_has_reserved_proceeds(conn, ledger)? {
-                    return Err(SupplyJournalBlock::WalletProceedsReserved { ledger }.into());
+                    return Err(main_transfers::WalletHold::Withdrawal(ledger).into());
                 }
             }
             insert_submitting(conn, intent_id, request, Submission::Legacy)
@@ -663,16 +623,6 @@ impl LiquidationIntentStore for SqliteWalStore {
             .execute(conn)?;
             if updated != 1 {
                 anyhow::bail!("intent {intent_id} is missing or already closed");
-            }
-            if receipt.request.funding == SelectedFunding::Wallet {
-                let ledger = ledger_of(&receipt.request.debt_asset).map_err(anyhow::Error::msg)?;
-                let saved = diesel::sql_query(
-                    "SELECT intent_id, request_json, scope_json FROM liquidation_intents WHERE intent_id = ?",
-                )
-                .bind::<Text, _>(intent_id)
-                .get_result::<OpenRow>(conn)?;
-                let scope = IntentScope::decode(saved.scope_json.as_deref(), &saved.request_json)?;
-                main_transfers::spent(conn, ledger, DebitId::Intent(intent_id.into()), &scope.debit)?;
             }
             supply_reservations::validate_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
             diesel::sql_query(
@@ -1104,15 +1054,13 @@ pub(in crate::persistance) mod tests {
         let owner = offer.liquidation.receiver_address;
         let ledger = crate::liquidation::share_position_adapter::ledger_of(&offer.debt_asset).unwrap();
         let available = || {
-            crate::liquidation::funding_policy::MainFunds::preview(&store, owner, ledger, 300_000u64.into())
+            crate::liquidation::funding_policy::WalletFunds::preview(&store, owner, ledger, 300_000u64.into())
                 .unwrap()
                 .available()
         };
         assert_eq!(available(), 80_000u64);
-        store.record_topup(ledger, 42, &50_000u64.into()).unwrap();
         reconcile("lost").unwrap();
         assert_eq!(available(), 190_000u64);
-        assert!(store.verified_topup(ledger, 42, &50_000u64.into()).unwrap());
         assert!(reconcile("lost").is_err());
         assert!(!store.pending_debts().unwrap().contains(&debt));
         let saved = store.get_intent("lost").await.unwrap().unwrap();

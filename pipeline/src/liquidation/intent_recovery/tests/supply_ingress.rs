@@ -361,12 +361,12 @@ async fn lost_wallet_reply_settles_only_its_original_claim_once() {
             .with_arg(candid::encode_args((&request.liquidation, &request.min_collateral_amount)).unwrap())
             .sign()
             .unwrap();
-        use crate::liquidation::funding_policy::MainFunds;
+        use crate::liquidation::funding_policy::WalletFunds;
         let raw = Nat::from(OFFER + 10);
-        let funds = MainFunds::preview(&db, owner, debt_ledger(), raw.clone()).unwrap();
+        let funds = WalletFunds::preview(&db, owner, debt_ledger(), raw.clone()).unwrap();
         db.admit_wallet("lost", &request, &update, &1u8.into(), &funds).unwrap();
         assert_eq!(
-            MainFunds::preview(&db, owner, debt_ledger(), raw.clone())
+            WalletFunds::preview(&db, owner, debt_ledger(), raw.clone())
                 .unwrap()
                 .available(),
             9u8
@@ -403,7 +403,7 @@ async fn lost_wallet_reply_settles_only_its_original_claim_once() {
         );
         assert_eq!(recovery.resolve_ambiguous().await.unwrap(), RecoverySummary::default());
         let current = if accepted { Nat::from(9u8) } else { raw };
-        let free = MainFunds::preview(&db, owner, debt_ledger(), current.clone())
+        let free = WalletFunds::preview(&db, owner, debt_ledger(), current.clone())
             .unwrap()
             .available();
         assert_eq!(free, current);
@@ -666,7 +666,7 @@ async fn old_supply_intent_without_a_saved_acceptance_stays_open_without_polling
 
 #[tokio::test]
 async fn wallet_absence_requires_both_lending_history_and_a_synced_ledger() {
-    use crate::liquidation::funding_policy::MainFunds;
+    use crate::liquidation::funding_policy::WalletFunds;
     for (complete, synced, debit, stale) in [
         (true, true, false, false),
         (false, true, false, false),
@@ -691,7 +691,7 @@ async fn wallet_absence_requires_both_lending_history_and_a_synced_ledger() {
             .sign()
             .unwrap();
         let raw = Nat::from(OFFER + 10);
-        let funds = MainFunds::preview(&db, owner, debt_ledger(), raw.clone()).unwrap();
+        let funds = WalletFunds::preview(&db, owner, debt_ledger(), raw.clone()).unwrap();
         db.admit_wallet("lost", &request, &update, &1u8.into(), &funds).unwrap();
         db.mark_ambiguous("lost", "timeout", None).await.unwrap();
         SqliteConnection::establish(file.path().to_str().unwrap())
@@ -735,7 +735,7 @@ async fn wallet_absence_requires_both_lending_history_and_a_synced_ledger() {
             (summary.failed, summary.open),
             (usize::from(released), usize::from(!released))
         );
-        let available = MainFunds::preview(&db, owner, debt_ledger(), raw.clone())
+        let available = WalletFunds::preview(&db, owner, debt_ledger(), raw.clone())
             .unwrap()
             .available();
         assert_eq!(available, if released { raw } else { Nat::from(9u8) });

@@ -52,6 +52,7 @@ impl ExportStage {
         if refills.is_empty() || !Path::new(&self.path).try_exists()? {
             return Ok(());
         }
+        let _guard = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
         let mut recorded = std::collections::HashSet::new();
         let mut reader = csv::Reader::from_path(&self.path)?;
         for row in reader.deserialize::<ExportedFee>() {
@@ -62,7 +63,6 @@ impl ExportStage {
                 recorded.insert(id);
             }
         }
-        let _guard = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
         if reader.get_ref().metadata()?.len() == 0 {
             return Ok(());
         }
@@ -73,19 +73,19 @@ impl ExportStage {
             let Some(deposit) = operation.resupply else {
                 continue;
             };
-            let id = format!("resupply:{}", deposit.liquidation_id);
-            if !recorded.insert(id.clone()) {
-                continue;
+            for part in deposit.parts {
+                let id = format!("resupply:{}:{}", part.liquidation_id, operation.request.id);
+                if part.fee == 0u8 || !recorded.insert(id.clone()) {
+                    continue;
+                }
+                writer.serialize(ExecutionAnalyticsRow {
+                    status: "ResupplyFee".into(),
+                    liquidation_tx_id: Some(id),
+                    realized_profit: -i128::try_from(part.fee.0)?,
+                    receive_symbol: Some(deposit.proceeds.token.symbol()),
+                    ..Default::default()
+                })?;
             }
-            let token = operation.token.as_ref().unwrap_or(&deposit.proceeds.token);
-            let fee = i128::try_from((token.fee() * 2u8).0)?;
-            writer.serialize(ExecutionAnalyticsRow {
-                status: "ResupplyFee".into(),
-                liquidation_tx_id: Some(id),
-                realized_profit: -fee,
-                receive_symbol: Some(token.symbol()),
-                ..Default::default()
-            })?;
         }
         writer.flush()?;
         Ok(())

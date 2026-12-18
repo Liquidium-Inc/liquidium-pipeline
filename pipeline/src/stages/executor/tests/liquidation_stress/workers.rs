@@ -171,7 +171,7 @@ async fn manual_deposit_withdrawal_and_main_send_compete_with_live_liquidations(
             source: SupplyWallet::Main,
         },
     );
-    deposit.main_funds = Some(fixture.main(0));
+    deposit.wallet_funds = Some(fixture.main(0));
     deposit.phase = SupplyPhase::Funding {
         profile: funding_profile(),
         source_account: owner.into(),
@@ -213,15 +213,15 @@ async fn manual_deposit_withdrawal_and_main_send_compete_with_live_liquidations(
 #[tokio::test]
 async fn failed_collateral_does_not_freeze_later_wallet_or_supply_repayments() {
     let mut fixture = Fixture::new();
-    let owner = fixture.chain.owner();
+    let resupply = Principal::from_slice(&[21]);
     let mut requests = Vec::new();
     for id in 0..24 {
         let mut req = request(id, Mode::SupplyTokens, 0, 1, CREDIT);
-        req.swap_args.as_mut().unwrap().receive_address = Some(owner.to_text());
+        req.swap_args.as_mut().unwrap().receive_address = Some(resupply.to_text());
         requests.push(req);
     }
     let mut direct = request(24, Mode::SupplyTokens, 0, 0, CREDIT);
-    direct.liquidation.receiver_address = owner;
+    direct.liquidation.receiver_address = resupply;
     requests.push(direct);
     fixture
         .batch(&requests, |calls| {
@@ -241,7 +241,7 @@ async fn failed_collateral_does_not_freeze_later_wallet_or_supply_repayments() {
             .len(),
         25
     );
-    assert_eq!(fixture.main(0).available(), START - CREDIT);
+    assert_eq!(fixture.main(0).available(), START);
     assert_eq!(fixture.supply(0), START - 25 * CREDIT);
     fixture
         .accepted(
@@ -255,7 +255,7 @@ async fn failed_collateral_does_not_freeze_later_wallet_or_supply_repayments() {
         )
         .await;
     assert_eq!(fixture.chain.payments(), 29);
-    assert_eq!(fixture.main(0).available(), START - CREDIT - 2 * (CREDIT + FEE));
+    assert_eq!(fixture.main(0).available(), START - 2 * (CREDIT + FEE));
     assert_eq!(fixture.supply(0), START - 27 * CREDIT);
     assert!(fixture.wal.pending_debts().unwrap().is_empty());
 }
@@ -354,6 +354,7 @@ async fn delayed_equal_payouts_settle_manual_and_watcher_withdrawals_exactly_onc
             .active()
     );
     assert!(settle(false));
+    assert!(fixture.wal.save_supply_operation(&manual).is_err());
     let reload = || fixture.wal.supply_operation(&manual.request.id).unwrap().unwrap();
     let paid = reload();
     assert!(matches!(&paid.phase, SupplyPhase::Completed { receipt } if receipt == "100"));
