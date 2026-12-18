@@ -980,9 +980,8 @@ where
                 .reserve(&candidate, &selection)
                 .map_err(|error| error.to_string())?;
 
-            // The trader account receives collateral for a swap (audit L03).
-            let pays_trader = swap_args.is_some() && collateral_share_receiver.is_none();
-            let collateral_receiver = if pays_trader {
+            // Sends unexpected token payouts to Trader even when the request asks for shares.
+            let collateral_receiver = if swap_args.is_some() {
                 self.config.get_trader_principal()
             } else {
                 proceeds_owner
@@ -1568,7 +1567,7 @@ mod tests {
         (strategy, mk_user(vec![debt_pos, collateral_pos], 1_000_000, 900))
     }
 
-    /// Credits shares to the resolved profile and sends change to the main account.
+    /// Requests shares for the profile and routes any token fallback to Trader.
     #[tokio::test]
     async fn a_share_payout_request_names_the_resolved_profile() {
         let (strategy, user) = swap_case();
@@ -1587,11 +1586,7 @@ mod tests {
             req.liquidation.collateral_share_receiver,
             Some(Principal::management_canister())
         );
-        assert_eq!(
-            req.liquidation.receiver_address,
-            p("2vxsx-fae"),
-            "the liquidator signs the call"
-        );
+        assert_eq!(req.liquidation.receiver_address, p("aaaaa-aa"));
         // The swap runs after the withdraw.
         assert!(req.swap_args.is_some());
     }
@@ -1697,10 +1692,7 @@ mod tests {
                     Some(owner.to_text())
                 );
                 assert_eq!(request.share_withdrawal_destination(main, trader), trader);
-                assert_eq!(
-                    request.liquidation.receiver_address,
-                    if liquidity == 0 { owner } else { trader }
-                );
+                assert_eq!(request.liquidation.receiver_address, trader);
                 assert_eq!(
                     planned[0].liquidation.collateral_share_receiver,
                     (liquidity == 0).then_some(profile)

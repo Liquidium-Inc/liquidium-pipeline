@@ -311,8 +311,7 @@ where
             .ok_or_else(|| "missing liquidation_result in receipt".to_string())?;
         let liq_id = liq.id;
         // A share payout, or a share request that seized nothing, has no collateral transfer to wait for.
-        let share_receiver = receipt.request.liquidation.collateral_share_receiver;
-        let refreshed = !collateral_landed(share_receiver, liq);
+        let refreshed = !collateral_landed(&receipt.request, liq);
         if refreshed {
             self.refresh_liquidation(&row.id, liq_id, &mut receipt).await;
         }
@@ -321,7 +320,7 @@ where
             .liquidation_result
             .as_ref()
             .ok_or_else(|| "missing liquidation_result in receipt".to_string())?;
-        if !collateral_landed(share_receiver, liq) {
+        if !collateral_landed(&receipt.request, liq) {
             info!(
                 "[finalize] ⏳ collateral_tx status={:?} liq_id={}",
                 liq.collateral_tx.status, liq_id

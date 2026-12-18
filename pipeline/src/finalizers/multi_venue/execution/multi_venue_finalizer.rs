@@ -6,6 +6,9 @@ use crate::{
         IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerConfig, IcpswapFirstPlannerError,
         MultiVenueAdapter, VenueLegProgress,
     },
+    liquidation::{
+        collateral_payout_utils::recovery_ledger, ledger_party_utils::is_default_account, supply_service::ledger_block,
+    },
     persistance::{
         FINALIZER_META_V2_VERSION, FinalizerDecisionSnapshot, FinalizerMetaPayload, FinalizerMetaV2, LiqMetaWrapper,
         MultiVenueAllocationSnapshot, MultiVenueExecutionOutcome, MultiVenueExecutionState, RecoverySweepState,
@@ -18,14 +21,18 @@ use crate::{
     watchdog::{Watchdog, WatchdogEvent, noop_watchdog},
 };
 use async_trait::async_trait;
-use candid::Nat;
+use candid::{Nat, Principal};
 use ic_ledger_types::{AccountIdentifier, Subaccount};
 use icrc_ledger_types::icrc1::account::Account;
+use liquidium_pipeline_connectors::backend::ledger_history_backend::LedgerHistoryBackend;
 use liquidium_pipeline_core::{
     account::model::ChainAccount,
     tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
     transfer::actions::{TransferActions, TransferFailure},
-    types::side_cost::SideCost,
+    types::{
+        protocol_types::{LiquidationResult, TransferStatus},
+        side_cost::SideCost,
+    },
 };
 use tracing::{debug, info, warn};
 
@@ -89,6 +96,7 @@ pub struct MultiVenueFinalizer {
     venues: Arc<VenueRegistry>,
     watchdog: Arc<dyn Watchdog>,
     recovery: Option<RecoverySweepRuntime>,
+    payout_history: Option<Arc<dyn LedgerHistoryBackend>>,
 }
 
 impl MultiVenueFinalizer {
@@ -104,6 +112,7 @@ impl MultiVenueFinalizer {
             venues,
             watchdog: noop_watchdog(),
             recovery: None,
+            payout_history: None,
         })
     }
 
@@ -116,6 +125,11 @@ impl MultiVenueFinalizer {
     /// the prices recorded when the liquidation was detected.
     pub fn with_price_oracle(mut self, price_oracle: Arc<dyn PriceOracle>) -> Self {
         self.planner = self.planner.with_price_oracle(price_oracle);
+        self
+    }
+
+    pub fn with_payout_history(mut self, history: Arc<dyn LedgerHistoryBackend>) -> Self {
+        self.payout_history = Some(history);
         self
     }
 
@@ -192,46 +206,19 @@ impl MultiVenueFinalizer {
             .into());
         }
 
-        // Planning starts here. Build the planner input from the confirmed
-        // liquidation result, including the collateral amount actually received.
-        //
-        // Every rejection here is structural — a missing swap request, a
-        // mismatched pay asset, an unsuccessful execution — and no retry can
-        // change it, so the row fails once instead of spending its whole budget.
-        let input = IcpswapFirstPlanInput::from_receipt(receipt)
-            .map_err(|error| FinalizerError::Permanent(error.to_string()))?;
-
-        // A committed plan ends the route search, so its strikes stop counting.
-        // The row is written only when a plan commits below.
-        row.error_count = 0;
-
-        // Commits recovery instead of quoting again once the retry period ends.
-        let payload = if wrapper.route_search_expired(now_ts()) {
-            let reason = format!(
-                "Route search timed out after two hours. Last error: {}",
-                row.last_error.as_deref().unwrap_or("no acceptable swap")
-            );
-            FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(&liquidation_id, &input.total_pay, &reason)?)
+        let payload = if let Some(result) = &receipt.liquidation_result
+            && let Some(ledger) = recovery_ledger(&receipt.request, result)
+        {
+            let collateral = self.verified_trader_credit(receipt, result, ledger).await?;
+            FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(
+                &liquidation_id,
+                &collateral,
+                "Lending paid tokens instead of shares",
+            )?)
         } else {
-            match self.planner.plan(&input, now_ts()).await {
-                Ok(state) => FinalizerMetaPayload::MultiVenueSwap(state),
-                Err(unroutable @ IcpswapFirstPlannerError::BelowVenueMinimum(_)) => {
-                    FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(
-                        &liquidation_id,
-                        &input.total_pay,
-                        &unroutable.to_string(),
-                    )?)
-                }
-                Err(IcpswapFirstPlannerError::InvalidInput(error)) => {
-                    return Err(FinalizerError::Permanent(error.to_string()));
-                }
-                Err(IcpswapFirstPlannerError::NoViableRoute(reason)) => {
-                    return Err(FinalizerError::NoRoute(format!(
-                        "no viable ICPSwap-first route: {reason}"
-                    )));
-                }
-            }
+            self.plan_swap(receipt, &liquidation_id, &wrapper, &row).await?
         };
+        row.error_count = 0;
 
         // Saves the exact swap or recovery transfer before any money moves.
         wrapper.finalizer_decision = Some(match &payload {
@@ -253,6 +240,100 @@ impl MultiVenueFinalizer {
             payload,
             freshly_planned: true,
         })
+    }
+
+    /// Verifies the exact pool payment before moving unexpected tokens to Recovery.
+    async fn verified_trader_credit(
+        &self,
+        receipt: &ExecutionReceipt,
+        result: &LiquidationResult,
+        ledger: Principal,
+    ) -> Result<ChainTokenAmount, FinalizerError> {
+        use FinalizerError::RecoveryPreparation;
+
+        let trader = receipt.request.liquidation.receiver_address;
+        if !self
+            .recovery
+            .as_ref()
+            .is_some_and(|runtime| runtime.recovery_account.owner == trader)
+        {
+            return Err(RecoveryPreparation(
+                "token receiver is not the configured Trader".into(),
+            ));
+        }
+        let block = result
+            .collateral_tx
+            .tx_id
+            .as_deref()
+            .filter(|_| matches!(result.collateral_tx.status, TransferStatus::Success))
+            .and_then(|id| ledger_block(id).ok())
+            .ok_or_else(|| RecoveryPreparation("missing confirmed Trader payout block".into()))?;
+        let history = self
+            .payout_history
+            .as_ref()
+            .ok_or_else(|| RecoveryPreparation("missing Trader ledger history".into()))?;
+        let entries = history
+            .replicated_page(ledger, trader.into(), block.checked_add(1), 1)
+            .await
+            .map_err(RecoveryPreparation)?;
+        let amount = &result.amounts.collateral_received;
+        let pool = receipt.request.liquidation.collateral_pool_id;
+        let transfer = entries.first().and_then(|entry| entry.transfer.as_ref());
+        if !transfer.is_some_and(|(tx, _)| {
+            tx.index == block
+                && is_default_account(&tx.from, pool)
+                && is_default_account(&tx.to, trader)
+                && tx.amount == *amount
+        }) {
+            return Err(RecoveryPreparation(format!(
+                "cannot verify Trader payout at block {block}"
+            )));
+        }
+        Ok(ChainTokenAmount::from_raw(
+            receipt.request.collateral_asset.clone(),
+            amount.clone(),
+        ))
+    }
+
+    async fn plan_swap(
+        &self,
+        receipt: &ExecutionReceipt,
+        liquidation_id: &str,
+        wrapper: &LiqMetaWrapper,
+        row: &crate::persistance::LiqResultRecord,
+    ) -> Result<FinalizerMetaPayload, FinalizerError> {
+        let input = IcpswapFirstPlanInput::from_receipt(receipt)
+            .map_err(|error| FinalizerError::Permanent(error.to_string()))?;
+
+        // Commits recovery instead of quoting again once the retry period ends.
+        let payload = if wrapper.route_search_expired(now_ts()) {
+            let reason = format!(
+                "Route search timed out after two hours. Last error: {}",
+                row.last_error.as_deref().unwrap_or("no acceptable swap")
+            );
+            FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(liquidation_id, &input.total_pay, &reason)?)
+        } else {
+            match self.planner.plan(&input, now_ts()).await {
+                Ok(state) => FinalizerMetaPayload::MultiVenueSwap(state),
+                Err(unroutable @ IcpswapFirstPlannerError::BelowVenueMinimum(_)) => {
+                    FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(
+                        liquidation_id,
+                        &input.total_pay,
+                        &unroutable.to_string(),
+                    )?)
+                }
+                Err(IcpswapFirstPlannerError::InvalidInput(error)) => {
+                    return Err(FinalizerError::Permanent(error.to_string()));
+                }
+                Err(IcpswapFirstPlannerError::NoViableRoute(reason)) => {
+                    return Err(FinalizerError::NoRoute(format!(
+                        "no viable ICPSwap-first route: {reason}"
+                    )));
+                }
+            }
+        };
+
+        Ok(payload)
     }
 
     /// Returns the transfer that moves collateral to the recovery account, when no swap may take it.

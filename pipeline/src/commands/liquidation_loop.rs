@@ -334,6 +334,7 @@ async fn init(
         )?
         .with_watchdog(slack_watchdog.clone())
         .with_price_oracle(price_oracle.clone())
+        .with_payout_history(Arc::new(IndexLedgerHistory::new(ctx.agent.clone())))
         .with_recovery_sweep(ctx.trader_transfers.actions(), config.get_recovery_account()),
     );
 

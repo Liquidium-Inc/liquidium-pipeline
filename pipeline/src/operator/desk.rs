@@ -204,7 +204,7 @@ impl MultiVenueFinalizer {
     }
 
     /// Shows or releases a parked row of the share payout, which has no swap state yet.
-    /// Refuses to release a row with a payout mismatch, and returns `None` for any other row.
+    /// Leaves verified token recovery to the ordinary retry path.
     async fn reconcile_share_row(
         &self,
         wal: &dyn WalStore,
@@ -212,6 +212,14 @@ impl MultiVenueFinalizer {
         wrapper: &mut LiqMetaWrapper,
         request: &ReconcileRequest,
     ) -> Result<Option<String>, String> {
+        if wrapper.share_holding.is_none()
+            && wrapper.last_retry_reason == Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation)
+            && wrapper.receipt.liquidation_result.as_ref().is_some_and(|result| {
+                crate::liquidation::collateral_payout_utils::recovery_ledger(&wrapper.receipt.request, result).is_some()
+            })
+        {
+            return Ok(None);
+        }
         let is_show = matches!(request.action, ReconcileAction::Show);
         let mismatch = payout_mismatch_refusal(
             &row.id,

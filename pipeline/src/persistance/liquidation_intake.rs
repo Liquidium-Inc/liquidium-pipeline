@@ -23,7 +23,7 @@ use crate::{
     stages::executor::ExecutionReceipt,
 };
 
-use crate::liquidation::collateral_payout_utils::{CollateralPayout, classify_collateral_payout};
+use crate::liquidation::collateral_payout_utils::{CollateralPayout, delivery_payout};
 
 use super::{sqlite::SqliteWalStore, supply_reservations};
 use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, TransferStatus};
@@ -36,7 +36,7 @@ pub const SHARE_PROFILE_MISMATCH: &str = "collateral payout does not match the r
 
 /// Returns the initial row status from the credited profile and token settlement.
 fn first_status(receipt: &ExecutionReceipt, liquidation: &LiquidationResult) -> (ResultStatus, Option<&'static str>) {
-    match classify_collateral_payout(receipt.request.liquidation.collateral_share_receiver, liquidation) {
+    match delivery_payout(&receipt.request, liquidation) {
         Err(_) => (ResultStatus::OperatorRequired, Some(SHARE_PROFILE_MISMATCH)),
         Ok(CollateralPayout::Shares(_)) => (ResultStatus::HeldAsShares, None),
         Ok(CollateralPayout::NoCollateral) => (ResultStatus::Enqueued, None),
@@ -1152,6 +1152,30 @@ pub(in crate::persistance) mod tests {
             assert_eq!(status, case.status, "{}", case.name);
             assert_eq!(note.is_some(), case.note, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn only_unambiguous_token_fallbacks_can_enter_recovery() {
+        let mut receipt = receipt(42);
+        receipt.request.liquidation.collateral_share_receiver = Some(Principal::anonymous());
+        receipt.request.swap_args = Some(swap_request());
+        let ChainToken::Icp { ledger, .. } = &receipt.request.collateral_asset else {
+            unreachable!()
+        };
+        let mut result = receipt.liquidation_result.clone().unwrap();
+        result.collateral_asset = AssetType::CkAsset(*ledger);
+        result.collateral_tx.status = TransferStatus::Pending;
+        assert_eq!(
+            super::first_status(&receipt, &result).0,
+            ResultStatus::WaitingCollateral
+        );
+        result.collateral_tx.status = TransferStatus::Success;
+        assert_eq!(super::first_status(&receipt, &result).0, ResultStatus::Enqueued);
+        result.amounts.collateral_received_as_shares_native = Some(1u8.into());
+        assert_eq!(super::first_status(&receipt, &result).0, ResultStatus::OperatorRequired);
+        result.amounts.collateral_received_as_shares_native = None;
+        receipt.request.swap_args = None;
+        assert_eq!(super::first_status(&receipt, &result).0, ResultStatus::OperatorRequired);
     }
 
     /// A share payout has `collateral_tx = Success` and no tokens. Thus the row must not go to the swap.

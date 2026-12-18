@@ -10,7 +10,10 @@ use std::{
 
 use async_trait::async_trait;
 use candid::{Nat, Principal};
-use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
+use liquidium_pipeline_connectors::{
+    backend::ledger_history_backend::{AccountEntry, LedgerParty, LedgerTransfer, MockLedgerHistoryBackend},
+    pipeline_agent::MockPipelineAgent,
+};
 use liquidium_pipeline_core::{
     account::model::ChainAccount,
     tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
@@ -880,6 +883,86 @@ fn recovery_retry_stage(
         120,
     )
     .with_watchdog(watchdog)
+}
+
+#[tokio::test]
+async fn unexpected_tokens_require_the_exact_trader_credit_before_recovery() {
+    let trader = recovery_account().owner;
+    let pool = Principal::from_slice(&[9]);
+    let ledger = Principal::from_text(ICP_LEDGER_PRINCIPAL).unwrap();
+    let mut request = receipt().request;
+    let profile = Principal::from_slice(&[8]);
+    request.funding = crate::liquidation::funding_policy::SelectedFunding::Supply { profile };
+    request.liquidation.collateral_share_receiver = Some(profile);
+    request.liquidation.collateral_pool_id = pool;
+    request.liquidation.receiver_address = trader;
+    let mut result = receipt().liquidation_result.unwrap();
+    result.collateral_asset = AssetType::CkAsset(ledger);
+    result.collateral_tx.tx_id = Some("123".into());
+    let receipt = ExecutionReceipt::from_result(request, result);
+    for (from, to, amount, index, matches) in [
+        (pool, trader, TOTAL_PAY, 123, true),
+        (pool, trader, TOTAL_PAY - 1, 123, false),
+        (pool, trader, TOTAL_PAY, 122, false),
+        (pool, profile, TOTAL_PAY, 123, false),
+        (profile, trader, TOTAL_PAY, 123, false),
+    ] {
+        let wal = Arc::new(BatchWal::new([receipt.clone()]));
+        let mut history = MockLedgerHistoryBackend::new();
+        history
+            .expect_replicated_page()
+            .once()
+            .return_once(move |asset, account, before, limit| {
+                assert_eq!((asset, account, before, limit), (ledger, trader.into(), Some(124), 1));
+                let transfer = LedgerTransfer {
+                    index,
+                    from: LedgerParty::Account(from.into()),
+                    to: LedgerParty::Account(to.into()),
+                    amount: amount.into(),
+                    memo: None,
+                    timestamp_nanos: None,
+                };
+                Ok(vec![AccountEntry {
+                    index,
+                    transfer: Some((transfer, None)),
+                    created_at: None,
+                    timestamp_nanos: None,
+                    other: None,
+                }])
+            });
+        let mut transfers = MockTransferActions::new();
+        if matches {
+            transfers.expect_transfer().once().return_once(|_, _, amount| {
+                assert_eq!(amount, Nat::from(TOTAL_PAY - 10_000));
+                Ok("recovery-block".into())
+            });
+        }
+        let venue = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+        let finalizer = finalizer(vec![venue.clone()])
+            .with_payout_history(Arc::new(history))
+            .with_recovery_sweep(Arc::new(transfers), recovery_account());
+        let stage = FinalizeStage::new(
+            wal.clone(),
+            Arc::new(finalizer),
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(MockPipelineAgent::new()),
+            Principal::anonymous(),
+            5,
+            120,
+        );
+        let outcomes = stage.process(&()).await.unwrap();
+        if matches {
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(wal.status(7), ResultStatus::Succeeded);
+            assert!(stage.process(&()).await.unwrap().is_empty());
+        } else {
+            assert!(outcomes.is_empty());
+            assert_eq!(wal.status(7), ResultStatus::FailedRetryable);
+            assert!(decode_receipt_wrapper(&wal.row(7)).unwrap().unwrap().meta_v2.is_none());
+        }
+        assert_eq!(venue.previews(), 0);
+        assert_eq!(venue.calls(), 0);
+    }
 }
 
 #[tokio::test]
@@ -2937,7 +3020,25 @@ mod share_row_reconcile {
         assert!(report.contains("combined in block 42"));
     }
 
-    /// A release would send a mismatch row to a swap that fails for good. The row stays parked for both kinds.
+    #[tokio::test]
+    async fn release_retries_a_parked_token_verification_without_confirming_the_payment() {
+        let mut fallback = share_request_receipt();
+        let mut result = fallback.liquidation_result.take().unwrap();
+        result.collateral_asset = AssetType::CkAsset(Principal::from_text(ICP_LEDGER_PRINCIPAL).unwrap());
+        result.collateral_tx.tx_id = Some("123".into());
+        let receipt = ExecutionReceipt::from_result(fallback.request, result);
+        let mut wrapper = LiqMetaWrapper::new(receipt.clone());
+        wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation);
+        let wal = parked(wrapper);
+        one_venue_finalizer()
+            .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
+            .await
+            .unwrap();
+        assert_eq!(status(&wal), ResultStatus::Enqueued);
+        assert!(wal.wrapper().meta_v2.is_none());
+    }
+
+    /// Refuses a release when a mismatch has no token recovery in progress.
     #[tokio::test]
     async fn a_release_of_a_payout_mismatch_row_is_refused_and_the_row_stays_parked() {
         use crate::liquidation::collateral_payout_utils::CollateralPayoutError;

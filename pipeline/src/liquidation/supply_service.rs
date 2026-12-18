@@ -48,7 +48,7 @@ const OPERATION_REVIEW_SECS: i64 = 3_600;
 pub(crate) const CLOCK_MARGIN_SECS: i64 = 120;
 const LEDGER_WINDOW_SECS: i64 = 86_400;
 
-fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {
+pub(crate) fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {
     receipt
         .trim()
         .replace('_', "")

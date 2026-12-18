@@ -12,7 +12,7 @@ use liquidium_pipeline_core::types::{
 };
 
 use super::{
-    collateral_payout_utils::{CollateralPayoutError, classify_collateral_payout},
+    collateral_payout_utils::{CollateralPayoutError, delivery_payout},
     funding_policy::SelectedFunding,
 };
 use crate::{executors::executor::ExecutorRequest, stages::executor::ExecutionReceipt};
@@ -83,13 +83,15 @@ async fn supply_payout_view<A: PipelineAgent>(
         }
     };
     let fresh = accepted_supply_liquidation(result, profile, &request.liquidation.debt_amount)?;
-    classify_collateral_payout(request.liquidation.collateral_share_receiver, &fresh)?;
+    delivery_payout(request, &fresh)?;
     if fresh.id != current.id
         || fresh.timestamp != current.timestamp
         || fresh.debt_asset != current.debt_asset
         || fresh.collateral_asset != current.collateral_asset
         || fresh.amounts.debt_repaid != current.amounts.debt_repaid
         || fresh.collateral_share_receiver != current.collateral_share_receiver
+        || (super::collateral_payout_utils::recovery_ledger(request, current).is_some()
+            && fresh.amounts != current.amounts)
         || current
             .supply_funding
             .as_ref()
