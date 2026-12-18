@@ -109,8 +109,8 @@ flowchart TD
     W --> V
     V --> X{Original funding source}
     X -->|Wallet| Y[Return debt tokens to Main]
-    X -->|Supply| Z[Record confirmed debt tokens in Resupply]
-    Z --> Refill[Refill the original position as capacity opens]
+    X -->|Supply| Z[Receive debt tokens in Resupply]
+    Z --> Refill[Supply the available wallet balance as capacity opens]
     Refill --> AA[Confirm deposit credit without duplicate transfers]
 ```
 
@@ -160,7 +160,7 @@ See [`config.env`](config.env) for the complete, annotated list of configuration
 - **Funding order.** Set `LIQUIDATION_PREFERENCE=wallet,supply`, `supply,wallet`, or a single source. The bot uses the largest feasible repayment from one source, breaking ties in configured order. It recalculates collateral and profit for smaller offers. An unresolved repayment excludes only another attempt on the same borrower and debt pool and the funds claimed by that request.
 - **Supply account.** The bot uses the ICP caller's registered lending profile. Set `LIQUIDATION_FUNDING_PROFILE` to pin it. The profile must have no outstanding debt, differ from the borrower, and cover the full offer in the debt asset. Frozen pools can still qualify for supply-funded liquidations.
 - **Supply authorization.** `SUPPLY_COLLATERAL_SLIPPAGE_BPS` defaults to `500` and applies to gross collateral after share rounding. `SUPPLY_LIQUIDATION_EXPIRY_SECS` defaults to `120` and accepts `1` to `300` seconds. Emergency-pause permissions apply to the caller principal.
-- **Replenishment.** Supply-funded liquidations return debt tokens and profit to Resupply. The worker retries unspent proceeds on later ticks, even after a restart or without a new liquidation. A full or frozen pool leaves the funds in Resupply and the pool available for other operations. The next position read includes newly credited shares.
+- **Replenishment.** Supply-funded liquidations return debt tokens and profit to Resupply. The worker supplies the available balance, including external transfers, late payouts and returned funds. It retries on subsequent ticks, even after a restart or without another liquidation. A full or frozen pool leaves the funds in Resupply and the pool available for other operations. The next position read includes newly credited shares.
 
 ### Parked Rows & Operator Reconciliation
 
@@ -241,7 +241,7 @@ LIQUIDATION_PREFERENCE=supply,wallet liquidator liquidation-dry-run \
 
 The command uses read-only canister calls and opens `DB_PATH` read-only if it exists. It reports the funding selection, caller and profile, payout mode, native amounts, and supply authorization lifetime. Quotes use the current on-chain price and position views. The daemon checks the reservation again before it submits.
 
-Supply quotes budget both the transfer and sweep fee. After a refill completes, the worker splits both fees in proportion to each liquidation’s contribution. It appends each nonzero charge to `executions.csv` as a `ResupplyFee` entry with `resupply:<liquidation-id>:<operation-id>` in the transaction column. A partial refill and a later refill of the remainder have distinct operation IDs. Sum realized profit across all entries and exclude fee entries from trade counts. The TUI does this automatically.
+Supply quotes budget the transfer and sweep fees. Each liquidation reports its own profit before refill expenses. The worker appends separate `ResupplyFee` entries to `executions.csv` using `resupply:<operation-id>:transfer` and `resupply:<operation-id>:sweep`. A confirmed transfer incurs the first fee. A detected sweep, confirmed deposit or confirmed pool refund accounts for the second. The TUI sums realized profit including those expenses per asset and excludes fee rows from trade counts. A transfer into Resupply alone does not count as profit.
 
 ### Reconcile a missing wallet offer
 
@@ -298,9 +298,11 @@ Main funding starts with a fresh ledger balance. The bot subtracts pending walle
 
 Wallet-funded liquidations return debt tokens to Main. Supply-funded liquidations return them to Resupply. If the collateral is already the debt asset, the token payout or share withdrawal goes directly to that wallet. Otherwise Trader receives the collateral and the swap sends the output to the chosen wallet.
 
-The liquidation journal records the original proceeds and how much remains. The worker combines proceeds only for the same Resupply wallet, ledger, pool and Lending profile, taking the oldest first. It limits each debit to the confirmed proceeds and the live balance after pending transfers. The net deposit must fit under the pool cap after both fees. Amounts too small to mint shares wait for more proceeds.
+Every supported token in Resupply is intended for automatic deposit. The worker reads Main's existing Lending profile and the registered pools, then reads each eligible ledger balance and subtracts pending Resupply transfers. It skips frozen or full pools and amounts too small to pay both fees and mint shares. Near the cap it leaves 1% of available room for interest and checks the cap again before the first send.
 
-The worker saves the exact transfer and each contribution together before sending. A pending transfer claims its amount and fee only on that ledger in Resupply. A definite refusal makes the proceeds eligible again. An unknown outcome keeps the original transfer reserved. Once the transfer lands, the worker waits for the Lending deposit event before deducting the contributions and recording fees. A delayed swap or refill leaves Main available. For example, if Main holds 100 and Resupply holds 30 with a pending transfer costing 30, the full 100 in Main can fund another liquidation.
+When several pools share a ledger, set `RESUPPLY_POOLS=<ledger-principal>=<pool-principal>` with comma-separated pairs. Without a choice, the worker skips that ledger even if only one of its pools is unfrozen. The configured pool must be registered for that ledger. A single registered pool is selected automatically unless a different one is configured. The worker respects `LIQUIDATION_FUNDING_PROFILE` and leaves other ledgers independent.
+
+The journal stores the exact transfer before sending. Recovery uses the same transfer identity until its outcome is known. After a confirmed send, the worker waits for the Lending deposit event. A refund or late payout becomes available only once the tokens reach Resupply. If a refund is held by the pool, it must first be released to Resupply. A delayed refill leaves Main available for liquidations.
 
 Use `liquidator account show` to check the addresses, and `liquidator balance` or the TUI Balances view to check both balances. A saved refill with a different recipient requires review. The worker never switches its source wallet.
 

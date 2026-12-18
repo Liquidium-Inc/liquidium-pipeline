@@ -1,6 +1,6 @@
 use candid::Principal;
 use serde::{Deserialize, Serialize};
-use std::env;
+use std::{collections::BTreeMap, env};
 
 use crate::swappers::model::amount_after_bps_haircut;
 use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
@@ -29,6 +29,8 @@ pub enum FundingConfigError {
     DuplicateSource(FundingSource),
     #[error("LIQUIDATION_FUNDING_PROFILE must be a principal: {0}")]
     InvalidProfile(String),
+    #[error("RESUPPLY_POOLS expects unique ledger=pool principal pairs separated by commas")]
+    InvalidRefillPools,
     #[error("SUPPLY_COLLATERAL_SLIPPAGE_BPS must be an integer from 0 to 10000")]
     InvalidSlippage,
     #[error("SUPPLY_LIQUIDATION_EXPIRY_SECS must be an integer from 1 to 300")]
@@ -39,6 +41,7 @@ pub enum FundingConfigError {
 pub struct FundingConfig {
     preference: Vec<FundingSource>,
     pub expected_profile: Option<Principal>,
+    pub(crate) refill_pools: BTreeMap<Principal, Principal>,
     collateral_slippage_bps: u32,
     supply_expiry_secs: u64,
 }
@@ -50,12 +53,30 @@ impl FundingConfig {
         let profile = read("LIQUIDATION_FUNDING_PROFILE")?;
         let slippage = read("SUPPLY_COLLATERAL_SLIPPAGE_BPS")?;
         let expiry = read("SUPPLY_LIQUIDATION_EXPIRY_SECS")?;
-        Self::parse(
+        let mut config = Self::parse(
             preference.as_deref(),
             profile.as_deref(),
             slippage.as_deref(),
             expiry.as_deref(),
-        )
+        )?;
+        config.refill_pools = Self::parse_refill_pools(&read("RESUPPLY_POOLS")?.unwrap_or_default())?;
+        Ok(config)
+    }
+
+    pub(crate) fn parse_refill_pools(raw: &str) -> Result<BTreeMap<Principal, Principal>, FundingConfigError> {
+        let mut pools = BTreeMap::new();
+        if raw.trim().is_empty() {
+            return Ok(pools);
+        }
+        let principal =
+            |value: &str| Principal::from_text(value.trim()).map_err(|_| FundingConfigError::InvalidRefillPools);
+        for pair in raw.split(',') {
+            let (ledger, pool) = pair.split_once('=').ok_or(FundingConfigError::InvalidRefillPools)?;
+            if pools.insert(principal(ledger)?, principal(pool)?).is_some() {
+                return Err(FundingConfigError::InvalidRefillPools);
+            }
+        }
+        Ok(pools)
     }
 
     /// Parses explicit settings while defaulting only settings that are absent.
@@ -105,6 +126,7 @@ impl FundingConfig {
         };
         Ok(Self {
             preference: sources,
+            refill_pools: BTreeMap::new(),
             expected_profile,
             collateral_slippage_bps,
             supply_expiry_secs,

@@ -117,7 +117,7 @@ impl RefillCapacity {
 
 impl SupplyOperations {
     /// Reads the pool again before the first refill send because a freeze can follow preparation.
-    async fn refill_pool(&self, pool: Principal) -> Result<Pool, String> {
+    async fn refill_pool(&self, pool: Principal, ledger: Principal) -> Result<Pool, String> {
         let state: Option<Pool> = self
             .ctx
             .agent
@@ -127,7 +127,13 @@ impl SupplyOperations {
                 Encode!(&pool).map_err(|error| error.to_string())?,
             )
             .await?;
-        state.ok_or_else(|| "resupply pool is unavailable".into())
+        let state = state.ok_or("resupply pool is unavailable")?;
+        if state.principal != pool
+            || state.asset_type != liquidium_pipeline_core::types::lending_bindings::AssetType::CkAsset(ledger)
+        {
+            return Err("resupply pool ledger changed".into());
+        }
+        Ok(state)
     }
 
     /// Builds a fixed transfer intent for the worker to save before funding.
@@ -163,26 +169,26 @@ impl SupplyOperations {
         let fee = token.fee();
         // Leaves the sending fee in the source wallet when depositing all available funds.
         let available = crate::utils::nat_saturating_sub(&spendable, &fee);
-        let amount = if let Some(resupply) = &operation.resupply {
-            let pool_state = self.refill_pool(pool).await?;
-            let Some(amount) = RefillCapacity::from_pool(&pool_state)
-                .and_then(|capacity| capacity.transfer((&spendable).min(&resupply.proceeds.received), &fee))
+        let amount = if source == SupplyWallet::Resupply {
+            if spendable <= fee.clone() * 2u8 {
+                return Ok(());
+            }
+            let pool_state = self.refill_pool(pool, ledger_of(&token)?).await?;
+            let Some(amount) =
+                RefillCapacity::from_pool(&pool_state).and_then(|capacity| capacity.transfer(&spendable, &fee))
             else {
-                operation.phase = SupplyPhase::Rejected {
-                    reason: "waiting for spendable funds and room under the pool cap".into(),
-                };
                 return Ok(());
             };
+            operation.request.amount = liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount::from_raw(
+                token.clone(),
+                amount.clone(),
+            )
+            .formatted();
             amount
         } else {
             requested_amount(token.clone(), &operation.request.amount, available.clone())?.value
         };
         if amount <= fee || amount > available {
-            if operation.resupply.is_some() {
-                return Err(PreparationError::Pending(
-                    "resupply proceeds are not available after fees and other reservations".into(),
-                ));
-            }
             return Err(PreparationError::Rejected(
                 "amount must cover pool sweep fees and fit the source balance including transfer fee".into(),
             ));
@@ -260,16 +266,32 @@ impl SupplyOperations {
         .map_err(|e| e.to_string())?;
         let subaccount = self.deposit_subaccount(profile, pool).await?;
         let sender = self.sender(source, &operation.request.id).await?;
-        if let Some(batch) = &operation.resupply
-            && operation.funding_attempt == LedgerTransferAttempt::First
-        {
-            let state = self.refill_pool(pool).await?;
-            let fee = operation.token.as_ref().ok_or("missing refill token")?.fee();
-            let debit = &batch.proceeds.received;
-            let net = crate::utils::nat_saturating_sub(debit, &(fee * 2u8));
-            if !RefillCapacity::from_pool(&state).is_some_and(|capacity| capacity.fits(&net)) {
+        if source == SupplyWallet::Resupply && operation.funding_attempt == LedgerTransferAttempt::First {
+            let token = operation.token.as_ref().ok_or("missing refill token")?;
+            let ledger = ledger_of(token)?;
+            let SupplyPhase::Funding { prepared, .. } = &operation.phase else {
+                return Err("missing refill transfer".into());
+            };
+            let send = liquidium_pipeline_connectors::outbound::IcpSend::from_prepared(prepared)?;
+            let net = crate::utils::nat_saturating_sub(&send.amount, &token.fee());
+            let expected = Account {
+                owner: pool,
+                subaccount: Some(
+                    subaccount
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "invalid deposit subaccount")?,
+                ),
+            };
+            if send.ledger != ledger
+                || send.to != ChainAccount::Icp(expected)
+                || send.fee != Some(token.fee())
+                || !self.refill_route_current(profile, ledger, pool).await?
+                || !RefillCapacity::from_pool(&self.refill_pool(pool, ledger).await?)
+                    .is_some_and(|capacity| capacity.fits(&net))
+            {
                 operation.phase = SupplyPhase::Rejected {
-                    reason: "pool capacity changed before sending, will prepare a new refill".into(),
+                    reason: "refill destination or capacity changed before sending".into(),
                 };
                 return Ok(());
             }

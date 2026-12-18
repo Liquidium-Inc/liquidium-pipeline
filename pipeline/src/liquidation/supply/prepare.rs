@@ -57,17 +57,11 @@ impl SupplyOperations {
                 Ok(())
             }
             Err(PreparationError::Frozen) => {
-                if operation.resupply.is_some() && matches!(operation.phase, SupplyPhase::Queued) {
-                    operation.restart_review();
-                    operation.note = Some("waiting for the pool to unfreeze before refilling".into());
-                } else {
-                    operation.phase = SupplyPhase::Rejected {
-                        reason: "pool is frozen".into(),
-                    };
-                }
+                operation.phase = SupplyPhase::Rejected {
+                    reason: "pool is frozen".into(),
+                };
                 Ok(())
             }
-            Err(PreparationError::Rejected(reason)) if operation.resupply.is_some() => Err(reason),
             Err(PreparationError::Rejected(reason)) => {
                 operation.phase = SupplyPhase::Rejected { reason };
                 Ok(())
@@ -81,17 +75,10 @@ impl SupplyOperations {
         let deposit = matches!(operation.request.action, SupplyAction::Deposit { .. });
         let token = self.checked_pool_token(pool).await?;
         operation.token = Some(token.clone());
-        let profile = self
-            .supply_profile(operation.owner, deposit && operation.resupply.is_none())
-            .await?;
-        if let Some(resupply) = &operation.resupply
-            && (profile != resupply.proceeds.profile || token.asset_id() != resupply.proceeds.token.asset_id()
-                || token.decimals() != resupply.proceeds.token.decimals())
-        {
-            return Err(PreparationError::Pending(
-                "resupply profile or token metadata changed".into(),
-            ));
+        if operation.request.action.uses_resupply() {
+            return Err(PreparationError::Rejected("refills require a prepared transfer".into()));
         }
+        let profile = self.supply_profile(operation.owner, deposit).await?;
         match operation.request.action {
             SupplyAction::Deposit { source } => self.prepare_deposit(operation, source, token, profile).await,
             SupplyAction::Withdraw => self.prepare_withdrawal(operation, token, profile).await,

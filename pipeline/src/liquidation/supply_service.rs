@@ -29,6 +29,8 @@ pub(crate) use ingress::WithdrawalAttempt;
 mod payout;
 #[path = "supply/prepare.rs"]
 mod prepare;
+#[path = "supply/refill.rs"]
+mod refill;
 #[path = "supply/state.rs"]
 mod state;
 #[path = "supply/withdraw.rs"]
@@ -106,14 +108,14 @@ impl SupplyOperations {
         let started = Instant::now();
         let (main, refills, pending) = tokio::join!(
             crate::outbound::main_wallet::recover(&self.ctx, &self.wal),
-            self.start_queued_resupplies(),
+            self.refill_balances(),
             self.step_pending(started),
         );
         if let Err(error) = main {
             tracing::warn!(%error, "Main withdrawal recovery failed");
         }
         if let Err(error) = refills {
-            tracing::warn!(%error, "Refill queue failed");
+            tracing::warn!(%error, "Resupply balance scan failed");
         }
         pending
     }
@@ -138,49 +140,6 @@ impl SupplyOperations {
                 let id = saved.request.id.clone();
                 if let Err(error) = self.step(saved, remaining.min(OPERATION_STEP_TIMEOUT)).await {
                     tracing::warn!(operation_id = %id, %error, "Supply operation step failed");
-                }
-            })
-            .await;
-        Ok(())
-    }
-
-    /// Prepares independent pools concurrently and rotates past slow reads on later ticks.
-    async fn start_queued_resupplies(&self) -> anyhow::Result<()> {
-        use futures::{stream, StreamExt};
-        let started = Instant::now();
-        let config = &self.ctx.config;
-        let mut batches = self.wal.queued_resupply()?;
-        batches.retain(|batch| {
-            let matches = batch.proceeds.owner == config.resupply_principal;
-            if !matches {
-                tracing::warn!(pool = %batch.proceeds.pool, owner = %batch.proceeds.owner, "Refill belongs to another wallet");
-            }
-            matches
-        });
-        if batches.is_empty() {
-            return Ok(());
-        }
-        let start = self.resupply_cursor.load(Ordering::Relaxed) % batches.len();
-        batches.rotate_left(start);
-        stream::iter(batches)
-            .for_each_concurrent(4, |batch| async move {
-                let remaining = OPERATION_STEP_TIMEOUT.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return;
-                }
-                self.resupply_cursor.fetch_add(1, Ordering::Relaxed);
-                let pool = batch.proceeds.pool;
-                let mut operation =
-                    batch.into_operation(config.liquidator_principal, config.lending_canister, &config.ic_url);
-                match tokio::time::timeout(remaining, self.prepare(&mut operation)).await {
-                    Ok(Ok(())) if matches!(operation.phase, SupplyPhase::Funding { .. }) => {
-                        if let Err(error) = self.wal.start_resupply(operation) {
-                            tracing::warn!(%pool, %error, "Could not reserve refill");
-                        }
-                    }
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::warn!(%pool, %error, "Refill preparation deferred"),
-                    Err(_) => tracing::warn!(%pool, "Refill preparation timed out"),
                 }
             })
             .await;
@@ -237,10 +196,6 @@ impl SupplyOperations {
 
     /// Stops on configuration changes and parks unresolved failures after the review deadline.
     async fn advance_operation(&self, operation: &mut SupplyOperation) {
-        if !operation.valid_refill_source(self.ctx.config.resupply_principal) {
-            operation.park("refill source changed; verify the saved transfer before rechecking");
-            return;
-        }
         if operation.owner != self.ctx.config.liquidator_principal
             || operation.lending_canister != self.ctx.config.lending_canister
             || operation.ic_url != self.ctx.config.ic_url

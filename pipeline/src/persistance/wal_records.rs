@@ -226,11 +226,6 @@ pub trait WalStore: Send + Sync {
     }
     async fn get_pending(&self, limit: usize) -> Result<Vec<LiqResultRecord>>;
     async fn update_status(&self, liq_id: &str, next: ResultStatus, bump_attempt: bool) -> Result<()>;
-    /// Commits the successful liquidation and its earmarked proceeds together.
-    async fn finish_with_resupply(&self, liq_id: &str, proceeds: super::resupply::DebtProceeds) -> Result<()> {
-        let _ = (liq_id, proceeds);
-        anyhow::bail!("automatic resupply is unavailable in this store")
-    }
     async fn update_failure(
         &self,
         liq_id: &str,

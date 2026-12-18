@@ -8,7 +8,6 @@ pub mod lending_queries;
 mod lending_history;
 pub mod liquidation_math;
 pub mod payout_policy;
-pub(crate) mod resupply_proceeds;
 pub mod settlement_speed;
 pub mod share_position_adapter;
 pub mod share_profile_adapter;

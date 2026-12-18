@@ -36,69 +36,50 @@ fn an_invalid_amount_is_rejected_instead_of_left_pending() {
 }
 
 #[test]
-fn frozen_pools_defer_preparation_and_release_unsent_transfers() {
+fn frozen_pools_reject_manual_operations_without_reserving_the_pool() {
     use crate::liquidation::supply_service::SupplyOperations;
-    use crate::persistance::resupply::{DebtProceeds, ResupplyDeposit};
 
     let mut op = operation(SupplyPhase::Queued);
-    op.created_at = 0;
-    assert!(op.review_due());
-    let frozen = || Err(PreparationError::Frozen);
-    SupplyOperations::finish_preparation(&mut op, frozen()).unwrap();
-    assert!(matches!(op.phase, SupplyPhase::Rejected { .. }));
-
-    op.phase = SupplyPhase::Queued;
-    op.resupply = Some(ResupplyDeposit {
-        parts: Vec::new(),
-        proceeds: DebtProceeds {
-            pool: pool(),
-            profile: pool(),
-            owner: op.owner,
-            token: token(),
-            received: 100u8.into(),
-        },
-    });
-    op.request.action = SupplyAction::Deposit {
-        source: SupplyWallet::Resupply,
-    };
-    SupplyOperations::finish_preparation(&mut op, frozen()).unwrap();
-    assert!(matches!(op.phase, SupplyPhase::Queued));
-    assert!(op.can_advance());
-    assert!(!op.review_due());
-    op.phase = funding();
-    op.review_started_at = Some(0);
-    SupplyOperations::finish_preparation(&mut op, Ok(())).unwrap();
-    assert!(!op.review_due());
-    SupplyOperations::finish_preparation(&mut op, frozen()).unwrap();
+    SupplyOperations::finish_preparation(&mut op, Err(PreparationError::Frozen)).unwrap();
     assert!(matches!(op.phase, SupplyPhase::Rejected { .. }));
     assert!(!op.reserves_pool());
-    assert_eq!(op.created_at, 0);
-    assert!(SupplyOperations::finish_preparation(&mut op, Err(PreparationError::Pending("offline".into()))).is_err());
 }
 
 #[test]
-fn only_a_matching_refill_can_use_resupply() {
-    use crate::persistance::resupply::{DebtProceeds, ResupplyDeposit};
-    let mut op = operation(SupplyPhase::Queued);
-    let resupply = candid::Principal::from_slice(&[21]);
-    op.request.action = SupplyAction::Deposit {
-        source: SupplyWallet::Resupply,
-    };
-    assert!(!op.valid_refill_source(resupply));
-    op.resupply = Some(ResupplyDeposit {
-        parts: Vec::new(),
-        proceeds: DebtProceeds {
-            pool: op.request.pool,
-            profile: pool(),
-            owner: resupply,
-            token: token(),
-            received: 100u8.into(),
+fn shared_ledgers_require_an_explicit_registered_pool_even_when_one_is_frozen() {
+    use crate::liquidation::{funding_policy::FundingConfig, supply_service::refill::refill_routes};
+    use liquidium_pipeline_core::types::protocol_types::LendingSupplyPool;
+    let ledger = Principal::from_slice(&[11]);
+    let other = Principal::from_slice(&[12]);
+    let registered = [
+        LendingSupplyPool {
+            principal: pool(),
+            asset_type: AssetType::CkAsset(ledger),
+            frozen: false,
         },
-    });
-    assert!(op.valid_refill_source(resupply));
-    assert!(!op.valid_refill_source(op.owner));
-    op.request.action = SupplyAction::Deposit {
-        source: SupplyWallet::Main,
-    };
-    assert!(!op.valid_refill_source(resupply));
+        LendingSupplyPool {
+            principal: Principal::from_slice(&[43]),
+            asset_type: AssetType::CkAsset(ledger),
+            frozen: true,
+        },
+        LendingSupplyPool {
+            principal: Principal::from_slice(&[44]),
+            asset_type: AssetType::CkAsset(other),
+            frozen: false,
+        },
+    ];
+    let auto = refill_routes(&registered, &Default::default());
+    assert_eq!(auto.len(), 1);
+    assert_eq!(auto[&other], registered[2].principal);
+    for dest in &registered {
+        let config = FundingConfig::parse_refill_pools(&format!("{ledger}={}", dest.principal)).unwrap();
+        let routes = refill_routes(&registered, &config);
+        assert_eq!(
+            routes.get(&ledger).copied(),
+            (dest.principal == pool()).then_some(pool())
+        );
+        assert_eq!(routes[&other], registered[2].principal);
+    }
+    assert!(FundingConfig::parse_refill_pools(&format!("{ledger}={0},{ledger}={0}", pool())).is_err());
+    assert!(FundingConfig::parse_refill_pools("invalid").is_err());
 }

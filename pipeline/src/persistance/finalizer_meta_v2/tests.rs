@@ -171,10 +171,10 @@ fn envelope(state: MultiVenueExecutionState) -> FinalizerMetaV2 {
 }
 
 #[tokio::test]
-async fn split_swaps_reserve_the_net_total_even_with_an_opaque_exchange_hash() {
+async fn split_swaps_preserve_receipts_even_with_an_opaque_exchange_hash() {
     use crate::persistance::{
         LiqMetaWrapper, LiqResultRecord, ResultStatus, WalStore, liquidation_intake::tests::receipt,
-        resupply::DebtProceeds, sqlite::SqliteWalStore,
+        sqlite::SqliteWalStore,
     };
     let file = tempfile::NamedTempFile::new().unwrap();
     let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
@@ -211,22 +211,13 @@ async fn split_swaps_reserve_the_net_total_even_with_an_opaque_exchange_hash() {
         })
         .await
         .unwrap();
-    store
-        .finish_with_resupply(
-            "42",
-            DebtProceeds {
-                profile: owner,
-                owner,
-                pool: Principal::anonymous(),
-                token,
-                received: 1500u64.into(),
-            },
-        )
-        .await
-        .unwrap();
-    let queued = store.queued_resupply().unwrap();
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].proceeds.received, 1500u64);
+    store.update_status("42", ResultStatus::Succeeded, false).await.unwrap();
+    let saved = store.get_result("42").await.unwrap().unwrap();
+    let meta: LiqMetaWrapper = serde_json::from_str(&saved.meta_json).unwrap();
+    assert_eq!(
+        serde_json::to_value(meta.meta_v2).unwrap(),
+        serde_json::to_value(wrapper.meta_v2).unwrap()
+    );
 }
 
 #[test]

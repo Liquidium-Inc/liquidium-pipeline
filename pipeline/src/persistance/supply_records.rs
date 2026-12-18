@@ -37,6 +37,11 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
         conn.batch_execute(&format!(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_exclusive_operation
              ON supply_operations(pool) WHERE {SUPPLY_POOL_RESERVATION};
+             CREATE INDEX IF NOT EXISTS idx_supply_pending ON supply_operations(active) WHERE active = 1;
+             CREATE INDEX IF NOT EXISTS idx_supply_settled ON supply_operations(
+                 json_extract(state_json, '$.token.Icp.ledger'), json_extract(state_json, '$.request.action.Deposit.source')
+             ) WHERE json_valid(state_json) AND (active = 0 OR json_type(state_json,'$.phase.Crediting') = 'object'
+                OR json_type(state_json,'$.phase.NeedsReview.previous.Crediting') = 'object');
              CREATE TABLE IF NOT EXISTS withdrawal_attempts(
                 request_id TEXT PRIMARY KEY NOT NULL, profile TEXT NOT NULL, pool TEXT NOT NULL,
                 destination TEXT NOT NULL, expiry BIGINT NOT NULL
@@ -182,12 +187,15 @@ impl SqliteWalStore {
             .transpose()
     }
 
-    /// Returns credited refills so the exporter can recover missed fees after a restart.
-    pub(crate) fn completed_refills(&self) -> Result<Vec<SupplyOperation>> {
+    /// Returns refills that incurred a transfer fee, including deposits later refunded.
+    pub(crate) fn funded_refills(&self) -> Result<Vec<SupplyOperation>> {
         diesel::sql_query(
-            "SELECT state_json FROM supply_operations WHERE active = 0
-             AND json_type(state_json, '$.resupply') = 'object'
-             AND json_type(state_json, '$.phase.Completed') = 'object' ORDER BY rowid",
+            "SELECT state_json FROM supply_operations WHERE json_valid(state_json)
+             AND json_extract(state_json, '$.request.action.Deposit.source') = 'Resupply'
+             AND (json_type(state_json, '$.phase.Completed') = 'object'
+                OR json_type(state_json, '$.phase.Refunded') = 'object'
+                OR json_type(state_json, '$.phase.Crediting') = 'object'
+                OR json_type(state_json, '$.phase.NeedsReview.previous.Crediting') = 'object') ORDER BY rowid",
         )
         .load::<JsonRow>(&mut self.get_conn()?)?
         .into_iter()
@@ -264,7 +272,6 @@ impl SqliteWalStore {
                 .get_result::<JsonRow>(conn)?
                 .operation()?;
             anyhow::ensure!(saved.request == operation.request, "saved supply request changed");
-            anyhow::ensure!(saved.resupply == operation.resupply, "saved refill changed");
             if let SupplyPhase::Completed { receipt } = &saved.phase {
                 anyhow::ensure!(
                     matches!(&operation.phase, SupplyPhase::Completed { receipt: repeated } if repeated == receipt),
@@ -272,7 +279,7 @@ impl SqliteWalStore {
                 );
                 return Ok(());
             }
-            if saved.resupply.is_some() && !saved.active() {
+            if saved.request.action.uses_resupply() && !saved.active() {
                 anyhow::ensure!(!operation.active(), "cannot reopen a finished refill");
                 return Ok(());
             }
@@ -287,11 +294,6 @@ impl SqliteWalStore {
                 .bind::<Text, _>(serde_json::to_string(&stored)?)
                 .bind::<Text, _>(&operation.request.id)
                 .execute(conn)?;
-            if let Some(deposit) = &operation.resupply
-                && matches!(operation.phase, SupplyPhase::Completed { .. })
-            {
-                super::resupply::finish_resupply(conn, deposit)?;
-            }
             Ok(())
         })
     }
@@ -318,7 +320,7 @@ pub(super) fn check_deposit(conn: &mut SqliteConnection, operation: &SupplyOpera
 
 /// Returns the source of a prepared transfer until the ledger confirms or rejects it.
 fn deposit_wallet(operation: &SupplyOperation) -> Option<(Wallet, Principal)> {
-    let SupplyPhase::Funding { .. } = operation.effective_phase() else {
+    let SupplyPhase::Funding { source_account, .. } = operation.effective_phase() else {
         return None;
     };
     let wallet = match operation.request.action {
@@ -327,7 +329,7 @@ fn deposit_wallet(operation: &SupplyOperation) -> Option<(Wallet, Principal)> {
         } => Wallet::Main(operation.owner),
         SupplyAction::Deposit {
             source: SupplyWallet::Resupply,
-        } => Wallet::Resupply(operation.resupply.as_ref()?.proceeds.owner),
+        } => Wallet::Resupply(source_account.owner),
         _ => return None,
     };
     Some((wallet, ledger_of(operation.token.as_ref()?).ok()?))

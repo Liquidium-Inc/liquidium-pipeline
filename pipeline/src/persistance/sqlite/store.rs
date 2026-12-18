@@ -379,10 +379,6 @@ impl WalStore for SqliteWalStore {
         Ok(())
     }
 
-    async fn finish_with_resupply(&self, liq_id: &str, proceeds: super::super::resupply::DebtProceeds) -> Result<()> {
-        self.finish_and_enqueue_resupply(liq_id, proceeds)
-    }
-
     async fn update_failure(
         &self,
         liq_id: &str,
@@ -568,7 +564,6 @@ fn user_table_names(conn: &mut SqliteConnection) -> Result<Vec<String>> {
 fn check_funding_columns(conn: &mut SqliteConnection) -> Result<()> {
     let ready: bool = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(
         "EXISTS (SELECT 1 FROM pragma_table_info('liquidation_intents') WHERE name = 'scope_json')
-         AND EXISTS (SELECT 1 FROM pragma_table_info('liquidation_results') WHERE name = 'resupply_json')
          AND (SELECT COUNT(*) FROM pragma_table_info('liquidation_holding_scope')
               WHERE name IN ('evidence', 'recorded_at')) = 2",
     ))
@@ -627,7 +622,6 @@ pub fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
     restart_open_attempt_counts_once(conn)?;
     super::super::liquidation_intake::initialize_schema(conn)?;
     super::super::supply_records::initialize_supply_records(conn)?;
-    super::super::resupply::initialize_schema(conn)?;
     super::super::supply_records::initialize_holding_index(conn)?;
     Ok(())
 }
@@ -1133,7 +1127,6 @@ mod tests {
     #[test]
     fn incomplete_supply_journals_are_refused_before_quoting() {
         for (table, column) in [
-            ("liquidation_results", "resupply_json"),
             ("liquidation_intents", "scope_json"),
             ("liquidation_holding_scope", "evidence"),
             ("liquidation_holding_scope", "recorded_at"),

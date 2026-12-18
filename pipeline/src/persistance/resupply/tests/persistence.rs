@@ -5,13 +5,14 @@ use tempfile::NamedTempFile;
 
 use crate::{
     accounting::wallet::{Wallet, WalletFunds, WalletJournal},
-    finalizers::finalizer::FinalizerResult,
     liquidation::{
-        funding_policy::SelectedFunding, resupply_proceeds::confirmed_debt_proceeds, share_position_adapter::ledger_of,
-        supply_service::{SupplyOperation, SupplyPhase, send_deposit_funding},
+        share_position_adapter::ledger_of,
+        supply_service::{
+            SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet, send_deposit_funding,
+        },
     },
     persistance::{
-        LiqMetaWrapper, LiqResultRecord, LiquidationIntentStore, ResultStatus, WalProfitSnapshot, WalStore,
+        LiquidationIntentStore, WalStore,
         liquidation_intake::tests::receipt,
         main_transfers::{
             WalletHold, MainWithdrawal, MainWithdrawalResolution,
@@ -21,44 +22,31 @@ use crate::{
     utils::now_ts,
 };
 
-use super::{DebtProceeds, SqliteWalStore};
+use super::SqliteWalStore;
 
 fn store(file: &NamedTempFile) -> SqliteWalStore {
     SqliteWalStore::new(file.path().to_str().unwrap()).unwrap()
 }
 
-async fn ready(store: &SqliteWalStore, amount: u64) -> DebtProceeds {
-    let mut receipt = receipt(42);
-    let profile = Principal::self_authenticating(b"resupply profile");
-    receipt.request.liquidation.receiver_address = Principal::from_slice(&[21]);
-    receipt.request.funding = SelectedFunding::Supply { profile };
-    receipt.liquidation_result.as_mut().unwrap().amounts.collateral_received = amount.into();
-    let proceeds = confirmed_debt_proceeds(&receipt, &FinalizerResult::finished_without_swap(None, None)).unwrap();
-    let mut meta = LiqMetaWrapper::new(receipt);
-    meta.profit_snapshot = Some(WalProfitSnapshot {
-        expected_profit_raw: "100000".into(),
-        realized_profit_raw: Some("80000".into()),
-        debt_symbol: "ICP".into(),
-        debt_decimals: 8,
-        updated_at: 1,
-    });
-    store
-        .upsert_result(LiqResultRecord {
-            id: "42".into(),
-            status: ResultStatus::InFlight,
-            attempt: 0,
-            error_count: 0,
-            last_error: None,
-            created_at: 0,
-            updated_at: 0,
-            meta_json: serde_json::to_string(&meta).unwrap(),
-        })
-        .await
-        .unwrap();
-    proceeds
+#[derive(Clone)]
+struct Destination {
+    token: liquidium_pipeline_core::tokens::chain_token::ChainToken,
+    owner: Principal,
+    profile: Principal,
+    pool: Principal,
 }
 
-async fn refill_funds(store: &SqliteWalStore, proceeds: &DebtProceeds, balance: u64) -> WalletFunds {
+fn destination() -> Destination {
+    let request = receipt(42).request;
+    Destination {
+        pool: request.liquidation.debt_pool_id,
+        token: request.debt_asset,
+        owner: Principal::from_slice(&[21]),
+        profile: Principal::self_authenticating(b"refill profile"),
+    }
+}
+
+async fn refill_funds(store: &SqliteWalStore, proceeds: &Destination, balance: u64) -> WalletFunds {
     let owner = proceeds.owner;
     let ledger = ledger_of(&proceeds.token).unwrap();
     let mut agent = liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent::new();
@@ -76,17 +64,19 @@ async fn refill_funds(store: &SqliteWalStore, proceeds: &DebtProceeds, balance: 
         .unwrap()
 }
 
-async fn candidate(
-    store: &SqliteWalStore,
-    deposit: super::ResupplyDeposit,
-    debit: u32,
-    balance: u64,
-) -> SupplyOperation {
-    let proceeds = deposit.proceeds.clone();
-    let mut operation = deposit.into_operation(
+async fn candidate(store: &SqliteWalStore, proceeds: &Destination, debit: u32, balance: u64) -> SupplyOperation {
+    let mut operation = SupplyOperation::new(
+        SupplyRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            pool: proceeds.pool,
+            action: SupplyAction::Deposit {
+                source: SupplyWallet::Resupply,
+            },
+            amount: debit.to_string(),
+        },
         Principal::anonymous(),
         Principal::management_canister(),
-        "https://icp0.io",
+        "https://icp0.io".into(),
     );
     let mut prepared = send(ledger_of(&proceeds.token).unwrap(), debit - 1);
     let mut transfer = liquidium_pipeline_connectors::outbound::IcpSend::from_prepared(&prepared).unwrap();
@@ -94,7 +84,7 @@ async fn candidate(
     transfer.amount = Nat::from(debit) - proceeds.token.fee();
     prepared.payload = serde_json::to_string(&transfer).unwrap();
     operation.token = Some(proceeds.token.clone());
-    operation.wallet_funds = Some(refill_funds(store, &proceeds, balance).await);
+    operation.wallet_funds = Some(refill_funds(store, proceeds, balance).await);
     operation.phase = SupplyPhase::Funding {
         prepared,
         profile: proceeds.profile,
@@ -103,11 +93,9 @@ async fn candidate(
     operation
 }
 
-async fn prepared_resupply(store: &SqliteWalStore) -> (DebtProceeds, SupplyOperation, PreparedSend) {
-    let proceeds = ready(store, 100_000).await;
-    store.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    let deposit = store.queued_resupply().unwrap().pop().unwrap();
-    let candidate = candidate(store, deposit, 100_000, 199_999).await;
+async fn prepared_resupply(store: &SqliteWalStore) -> (Destination, SupplyOperation, PreparedSend) {
+    let proceeds = destination();
+    let candidate = candidate(store, &proceeds, 100_000, 199_999).await;
     let funds = candidate.wallet_funds.clone();
     store.start_resupply(candidate).unwrap();
     let mut operation = store.active_supply_operations().unwrap().pop().unwrap();
@@ -116,24 +104,6 @@ async fn prepared_resupply(store: &SqliteWalStore) -> (DebtProceeds, SupplyOpera
         panic!()
     };
     (proceeds, operation, prepared)
-}
-
-async fn enqueue_more(store: &SqliteWalStore, id: u128, proceeds: DebtProceeds) {
-    let mut row = store.get_result("42").await.unwrap().unwrap();
-    row.id = id.to_string();
-    let mut meta: LiqMetaWrapper = serde_json::from_str(&row.meta_json).unwrap();
-    let result = meta.receipt.liquidation_result.as_mut().unwrap();
-    result.id = id;
-    result.amounts.collateral_received = proceeds.received.clone();
-    row.meta_json = serde_json::to_string(&meta).unwrap();
-    store.upsert_result(row).await.unwrap();
-    store.finish_with_resupply(&id.to_string(), proceeds).await.unwrap();
-}
-
-async fn realized_profit(store: &SqliteWalStore, id: &str) -> String {
-    let row = store.get_result(id).await.unwrap().unwrap();
-    let meta: LiqMetaWrapper = serde_json::from_str(&row.meta_json).unwrap();
-    meta.profit_snapshot.unwrap().realized_profit_raw.unwrap()
 }
 
 fn complete(store: &SqliteWalStore) {
@@ -169,142 +139,89 @@ fn fee_rows(file: &NamedTempFile) -> Vec<csv::StringRecord> {
 }
 
 #[tokio::test]
-async fn partial_refills_resume_after_restart_without_another_liquidation() {
+async fn a_partial_refill_and_late_top_up_use_only_the_live_balance_after_restart() {
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
-    let proceeds = ready(&db, 100_000).await;
-    db.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    let batch = db.queued_resupply().unwrap().pop().unwrap();
-    db.start_resupply(candidate(&db, batch.clone(), 40_000, 100_000).await)
-        .unwrap();
+    let route = destination();
+    let first = candidate(&db, &route, 40_000, 100_000).await;
+    db.start_resupply(first.clone()).unwrap();
+    db.start_resupply(first).unwrap();
+    assert_eq!(db.active_supply_operations().unwrap().len(), 1);
     complete(&db);
     drop(db);
 
     let db = store(&file);
-    db.finish_with_resupply("42", proceeds).await.unwrap();
-    assert!(db.start_resupply(candidate(&db, batch, 40_000, 60_000).await).is_err());
-    let remaining = db.queued_resupply().unwrap().pop().unwrap();
-    assert_eq!(remaining.proceeds.received, 60_000u64);
-    db.start_resupply(candidate(&db, remaining, 60_000, 60_000).await)
-        .unwrap();
+    let funds = refill_funds(&db, &route, 60_000 + 25_000).await;
+    assert_eq!(funds.available(), 85_000u64);
+    db.start_resupply(candidate(&db, &route, 85_000, 85_000).await).unwrap();
     complete(&db);
-    assert!(db.queued_resupply().unwrap().is_empty());
-    assert_eq!(realized_profit(&db, "42").await, "40000");
     let rows = fee_rows(&file);
-    assert_eq!(rows.len(), 3);
-    assert_ne!(&rows[1][4], &rows[2][4]);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows[1..]
+            .iter()
+            .map(|row| &row[4])
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        4
+    );
     for row in &rows[1..] {
-        assert!(row[4].starts_with("resupply:42:"));
-        assert_eq!(&row[3], "-20000");
+        assert_eq!(&row[0], "ResupplyFee");
+        assert_eq!(&row[3], "-10000");
+        assert_eq!(&row[10], "ICP");
     }
 }
 
 #[tokio::test]
-async fn a_batch_combines_dust_and_charges_both_fees_atomically() {
+async fn a_refund_only_restores_funds_that_reached_resupply() {
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
-    let mut proceeds = ready(&db, 20_000).await;
-    db.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    proceeds.received = 10_000u64.into();
-    enqueue_more(&db, 43, proceeds).await;
-    let batch = db.queued_resupply().unwrap().pop().unwrap();
-    assert_eq!(batch.proceeds.received, 30_000u64);
-    db.start_resupply(candidate(&db, batch, 30_000, 30_000).await).unwrap();
-    let mut operation = db.active_supply_operations().unwrap().pop().unwrap();
-    operation.phase = SupplyPhase::Completed {
-        receipt: "confirmed".into(),
+    let (route, mut op, _) = prepared_resupply(&db).await;
+    assert_eq!(fee_rows(&file).len(), 1);
+    op.phase = SupplyPhase::Crediting {
+        profile: route.profile,
+        transfer: "42".into(),
+        subaccount: vec![3; 32],
     };
-    db.get_conn()
-        .unwrap()
-        .batch_execute(
-            "CREATE TRIGGER fail_second BEFORE UPDATE OF resupply_json ON liquidation_results
-         WHEN OLD.liq_id = '43' BEGIN SELECT RAISE(ABORT, 'second update failed'); END;",
-        )
-        .unwrap();
-    assert!(db.save_supply_operation(&operation).is_err());
-    assert_eq!(realized_profit(&db, "42").await, "80000");
-    assert!(db.queued_resupply().unwrap().is_empty());
-    db.get_conn()
-        .unwrap()
-        .batch_execute("DROP TRIGGER fail_second")
-        .unwrap();
-    complete(&db);
-    assert_eq!(realized_profit(&db, "42").await, "66667");
-    assert_eq!(realized_profit(&db, "43").await, "73333");
-    assert!(db.queued_resupply().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn malformed_history_does_not_hold_other_refills_open() {
-    let file = NamedTempFile::new().unwrap();
-    let db = store(&file);
-    let proceeds = ready(&db, 100_000).await;
-    db.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    enqueue_more(&db, 43, proceeds.clone()).await;
-    enqueue_more(&db, 44, proceeds).await;
-    db.get_conn().unwrap().batch_execute(
-        r#"UPDATE liquidation_results SET resupply_json = '{"remaining": "invalid"}' WHERE liq_id = '42';
-           UPDATE liquidation_results SET meta_json = '{"profit_snapshot":{"realized_profit_raw":"80000"},"receipt":false}'
-           WHERE liq_id = '43';"#
-    ).unwrap();
-    let batch = db.queued_resupply().unwrap().pop().unwrap();
-    assert_eq!(batch.proceeds.received, 200_000u64);
-    db.start_resupply(candidate(&db, batch, 200_000, 200_000).await)
-        .unwrap();
-    complete(&db);
-    assert!(db.queued_resupply().unwrap().is_empty());
-    assert_eq!(realized_profit(&db, "44").await, "70000");
-    let row = db.get_result("43").await.unwrap().unwrap();
-    let meta: serde_json::Value = serde_json::from_str(&row.meta_json).unwrap();
-    assert_eq!(meta["profit_snapshot"]["realized_profit_raw"], "70000");
-    assert_eq!(meta["receipt"], false);
+    db.save_supply_operation(&op).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let csv = folder.path().join("exports/executions.csv");
+    let exporter = crate::stages::export::ExportStage {
+        path: csv.to_str().unwrap().into(),
+    };
+    exporter.export_refill_fees(&db).unwrap();
+    assert_eq!(csv::Reader::from_path(&csv).unwrap().records().count(), 1);
+    assert_eq!(fee_rows(&file).len(), 2);
+    op.phase = SupplyPhase::Refunded {
+        receipt: "refund".into(),
+    };
+    db.save_supply_operation(&op).unwrap();
+    exporter.export_refill_fees(&db).unwrap();
+    exporter.export_refill_fees(&store(&file)).unwrap();
+    assert_eq!(csv::Reader::from_path(&csv).unwrap().records().count(), 2);
+    assert!(!db.supply_pool_busy(route.pool).unwrap());
+    assert_eq!(refill_funds(&db, &route, 0).await.available(), 0u8);
+    assert_eq!(refill_funds(&db, &route, 70_000).await.available(), 70_000u64);
+    assert!(
+        db.start_resupply(candidate(&db, &route, 100_000, 70_000).await)
+            .is_err()
+    );
+    let rows = fee_rows(&file);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[1][4].ends_with(":transfer"));
+    assert!(rows[2][4].ends_with(":sweep"));
 }
 
 #[tokio::test]
 async fn separate_positions_cannot_both_claim_the_same_spendable_balance() {
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
-    let proceeds = ready(&db, 100_000).await;
-    db.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    let other = Principal::self_authenticating(b"other");
-    enqueue_more(
-        &db,
-        43,
-        DebtProceeds {
-            pool: other,
-            ..proceeds.clone()
-        },
-    )
-    .await;
-    enqueue_more(
-        &db,
-        44,
-        DebtProceeds {
-            profile: other,
-            ..proceeds.clone()
-        },
-    )
-    .await;
-    enqueue_more(
-        &db,
-        45,
-        DebtProceeds {
-            owner: other,
-            ..proceeds.clone()
-        },
-    )
-    .await;
-    let batches = db.queued_resupply().unwrap();
-    assert_eq!(batches.len(), 4);
-    let batch = |id| {
-        batches
-            .iter()
-            .find(|batch| batch.parts[0].liquidation_id == id)
-            .unwrap()
-            .clone()
+    let first = candidate(&db, &destination(), 100_000, 199_999).await;
+    let other = Destination {
+        pool: Principal::self_authenticating(b"other"),
+        ..destination()
     };
-    let first = candidate(&db, batch("42"), 100_000, 199_999).await;
-    let second = candidate(&db, batch("43"), 100_000, 199_999).await;
+    let second = candidate(&db, &other, 100_000, 199_999).await;
     db.start_resupply(first).unwrap();
     let error = db.start_resupply(second).unwrap_err();
     assert!(matches!(
@@ -341,7 +258,6 @@ async fn a_pending_refill_claims_only_its_own_wallet_even_after_restart() {
 
 #[tokio::test]
 async fn a_deposit_and_wallet_repayment_with_the_same_id_and_amount_have_distinct_claims() {
-    use crate::liquidation::supply_service::{SupplyAction, SupplyRequest, SupplyWallet};
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
     let paid = receipt(91);
@@ -412,40 +328,6 @@ async fn a_broken_collateral_receipt_cannot_roll_back_a_confirmed_wallet_repayme
 }
 
 #[tokio::test]
-async fn a_shared_sweep_queues_a_refill_for_each_member() {
-    let file = NamedTempFile::new().unwrap();
-    let db = store(&file);
-    let proceeds = ready(&db, 100_000).await;
-    let ledger = ledger_of(&proceeds.token).unwrap();
-    let mut row = db.get_result("42").await.unwrap().unwrap();
-    let mut meta: LiqMetaWrapper = serde_json::from_str(&row.meta_json).unwrap();
-    let mut holding = crate::persistance::ShareHolding::new(proceeds.profile, proceeds.pool, 100_000u64.into(), 0);
-    holding.arrived = 100_000u64.into();
-    holding.withdrawn = holding.seized.clone();
-    holding.released_at = Some(1);
-    meta.share_holding = Some(holding);
-    db.get_conn()
-        .unwrap()
-        .batch_execute(&format!(
-            "INSERT INTO payout_members(network, ledger, block, pool, outflow, input, owner_id, net)
-         VALUES ('test', '{ledger}', '500', '{pool}', 'a', '401', '42', '100000'),
-                ('test', '{ledger}', '500', '{pool}', 'b', '402', '43', '100000')",
-            pool = proceeds.pool
-        ))
-        .unwrap();
-    for (id, queued) in [(42u128, 1), (43, 2)] {
-        row.id = id.to_string();
-        meta.receipt.liquidation_result.as_mut().unwrap().id = id;
-        row.meta_json = serde_json::to_string(&meta).unwrap();
-        db.upsert_result(row.clone()).await.unwrap();
-        db.finish_with_resupply(&row.id, proceeds.clone()).await.unwrap();
-        let batches = db.queued_resupply().unwrap();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].parts.len(), queued);
-    }
-}
-
-#[tokio::test]
 async fn a_funding_receipt_restarts_the_credit_window_after_a_long_wait() {
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
@@ -469,32 +351,6 @@ async fn a_funding_receipt_restarts_the_credit_window_after_a_long_wait() {
             .unwrap()
             > 0
     );
-}
-
-#[tokio::test]
-async fn finalization_and_proceeds_commit_together() {
-    let file = NamedTempFile::new().unwrap();
-    let store = store(&file);
-    let proceeds = ready(&store, 100_000).await;
-    store.get_conn().unwrap().batch_execute(
-        "CREATE TRIGGER refuse_refill BEFORE UPDATE OF resupply_json ON liquidation_results BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
-    ).unwrap();
-    assert!(store.finish_with_resupply("42", proceeds.clone()).await.is_err());
-    assert_eq!(
-        store.get_result("42").await.unwrap().unwrap().status,
-        ResultStatus::InFlight
-    );
-    store
-        .get_conn()
-        .unwrap()
-        .batch_execute("DROP TRIGGER refuse_refill")
-        .unwrap();
-    store.finish_with_resupply("42", proceeds).await.unwrap();
-    assert_eq!(
-        store.get_result("42").await.unwrap().unwrap().status,
-        ResultStatus::Succeeded
-    );
-    assert_eq!(store.queued_resupply().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -536,7 +392,6 @@ async fn replay_refusal_after_a_timeout_and_restart_keeps_resupply_reserved() {
 
     assert!(matches!(operation.phase, SupplyPhase::Funding { .. }));
     assert!(reopened.supply_pool_busy(proceeds.pool).unwrap());
-    assert!(reopened.queued_resupply().unwrap().is_empty());
     assert_eq!(refill_funds(&reopened, &proceeds, 100_000).await.available(), 0u8);
 }
 
@@ -560,72 +415,15 @@ async fn definite_first_send_refusal_releases_resupply_reservations() {
 
     assert!(matches!(operation.phase, SupplyPhase::Rejected { .. }));
     assert!(!store.supply_pool_busy(proceeds.pool).unwrap());
-    assert_eq!(store.queued_resupply().unwrap()[0].proceeds.received, 100_000u64);
+    assert_eq!(fee_rows(&file).len(), 1);
     assert_eq!(refill_funds(&store, &proceeds, 100_000).await.available(), 100_000u64);
-}
-
-#[tokio::test]
-async fn preserves_one_refill_and_applies_its_fees_once_after_credit() {
-    let file = NamedTempFile::new().unwrap();
-    let first = store(&file);
-    let proceeds = ready(&first, 100_000).await;
-    first.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    let next = store(&file);
-    next.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    let wallet = receipt(77).request;
-    next.create_submitting("independent", &wallet).await.unwrap();
-    let deposit = next.queued_resupply().unwrap().pop().unwrap();
-    let prepared = candidate(&next, deposit, 100_000, 100_000).await;
-    next.start_resupply(prepared.clone()).unwrap();
-    next.start_resupply(prepared).unwrap();
-    assert!(next.queued_resupply().unwrap().is_empty());
-    let mut operations = next.active_supply_operations().unwrap();
-    assert_eq!(operations.len(), 1);
-    let mut operation = operations.pop().unwrap();
-    operation.phase = SupplyPhase::Completed {
-        receipt: "confirmed credit".into(),
-    };
-    next.save_supply_operation(&operation).unwrap();
-    next.save_supply_operation(&operation).unwrap();
-
-    let reopened = store(&file);
-    reopened.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    assert!(reopened.queued_resupply().unwrap().is_empty());
-    assert!(reopened.active_supply_operations().unwrap().is_empty());
-    operation.phase = SupplyPhase::Queued;
-    assert!(reopened.save_supply_operation(&operation).is_err());
-    let saved = next.get_result("42").await.unwrap().unwrap();
-    let meta: LiqMetaWrapper = serde_json::from_str(&saved.meta_json).unwrap();
-    assert_eq!(
-        meta.profit_snapshot.unwrap().realized_profit_raw.as_deref(),
-        Some("60000")
-    );
-
-    let rows = fee_rows(&file);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(&rows[1][0], "ResupplyFee");
-    assert_eq!(&rows[1][3], "-20000");
-    assert_eq!(&rows[1][4], format!("resupply:42:{}", operation.request.id));
-    assert_eq!(&rows[1][10], "ICP");
-}
-
-#[tokio::test]
-async fn keeps_proceeds_too_small_to_pay_both_fees_in_the_wallet() {
-    let file = NamedTempFile::new().unwrap();
-    let store = store(&file);
-    let proceeds = ready(&store, 20_000).await;
-    store.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    assert_eq!(store.queued_resupply().unwrap()[0].proceeds.received, 20_000u64);
-    assert!(store.active_supply_operations().unwrap().is_empty());
-    assert_eq!(refill_funds(&store, &proceeds, 20_000).await.available(), 20_000u64);
-    assert!(confirmed_debt_proceeds(&receipt(42), &FinalizerResult::finished_without_swap(None, None)).is_none());
 }
 
 #[tokio::test]
 async fn withdrawal_admission_persists_the_exact_send_independently_of_refills() {
     let file = NamedTempFile::new().unwrap();
     let store = store(&file);
-    let proceeds = ready(&store, 100_000).await;
+    let proceeds = destination();
     let ledger = ledger_of(&proceeds.token).unwrap();
     let mut withdrawal = MainWithdrawal {
         id: "withdrawal".into(),
@@ -639,7 +437,6 @@ async fn withdrawal_admission_persists_the_exact_send_independently_of_refills()
         balance_before: None,
         transfer_ingress: None,
     };
-    store.finish_with_resupply("42", proceeds).await.unwrap();
     let funds = crate::liquidation::funding_policy::WalletFunds::preview(
         &store,
         withdrawal.owner,
@@ -658,9 +455,8 @@ async fn withdrawal_admission_persists_the_exact_send_independently_of_refills()
     store.prepare_main_withdrawal(&withdrawal, &funds).unwrap();
 
     let reopened = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
-    let queued = reopened.queued_resupply().unwrap().pop().unwrap();
     reopened
-        .start_resupply(candidate(&reopened, queued, 100_000, 100_000).await)
+        .start_resupply(candidate(&reopened, &proceeds, 100_000, 100_000).await)
         .unwrap();
     assert_eq!(reopened.active_supply_operations().unwrap().len(), 1);
     assert_eq!(

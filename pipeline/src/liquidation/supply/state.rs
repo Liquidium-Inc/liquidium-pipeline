@@ -40,7 +40,7 @@ pub enum SupplyAction {
 }
 
 impl SupplyAction {
-    pub(super) fn uses_resupply(&self) -> bool {
+    pub(crate) fn uses_resupply(&self) -> bool {
         matches!(
             self,
             Self::Deposit {
@@ -186,23 +186,9 @@ pub struct SupplyOperation {
     pub(super) credit_event_cursor: Option<u128>,
     #[serde(default)]
     pub(super) deposit_sweep: Option<u64>,
-    #[serde(default)]
-    pub(crate) resupply: Option<crate::persistance::resupply::ResupplyDeposit>,
 }
 
 impl SupplyOperation {
-    /// Allows Resupply to sign only the refill recorded for this account and pool.
-    pub(crate) fn valid_refill_source(&self, owner: Principal) -> bool {
-        match &self.resupply {
-            Some(deposit) => {
-                self.request.action.uses_resupply()
-                    && deposit.proceeds.owner == owner
-                    && deposit.proceeds.pool == self.request.pool
-            }
-            None => !self.request.action.uses_resupply(),
-        }
-    }
-
     pub fn new(request: SupplyRequest, owner: Principal, lending_canister: Principal, ic_url: String) -> Self {
         Self {
             request,
@@ -223,7 +209,6 @@ impl SupplyOperation {
             credit_event_cursor: None,
             deposit_sweep: None,
             funding_attempt: LedgerTransferAttempt::First,
-            resupply: None,
         }
     }
 
@@ -236,6 +221,18 @@ impl SupplyOperation {
                 | SupplyPhase::Refunded { .. }
                 | SupplyPhase::Rejected { .. }
         )
+    }
+
+    /// Counts the confirmed funding transfer and the pool sweep when there is evidence of each.
+    pub(crate) fn refill_fee_count(&self) -> u8 {
+        if !self.request.action.uses_resupply() {
+            return 0;
+        }
+        match self.effective_phase() {
+            SupplyPhase::Completed { .. } | SupplyPhase::Refunded { .. } => 2,
+            SupplyPhase::Crediting { .. } => 1 + u8::from(self.deposit_sweep.is_some()),
+            _ => 0,
+        }
     }
 
     /// Returns true while this operation needs exclusive access to the pool.

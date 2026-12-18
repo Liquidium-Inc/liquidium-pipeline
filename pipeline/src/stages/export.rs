@@ -46,13 +46,18 @@ struct ExportedFee {
 }
 
 impl ExportStage {
-    /// Appends each completed refill fee once, including credits saved while the worker was offline.
+    /// Appends each refill expense once even when funding and sweep receipts arrive in different cycles.
     pub(crate) fn export_refill_fees(&self, wal: &crate::persistance::sqlite::SqliteWalStore) -> anyhow::Result<()> {
-        let refills = wal.completed_refills()?;
-        if refills.is_empty() || !Path::new(&self.path).try_exists()? {
+        let refills = wal.funded_refills()?;
+        if refills.is_empty() {
             return Ok(());
         }
         let _guard = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
+        let path = Path::new(&self.path);
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
         let mut recorded = std::collections::HashSet::new();
         let mut reader = csv::Reader::from_path(&self.path)?;
         for row in reader.deserialize::<ExportedFee>() {
@@ -63,26 +68,27 @@ impl ExportStage {
                 recorded.insert(id);
             }
         }
-        if reader.get_ref().metadata()?.len() == 0 {
-            return Ok(());
-        }
         let mut writer = WriterBuilder::new()
-            .has_headers(false)
-            .from_writer(OpenOptions::new().append(true).open(&self.path)?);
+            .has_headers(file.metadata()?.len() == 0)
+            .from_writer(file);
         for operation in refills {
-            let Some(deposit) = operation.resupply else {
+            let Some(token) = operation.token.as_ref() else {
                 continue;
             };
-            for part in deposit.parts {
-                let id = format!("resupply:{}:{}", part.liquidation_id, operation.request.id);
-                if part.fee == 0u8 || !recorded.insert(id.clone()) {
+            let fee = token.fee();
+            for leg in ["transfer", "sweep"]
+                .into_iter()
+                .take(usize::from(operation.refill_fee_count()))
+            {
+                let id = format!("resupply:{}:{leg}", operation.request.id);
+                if fee == 0u8 || !recorded.insert(id.clone()) {
                     continue;
                 }
                 writer.serialize(ExecutionAnalyticsRow {
                     status: "ResupplyFee".into(),
                     liquidation_tx_id: Some(id),
-                    realized_profit: -i128::try_from(part.fee.0)?,
-                    receive_symbol: Some(deposit.proceeds.token.symbol()),
+                    realized_profit: -i128::try_from(&fee.0)?,
+                    receive_symbol: Some(token.symbol()),
                     ..Default::default()
                 })?;
             }

@@ -221,10 +221,10 @@ fn settled(conn: &mut SqliteConnection, wallet: Wallet, ledger: Principal) -> Re
         total: i64,
     }
     let deposits = diesel::sql_query(
-        "SELECT COUNT(*) AS total FROM supply_operations WHERE CASE WHEN json_valid(state_json) THEN
+        "SELECT COUNT(*) AS total FROM supply_operations WHERE json_valid(state_json) AND
             json_extract(state_json,'$.token.Icp.ledger') = ? AND json_extract(state_json,'$.request.action.Deposit.source') = ?
             AND (active = 0 OR json_type(state_json,'$.phase.Crediting') = 'object'
-                OR json_type(state_json,'$.phase.NeedsReview.previous.Crediting') = 'object') END")
+                OR json_type(state_json,'$.phase.NeedsReview.previous.Crediting') = 'object')")
         .bind::<Text, _>(ledger.to_text())
         .bind::<Text, _>(wallet.deposit_source())
         .get_result::<Count>(conn)?.total;
