@@ -135,6 +135,11 @@ pub enum SupplyPhase {
     Completed {
         receipt: String,
     },
+    /// Records a rejected sweep without assuming its refund has reached the wallet.
+    DepositRejected {
+        transfer: String,
+        event: u128,
+    },
     Refunded {
         receipt: String,
     },
@@ -218,6 +223,7 @@ impl SupplyOperation {
             self.phase,
             SupplyPhase::PayoutUnresolved { .. }
                 | SupplyPhase::Completed { .. }
+                | SupplyPhase::DepositRejected { .. }
                 | SupplyPhase::Refunded { .. }
                 | SupplyPhase::Rejected { .. }
         )
@@ -229,7 +235,7 @@ impl SupplyOperation {
             return 0;
         }
         match self.effective_phase() {
-            SupplyPhase::Completed { .. } | SupplyPhase::Refunded { .. } => 2,
+            SupplyPhase::Completed { .. } | SupplyPhase::DepositRejected { .. } | SupplyPhase::Refunded { .. } => 2,
             SupplyPhase::Crediting { .. } => 1 + u8::from(self.deposit_sweep.is_some()),
             _ => 0,
         }
@@ -256,9 +262,28 @@ impl SupplyOperation {
         }
     }
 
+    /// Releases an unsent refill after the review window so a fresh balance can be sized again.
+    pub(super) fn expire_unsent_refill(&mut self) -> bool {
+        if self.request.action.uses_resupply()
+            && matches!(self.phase, SupplyPhase::Funding { .. })
+            && self.funding_attempt == LedgerTransferAttempt::First
+            && self.transfer_ingress.is_none()
+            && now_ts().saturating_sub(self.created_at) > OPERATION_REVIEW_SECS
+        {
+            self.phase = SupplyPhase::Rejected {
+                reason: "refill expired before submission".into(),
+            };
+            return true;
+        }
+        false
+    }
+
     /// Returns true while the worker may advance the operation without an operator decision.
     pub(super) fn can_advance(&self) -> bool {
-        self.active() && !matches!(self.phase, SupplyPhase::NeedsReview { .. })
+        self.active()
+            && (!matches!(self.phase, SupplyPhase::NeedsReview { .. })
+                || (self.request.action.uses_resupply()
+                    && matches!(self.effective_phase(), SupplyPhase::Crediting { .. })))
     }
 
     /// Starts a fresh review window without changing the audit timestamp.
@@ -280,6 +305,7 @@ impl SupplyOperation {
             SupplyPhase::AwaitingPayout { .. } => "accepted, awaiting payout",
             SupplyPhase::PayoutUnresolved { .. } => "closed, payout unresolved",
             SupplyPhase::Completed { .. } => "completed",
+            SupplyPhase::DepositRejected { .. } => "deposit rejected by Lending",
             SupplyPhase::Refunded { .. } => "refund confirmed by operator",
             SupplyPhase::Rejected { .. } => "rejected",
             SupplyPhase::NeedsReview { .. } => "needs review",
@@ -328,6 +354,9 @@ impl SupplyOperation {
 
     /// Saves the current phase for review.
     pub(super) fn park(&mut self, reason: impl Into<String>) {
+        if matches!(self.phase, SupplyPhase::NeedsReview { .. }) || self.expire_unsent_refill() {
+            return;
+        }
         let previous = std::mem::replace(&mut self.phase, SupplyPhase::Queued);
         self.phase = SupplyPhase::NeedsReview {
             reason: reason.into(),

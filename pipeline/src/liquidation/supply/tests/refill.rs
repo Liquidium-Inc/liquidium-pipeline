@@ -1,0 +1,134 @@
+//! Checks refill recovery without submitting a live transfer.
+use super::super::deposit::{RefillCapacity, refresh_refill_fee};
+use super::*;
+use crate::outbound::driver::LedgerTransferAttempt;
+use ic_agent::{
+    RequestId,
+    agent::{ReplyResponse, RequestStatusResponse},
+};
+use icrc_ledger_types::icrc1::{account::Account, transfer::TransferError};
+use liquidium_pipeline_connectors::{
+    backend::icp_backend::IcpBackendImpl, outbound::IcpSend, pipeline_agent::MockPipelineAgent,
+};
+use liquidium_pipeline_core::{account::model::ChainAccount, ray_math::RAY, tokens::chain_token::ChainToken};
+
+fn token() -> ChainToken {
+    ChainToken::Icp {
+        ledger: Principal::from_slice(&[11]),
+        symbol: "ICP".into(),
+        decimals: 8,
+        fee: 10u8.into(),
+    }
+}
+
+fn refill(attempt: LedgerTransferAttempt) -> SupplyOperation {
+    let mut op = operation(funding());
+    op.request.action = SupplyAction::Deposit {
+        source: SupplyWallet::Resupply,
+    };
+    op.token = Some(token());
+    op.funding_attempt = attempt;
+    let SupplyPhase::Funding { prepared, .. } = &mut op.phase else {
+        unreachable!()
+    };
+    prepared.payload = serde_json::to_string(&IcpSend {
+        ledger: Principal::from_slice(&[11]),
+        to: ChainAccount::Icp(Account {
+            owner: pool(),
+            subaccount: Some([3; 32]),
+        }),
+        amount: 100u8.into(),
+        fee: Some(10u8.into()),
+        created_at_time_nanos: 12345,
+    })
+    .unwrap();
+    op
+}
+
+fn status_agent(status: RequestStatusResponse) -> MockPipelineAgent {
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_read_ingress_status()
+        .once()
+        .return_once(move |ledger, id| {
+            assert_eq!(ledger, Principal::from_slice(&[11]));
+            assert_eq!(*id, RequestId::new(&[2; 32]));
+            Ok(status)
+        });
+    agent
+}
+
+#[tokio::test]
+async fn ineligible_refill_releases_only_an_unsent_transfer() {
+    let mut first = refill(LedgerTransferAttempt::First);
+    first.blocked_refill(&MockPipelineAgent::new()).await.unwrap();
+    assert!(!first.reserves_pool());
+    let mut replay = refill(LedgerTransferAttempt::Replay);
+    assert!(replay.blocked_refill(&MockPipelineAgent::new()).await.is_err());
+    assert!(replay.reserves_pool());
+    replay.transfer_ingress = Some(RequestId::new(&[2; 32]));
+    let agent = status_agent(RequestStatusResponse::Unknown);
+    assert!(replay.blocked_refill(&agent).await.is_err());
+    assert!(matches!(replay.phase, SupplyPhase::Funding { .. }));
+    assert!(replay.reserves_pool());
+}
+
+#[tokio::test]
+async fn ineligible_replay_can_recover_the_original_receipt_without_resending() {
+    for reply in [
+        Ok(Nat::from(14u8)),
+        Err(TransferError::Duplicate {
+            duplicate_of: 14u8.into(),
+        }),
+    ] {
+        let mut op = refill(LedgerTransferAttempt::Replay);
+        op.transfer_ingress = Some(RequestId::new(&[2; 32]));
+        let agent = status_agent(RequestStatusResponse::Replied(ReplyResponse {
+            arg: candid::encode_one(reply).unwrap(),
+        }));
+        op.blocked_refill(&agent).await.unwrap();
+        assert!(matches!(op.phase, SupplyPhase::Crediting { transfer, subaccount, .. }
+            if transfer == "14" && subaccount == vec![3; 32]));
+    }
+}
+
+#[test]
+fn stale_first_refills_expire_but_replays_and_manual_operations_remain_reserved() {
+    let mut first = refill(LedgerTransferAttempt::First);
+    assert!(!first.expire_unsent_refill());
+    first.created_at -= 2 * super::super::LEDGER_WINDOW_SECS;
+    let mut replay = first.clone();
+    replay.funding_attempt = LedgerTransferAttempt::Replay;
+    let mut manual = first.clone();
+    manual.request.action = request().action;
+    assert!(first.expire_unsent_refill());
+    assert!(!first.reserves_pool());
+    for mut saved in [replay, manual] {
+        assert!(!saved.expire_unsent_refill());
+        saved.park("timed out");
+        assert!(saved.reserves_pool());
+    }
+}
+
+#[tokio::test]
+async fn live_fees_change_dust_and_sizing_without_mutating_the_registry() {
+    let registry = token();
+    let capacity = RefillCapacity::new(false, &RAY.into(), &0u8.into(), None).unwrap();
+    for (fee, expected) in [(20u8, None), (5, Some(Nat::from(15u8)))] {
+        let mut agent = MockPipelineAgent::new();
+        agent
+            .expect_call_query::<Nat>()
+            .once()
+            .return_once(move |ledger, method, _| {
+                assert_eq!(*ledger, Principal::from_slice(&[11]));
+                assert_eq!(method, "icrc1_fee");
+                Ok(fee.into())
+            });
+        let backend = IcpBackendImpl::new(std::sync::Arc::new(agent));
+        let mut fresh = registry.clone();
+        refresh_refill_fee(&backend, &mut fresh).await.unwrap();
+        assert_eq!(fresh.fee(), fee);
+        assert_eq!(capacity.transfer(&20u8.into(), &fresh.fee()), expected);
+        assert_eq!(registry.fee(), 10u8);
+    }
+}

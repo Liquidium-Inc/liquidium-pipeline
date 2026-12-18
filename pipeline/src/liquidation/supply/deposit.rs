@@ -1,4 +1,5 @@
 //! Funds a deposit once and waits for its credit into the lending position.
+use super::deposit_credit::DepositOutcome;
 use super::prepare::{PreparationError, requested_amount};
 use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase, SupplyWallet};
 use crate::{
@@ -12,9 +13,12 @@ use crate::{
     persistance::sqlite::SqliteWalStore,
 };
 use candid::{Encode, Nat, Principal};
-use icrc_ledger_types::icrc1::account::Account;
+use ic_agent::agent::RequestStatusResponse;
+use icrc_ledger_types::icrc1::{account::Account, transfer::TransferError};
 use liquidium_pipeline_connectors::{
-    backend::icp_backend::IcpBackendImpl, outbound::IcpSender, pipeline_agent::PipelineAgent,
+    backend::icp_backend::{IcpBackend, IcpBackendImpl},
+    outbound::{IcpSend, IcpSender},
+    pipeline_agent::PipelineAgent,
 };
 use liquidium_pipeline_core::{
     account::model::ChainAccount,
@@ -24,6 +28,15 @@ use liquidium_pipeline_core::{
     types::lending_bindings::Pool,
 };
 use std::sync::Arc;
+
+/// Pins the current ledger fee to a fresh refill before sizing or reserving it.
+pub(super) async fn refresh_refill_fee(backend: &impl IcpBackend, token: &mut ChainToken) -> Result<(), String> {
+    let ChainToken::Icp { ledger, fee, .. } = token else {
+        return Err("refill requires an ICP ledger".into());
+    };
+    *fee = backend.icrc1_fee(*ledger).await?;
+    Ok(())
+}
 
 /// Saves the replay marker before the first send so recovery preserves an unknown outcome.
 pub(crate) async fn send_deposit_funding(
@@ -47,14 +60,7 @@ pub(crate) async fn send_deposit_funding(
             .map_err(|error| error.to_string())?;
     }
     match attempt.send(sender, prepared).await {
-        SendOutcome::Landed { receipt } => {
-            operation.restart_review();
-            operation.phase = SupplyPhase::Crediting {
-                profile,
-                transfer: receipt,
-                subaccount,
-            }
-        }
+        SendOutcome::Landed { receipt } => operation.funding_landed(profile, receipt, subaccount),
         SendOutcome::NeverLanded { reason }
         | SendOutcome::BelowMinimum { reason }
         | SendOutcome::Reverted { reason } => operation.phase = SupplyPhase::Rejected { reason },
@@ -68,7 +74,7 @@ pub(crate) async fn send_deposit_funding(
     Ok(())
 }
 
-/// Uses the current cap for both preparation and the final check before the first send.
+/// Uses the current cap for both preparation and the final check before each send.
 pub(super) struct RefillCapacity {
     index: Nat,
     room: Option<Nat>,
@@ -115,8 +121,84 @@ impl RefillCapacity {
     }
 }
 
+impl SupplyOperation {
+    fn funding_landed(&mut self, profile: Principal, transfer: String, subaccount: Vec<u8>) {
+        self.restart_review();
+        self.phase = SupplyPhase::Crediting {
+            profile,
+            transfer,
+            subaccount,
+        };
+    }
+
+    /// Checks the original receipt without transmitting to an ineligible pool.
+    pub(super) async fn blocked_refill(&mut self, agent: &impl PipelineAgent) -> Result<(), String> {
+        if self.funding_attempt == LedgerTransferAttempt::First && self.transfer_ingress.is_none() {
+            self.phase = SupplyPhase::Rejected {
+                reason: "refill destination or capacity changed before sending".into(),
+            };
+            return Ok(());
+        }
+        let SupplyPhase::Funding { prepared, profile, .. } = &self.phase else {
+            return Err("missing refill transfer".into());
+        };
+        let send = IcpSend::from_prepared(prepared)?;
+        let ChainAccount::Icp(Account {
+            owner,
+            subaccount: Some(subaccount),
+        }) = send.to
+        else {
+            return Err("missing saved refill subaccount".into());
+        };
+        if owner != self.request.pool || send.ledger != ledger_of(self.token.as_ref().ok_or("missing refill token")?)? {
+            return Err("saved refill destination does not match the operation".into());
+        }
+        let id = self
+            .transfer_ingress
+            .as_ref()
+            .ok_or("refill paused without a request ID")?;
+        let status = agent
+            .read_ingress_status(send.ledger, id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let RequestStatusResponse::Replied(reply) = status else {
+            return Err("refill paused while the original transfer is unresolved".into());
+        };
+        let receipt =
+            match candid::decode_one::<Result<Nat, TransferError>>(&reply.arg).map_err(|error| error.to_string())? {
+                Ok(block) | Err(TransferError::Duplicate { duplicate_of: block }) => block,
+                Err(_) => return Err("refill paused without a confirmed transfer".into()),
+            };
+        self.funding_landed(*profile, receipt.to_string(), subaccount.to_vec());
+        Ok(())
+    }
+
+    /// Releases the pool on a matched decision without anticipating a refund.
+    pub(super) fn apply_deposit_outcome(
+        &mut self,
+        profile: Principal,
+        transfer: String,
+        outcome: Option<(DepositOutcome, u128)>,
+    ) {
+        match outcome {
+            Some((DepositOutcome::Confirmed, _)) => {
+                self.deposit_profile = Some(profile);
+                self.phase = SupplyPhase::Completed { receipt: transfer };
+            }
+            Some((DepositOutcome::Rejected, event)) => {
+                self.note = Some("Lending rejected the deposit. Check the refund separately.".into());
+                self.phase = SupplyPhase::DepositRejected { transfer, event };
+            }
+            None if self.review_due() => {
+                self.park("deposit transfer confirmed but no position credit; inspect pool events/refunds and recheck")
+            }
+            None => {}
+        }
+    }
+}
+
 impl SupplyOperations {
-    /// Reads the pool again before the first refill send because a freeze can follow preparation.
+    /// Reads the pool again before each refill send because a freeze can follow preparation.
     async fn refill_pool(&self, pool: Principal, ledger: Principal) -> Result<Pool, String> {
         let state: Option<Pool> = self
             .ctx
@@ -141,7 +223,7 @@ impl SupplyOperations {
         &self,
         operation: &mut SupplyOperation,
         source: SupplyWallet,
-        token: ChainToken,
+        mut token: ChainToken,
         profile: Principal,
     ) -> Result<(), PreparationError> {
         let pool = operation.request.pool;
@@ -166,6 +248,13 @@ impl SupplyOperations {
             SupplyWallet::Recovery => self.ctx.recovery_service.get_balance(&asset).await?.value,
             SupplyWallet::Bridge => self.ctx.bridge_service.get_balance(&asset).await?.value,
         };
+        if source == SupplyWallet::Resupply {
+            if spendable == 0u8 {
+                return Ok(());
+            }
+            refresh_refill_fee(&IcpBackendImpl::new(self.ctx.agent.clone()), &mut token).await?;
+            operation.token = Some(token.clone());
+        }
         let fee = token.fee();
         // Leaves the sending fee in the source wallet when depositing all available funds.
         let available = crate::utils::nat_saturating_sub(&spendable, &fee);
@@ -223,7 +312,7 @@ impl SupplyOperations {
 
     /// Advances only the saved funding or credit phase of a deposit.
     pub(super) async fn step_deposit(&self, operation: &mut SupplyOperation) -> Result<(), String> {
-        match operation.phase.clone() {
+        match operation.effective_phase().clone() {
             SupplyPhase::Funding {
                 profile, source_account, ..
             } => self.settle_deposit_funding(operation, profile, source_account).await,
@@ -265,14 +354,13 @@ impl SupplyOperations {
         .await
         .map_err(|e| e.to_string())?;
         let subaccount = self.deposit_subaccount(profile, pool).await?;
-        let sender = self.sender(source, &operation.request.id).await?;
-        if source == SupplyWallet::Resupply && operation.funding_attempt == LedgerTransferAttempt::First {
+        if source == SupplyWallet::Resupply {
             let token = operation.token.as_ref().ok_or("missing refill token")?;
             let ledger = ledger_of(token)?;
             let SupplyPhase::Funding { prepared, .. } = &operation.phase else {
                 return Err("missing refill transfer".into());
             };
-            let send = liquidium_pipeline_connectors::outbound::IcpSend::from_prepared(prepared)?;
+            let send = IcpSend::from_prepared(prepared)?;
             let net = crate::utils::nat_saturating_sub(&send.amount, &token.fee());
             let expected = Account {
                 owner: pool,
@@ -290,12 +378,12 @@ impl SupplyOperations {
                 || !RefillCapacity::from_pool(&self.refill_pool(pool, ledger).await?)
                     .is_some_and(|capacity| capacity.fits(&net))
             {
-                operation.phase = SupplyPhase::Rejected {
-                    reason: "refill destination or capacity changed before sending".into(),
-                };
-                return Ok(());
+                let config = &self.ctx.config;
+                let agent = build_ic_agent(&config.ic_url, config.resupply_identity.clone())?;
+                return operation.blocked_refill(&agent).await;
             }
         }
+        let sender = self.sender(source, &operation.request.id).await?;
         send_deposit_funding(&self.wal, operation, &sender, subaccount).await
     }
 
@@ -308,7 +396,7 @@ impl SupplyOperations {
         subaccount: Vec<u8>,
     ) -> Result<(), String> {
         let pool = operation.request.pool;
-        if operation.deposit_sweep.is_none() {
+        if operation.deposit_sweep.is_none() && !matches!(operation.phase, SupplyPhase::NeedsReview { .. }) {
             // Retries the pool sweep without sending another funding transfer.
             let reply = check_deposit(self.ctx.agent.as_ref(), pool, &subaccount).await;
             operation.note = Some(match reply {
@@ -316,15 +404,10 @@ impl SupplyOperations {
                 Err(e) => format!("deposit sent; credit check pending: {e}"),
             });
         }
-        if self
-            .find_deposit_credit(operation, profile, &transfer, &subaccount)
-            .await?
-        {
-            operation.phase = SupplyPhase::Completed { receipt: transfer };
-        } else if operation.review_due() {
-            operation
-                .park("deposit transfer confirmed but no position credit; inspect pool events/refunds and recheck");
-        }
+        let outcome = self
+            .find_deposit_outcome(operation, profile, &transfer, &subaccount)
+            .await?;
+        operation.apply_deposit_outcome(profile, transfer, outcome);
         Ok(())
     }
 

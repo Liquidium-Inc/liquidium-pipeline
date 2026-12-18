@@ -118,7 +118,6 @@ impl SupplyOperations {
                         config.lending_canister,
                         config.ic_url.clone(),
                     );
-                    op.token = Some(token.clone());
                     self.prepare_deposit(&mut op, SupplyWallet::Resupply, token, profile)
                         .await
                         .map_err(|error| anyhow::anyhow!("could not prepare automatic deposit: {error:?}"))?;

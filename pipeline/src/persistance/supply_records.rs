@@ -193,6 +193,7 @@ impl SqliteWalStore {
             "SELECT state_json FROM supply_operations WHERE json_valid(state_json)
              AND json_extract(state_json, '$.request.action.Deposit.source') = 'Resupply'
              AND (json_type(state_json, '$.phase.Completed') = 'object'
+                OR json_type(state_json, '$.phase.DepositRejected') = 'object'
                 OR json_type(state_json, '$.phase.Refunded') = 'object'
                 OR json_type(state_json, '$.phase.Crediting') = 'object'
                 OR json_type(state_json, '$.phase.NeedsReview.previous.Crediting') = 'object') ORDER BY rowid",

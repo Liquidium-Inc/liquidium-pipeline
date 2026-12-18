@@ -36,17 +36,25 @@ pub(super) struct ShareCredit {
     pub native: candid::Nat,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DepositOutcome {
+    Confirmed,
+    Rejected,
+}
+
 struct DepositCredit {
+    outcome: DepositOutcome,
     pool: Principal,
     profile: Principal,
     sweep: String,
 }
 
 impl LendingEvent {
-    pub(super) fn confirms_deposit(&self, pool: Principal, profile: Principal, sweep: &str) -> bool {
+    pub(super) fn deposit_outcome(&self, pool: Principal, profile: Principal, sweep: &str) -> Option<DepositOutcome> {
         self.deposit_credit
             .as_ref()
-            .is_some_and(|credit| credit.pool == pool && credit.profile == profile && credit.sweep == sweep)
+            .filter(|credit| credit.pool == pool && credit.profile == profile && credit.sweep == sweep)
+            .map(|credit| credit.outcome)
     }
 }
 
@@ -99,9 +107,11 @@ fn decode_deposit_credit(event: &IDLValue) -> Option<DepositCredit> {
         return None;
     };
     let credit = &variant.0;
-    if credit.id.get_id() != candid::idl_hash("DepositConfirmed") {
-        return None;
-    }
+    let outcome = match credit.id.get_id() {
+        id if id == candid::idl_hash("DepositConfirmed") => DepositOutcome::Confirmed,
+        id if id == candid::idl_hash("DepositRejected") => DepositOutcome::Rejected,
+        _ => return None,
+    };
     let IDLValue::Principal(pool) = field(&credit.val, "pool")? else {
         return None;
     };
@@ -111,6 +121,7 @@ fn decode_deposit_credit(event: &IDLValue) -> Option<DepositCredit> {
         return None;
     };
     Some(DepositCredit {
+        outcome,
         pool: *pool,
         profile: *profile,
         sweep: sweep.clone(),
@@ -193,14 +204,14 @@ impl SupplyOperations {
         first_event_at_or_after(before).await
     }
 
-    /// Matches the funded subaccount's ledger sweep to Lending's recorded credit.
-    pub(super) async fn find_deposit_credit(
+    /// Matches the funded subaccount's sweep to Lending's confirmation or rejection.
+    pub(super) async fn find_deposit_outcome(
         &self,
         operation: &mut SupplyOperation,
         profile: Principal,
         funding_receipt: &str,
         subaccount: &[u8],
-    ) -> Result<bool, String> {
+    ) -> Result<Option<(DepositOutcome, u128)>, String> {
         let Some(ChainToken::Icp { ledger, .. }) = &operation.token else {
             return Err("missing supply deposit ledger".into());
         };
@@ -218,21 +229,20 @@ impl SupplyOperations {
             operation.deposit_sweep = deposit_sweep(&transfers, account, funding);
         }
         let Some(sweep) = operation.deposit_sweep else {
-            return Ok(false);
+            return Ok(None);
         };
         let sweep = sweep.to_string();
         let Some(mut cursor) = operation.credit_event_cursor else {
             operation.credit_event_cursor = Some(self.first_credit_event(operation).await?);
-            return Ok(false);
+            return Ok(None);
         };
         for _ in 0..EVENT_PAGES_PER_STEP {
             let events = self
                 .lending_event_page(operation.lending_canister, cursor, EVENT_PAGE_SIZE)
                 .await?;
             for event in &events {
-                if event.confirms_deposit(pool, profile, &sweep) {
-                    operation.deposit_profile = Some(profile);
-                    return Ok(true);
+                if let Some(outcome) = event.deposit_outcome(pool, profile, &sweep) {
+                    return Ok(Some((outcome, event.id)));
                 }
                 cursor = event.id.checked_add(1).ok_or("Lending event id overflow")?;
             }
@@ -241,7 +251,7 @@ impl SupplyOperations {
                 break;
             }
         }
-        Ok(false)
+        Ok(None)
     }
 }
 

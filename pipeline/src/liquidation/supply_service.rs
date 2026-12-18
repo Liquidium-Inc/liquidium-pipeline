@@ -204,18 +204,21 @@ impl SupplyOperations {
             operation.park("identity or network changed; restore the original configuration before rechecking");
             return;
         }
+        if operation.expire_unsent_refill() {
+            return;
+        }
         let Err(error) = self.advance_phase(operation).await else {
             return;
         };
         operation.note = Some(error);
-        if operation.review_due() && !matches!(operation.phase, SupplyPhase::NeedsReview { .. }) {
+        if operation.review_due() {
             operation.park("operation remains unresolved after one hour; inspect its receipts and recheck");
         }
     }
 
     /// Runs only the handler for the operation's saved phase.
     async fn advance_phase(&self, operation: &mut SupplyOperation) -> Result<(), String> {
-        match operation.phase {
+        match operation.effective_phase() {
             SupplyPhase::Queued => self.prepare(operation).await,
             SupplyPhase::Funding { .. } | SupplyPhase::Crediting { .. } => self.step_deposit(operation).await,
             SupplyPhase::Withdrawing { .. } | SupplyPhase::AwaitingPayout { .. } => {
