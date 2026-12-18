@@ -64,11 +64,11 @@ impl SqliteWalStore {
               AND COALESCE(json_extract(state_json,'$.withdrawal_claim[0]'),
                            json_extract(state_json,'$.deposit_profile')) = ?2) +
              (SELECT COALESCE(SUM(1 + (status IN (?3, ?4))), 0) FROM liquidation_intents
-              WHERE (json_extract(scope_json,'$.debt_pool') = ?1
+              WHERE CASE WHEN json_valid(scope_json) THEN (json_extract(scope_json,'$.debt_pool') = ?1
                      AND json_extract(scope_json,'$.funding.Supply.profile') = ?2
                      AND json_type(scope_json,'$.supply_claim') = 'object')
                  OR (json_extract(scope_json,'$.collateral_pool') = ?1
-                     AND json_extract(scope_json,'$.receiver') = ?2)) AS revision",
+                     AND json_extract(scope_json,'$.receiver') = ?2) END) AS revision",
         )
         .bind::<Text, _>(key.pool.to_text())
         .bind::<Text, _>(key.profile.to_text())
@@ -96,10 +96,12 @@ impl SqliteWalStore {
         const QUIET_SECS: i64 = 15 * 60;
         let now = now_secs();
         let mut conn = self.get_conn()?;
-        let saved = diesel::sql_query("SELECT * FROM liquidation_intents WHERE intent_id = ?")
-            .bind::<Text, _>(id)
-            .get_result::<IntentSqlRow>(&mut conn)?;
-        let request: ExecutorRequest = serde_json::from_str(&saved.request_json)?;
+        let saved = diesel::sql_query(
+            "SELECT intent_id, request_json, scope_json FROM liquidation_intents WHERE intent_id = ?",
+        )
+        .bind::<Text, _>(id)
+        .get_result::<OpenRow>(&mut conn)?;
+        let request = IntentScope::decode(saved.scope_json.as_deref(), &saved.request_json)?;
         anyhow::ensure!(request.funding == SelectedFunding::Wallet, "expected a wallet intent");
         if let Some(update) = self.signed_ingress(id, "$.wallet_ingress")? {
             let expiry = i64::try_from(update.ingress_expiry / 1_000_000_000)?;
@@ -246,10 +248,44 @@ impl IntentScope {
     }
 
     pub fn decode(scope: Option<&str>, request: &str) -> Result<Self> {
-        match scope {
-            Some(json) => Ok(serde_json::from_str(json)?),
-            None => Ok(Self::from_request(&serde_json::from_str(request)?)),
+        if let Some(saved) = scope.and_then(|json| serde_json::from_str(json).ok()) {
+            return Ok(saved);
         }
+        if let Ok(full) = serde_json::from_str(request) {
+            return Ok(Self::from_request(&full));
+        }
+        // Recovers admission fields even when a legacy swap or profit payload is unreadable.
+        #[derive(serde::Deserialize)]
+        struct Admission {
+            #[serde(default)]
+            funding: SelectedFunding,
+            liquidation: Debt,
+            debt_asset: liquidium_pipeline_core::tokens::chain_token::ChainToken,
+        }
+        #[derive(serde::Deserialize)]
+        struct Debt {
+            borrower: Principal,
+            debt_pool_id: Principal,
+            collateral_pool_id: Principal,
+            collateral_share_receiver: Option<Principal>,
+            debt_amount: candid::Nat,
+        }
+        let Admission {
+            funding,
+            liquidation,
+            debt_asset,
+        } = serde_json::from_str(request)?;
+        Ok(Self {
+            funding,
+            borrower: liquidation.borrower,
+            debt_pool: liquidation.debt_pool_id,
+            ledger: Some(ledger_of(&debt_asset).map_err(anyhow::Error::msg)?),
+            debit: liquidation.debt_amount + debt_asset.fee(),
+            collateral_pool: liquidation.collateral_pool_id,
+            receiver: liquidation.collateral_share_receiver,
+            proceeds: MainProceeds::None,
+            supply_claim: None,
+        })
     }
 }
 
@@ -258,17 +294,17 @@ pub(super) struct OpenIntent {
     pub scope: IntentScope,
 }
 
-pub(super) fn open_intents(conn: &mut SqliteConnection) -> Result<Vec<OpenIntent>> {
-    #[derive(QueryableByName)]
-    struct OpenRow {
-        #[diesel(sql_type = Text)]
-        intent_id: String,
-        #[diesel(sql_type = Text)]
-        request_json: String,
-        #[diesel(sql_type = Nullable<Text>)]
-        scope_json: Option<String>,
-    }
+#[derive(QueryableByName)]
+struct OpenRow {
+    #[diesel(sql_type = Text)]
+    intent_id: String,
+    #[diesel(sql_type = Text)]
+    request_json: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    scope_json: Option<String>,
+}
 
+pub(super) fn open_intents(conn: &mut SqliteConnection) -> Result<Vec<OpenIntent>> {
     diesel::sql_query(
         "SELECT intent_id, request_json, scope_json FROM liquidation_intents WHERE status IN (?, ?)",
     )
@@ -989,7 +1025,7 @@ pub(in crate::persistance) mod tests {
         let debt = (offer.liquidation.borrower, offer.liquidation.debt_pool_id);
         store.create_submitting("old", &offer).await.unwrap();
         store.get_conn().unwrap().batch_execute(
-            "UPDATE liquidation_intents SET scope_json = NULL, request_json = json_remove(request_json, '$.funding')"
+            "UPDATE liquidation_intents SET scope_json = NULL, request_json = json_set(json_remove(request_json, '$.funding'), '$.swap_args', 42)"
         ).unwrap();
         assert!(store.pending_debts().unwrap().contains(&debt));
         let mut other = offer.clone();
@@ -1004,6 +1040,15 @@ pub(in crate::persistance) mod tests {
         assert!(store.create_submitting("duplicate", &other).await.is_err());
         other.liquidation.borrower = Principal::self_authenticating(b"unrelated");
         store.create_submitting("different", &other).await.unwrap();
+        store
+            .get_conn()
+            .unwrap()
+            .batch_execute("UPDATE liquidation_intents SET updated_at = 0")
+            .unwrap();
+        for id in ["old", "new"] {
+            store.record_wallet_absence(id, "events 1-30", "blocks 4-28").unwrap();
+        }
+        assert_eq!(store.pending_debts().unwrap().len(), 1);
     }
 
     #[tokio::test]

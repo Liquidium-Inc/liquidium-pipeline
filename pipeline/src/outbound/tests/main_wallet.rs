@@ -102,3 +102,39 @@ async fn a_live_transfer_never_uses_the_balance_fallback() {
         .unwrap()
     );
 }
+
+#[tokio::test]
+async fn a_later_mint_does_not_hide_a_landed_withdrawal() {
+    use liquidium_pipeline_connectors::backend::ledger_history_backend::{AccountEntry, OtherMovement};
+    let op = withdrawal();
+    let send = send();
+    let mut tx = incoming(op.owner);
+    tx.from = LedgerParty::Account(op.owner.into());
+    let ChainAccount::Icp(to) = &send.to else {
+        unreachable!()
+    };
+    tx.to = LedgerParty::Account(*to);
+    tx.amount = send.amount.clone();
+    let mint = AccountEntry {
+        index: 23,
+        timestamp_nanos: None,
+        created_at: None,
+        transfer: None,
+        other: Some(OtherMovement::Credit(LedgerParty::Account(op.owner.into()), 1u8.into())),
+    };
+    let landed = AccountEntry {
+        index: 22,
+        timestamp_nanos: tx.timestamp_nanos,
+        created_at: Some(send.created_at_time_nanos),
+        transfer: Some((tx, None)),
+        other: None,
+    };
+    let history = |before: Option<u64>| {
+        assert!(before.is_none());
+        std::future::ready(Ok(vec![mint.clone(), landed.clone()]))
+    };
+    assert!(matches!(
+        transfer_evidence(&history, &op, &send).await.unwrap(),
+        Some(MainWithdrawalResolution::Landed { block: 22 })
+    ));
+}

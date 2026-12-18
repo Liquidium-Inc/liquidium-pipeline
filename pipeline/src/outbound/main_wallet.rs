@@ -4,7 +4,9 @@ use candid::{Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::{
     backend::icp_backend::{IcpBackendImpl, NATIVE_ICP_FEE_E8S},
-    backend::ledger_history_backend::{IndexLedgerHistory, LedgerHistoryBackend, LedgerParty, LedgerTransfer},
+    backend::ledger_history_backend::{
+        AccountEntry, IndexLedgerHistory, LedgerHistoryBackend, LedgerParty, LedgerTransfer,
+    },
     outbound::{IcpSend, IcpSender},
     pipeline_agent::PipelineAgent,
 };
@@ -258,21 +260,19 @@ async fn unchanged_balance<A: PipelineAgent>(
 }
 
 /// Checks both time boundaries before treating an indexed transfer window as complete.
-async fn transfer_evidence(
-    ctx: &PipelineContext,
+async fn transfer_evidence<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
+    history: impl Fn(Option<u64>) -> F + Send,
     withdrawal: &MainWithdrawal,
     send: &IcpSend,
 ) -> Result<Option<MainWithdrawalResolution>, String> {
-    let history = IndexLedgerHistory::new(ctx.agent.clone());
+    let mut complete = true;
     let mut before = None;
     let start = send.created_at_time_nanos.saturating_sub(120_000_000_000);
     let end = send.created_at_time_nanos.saturating_add(LEDGER_EXPIRY_NANOS);
     let mut covers_end = false;
     let mut previous = u64::MAX;
     for _ in 0..10 {
-        let entries = history
-            .evidence_page(withdrawal.ledger, withdrawal.owner.into(), before, 100)
-            .await?;
+        let entries = history(before).await?;
         if entries.is_empty() {
             break;
         }
@@ -284,21 +284,24 @@ async fn transfer_evidence(
             if entry.debit_only() {
                 continue;
             }
-            let Some((tx, _)) = entry.transfer else { return Ok(None) };
+            let Some((tx, _)) = entry.transfer else {
+                complete = false;
+                continue;
+            };
             if entry.created_at.is_none() && is_default_account(&tx.from, withdrawal.owner) && tx.amount == send.amount
             {
-                return Ok(None);
+                complete = false;
             }
             if matches_main_withdrawal(withdrawal.owner, send, &tx, entry.created_at) {
                 return Ok(Some(MainWithdrawalResolution::Landed { block: entry.index }));
             }
-            let Some(at) = tx.timestamp_nanos else { return Ok(None) };
-            if at == 0 || at > previous {
-                return Ok(None);
-            }
+            let Some(at) = tx.timestamp_nanos.filter(|at| *at != 0 && *at <= previous) else {
+                complete = false;
+                continue;
+            };
             previous = at;
             covers_end |= at > end;
-            if at < start {
+            if complete && at < start {
                 return Ok(covers_end.then(|| MainWithdrawalResolution::Absent {
                     evidence: format!("indexed Main account covers {start} through {end}"),
                 }));
@@ -344,7 +347,9 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
         if now_ts().saturating_sub(withdrawal.created_at) > sender.open_window_secs(prepared) {
             let send = IcpSend::from_prepared(prepared).map_err(anyhow::Error::msg)?;
             let evidence = async {
-                if let Some(proof) = transfer_evidence(ctx, &withdrawal, &send)
+                let history = IndexLedgerHistory::new(ctx.agent.clone());
+                let page = |before| history.evidence_page(withdrawal.ledger, withdrawal.owner.into(), before, 100);
+                if let Some(proof) = transfer_evidence(page, &withdrawal, &send)
                     .await
                     .map_err(anyhow::Error::msg)?
                 {
