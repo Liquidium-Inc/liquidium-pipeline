@@ -63,7 +63,7 @@ flowchart LR
 | Responsibility | Entry point | Decision |
 |---|---|---|
 | Discovery and pricing | [Liquidation loop](pipeline/src/commands/liquidation_loop.rs) and [strategy](pipeline/src/stages/simple_strategy.rs) | Choose the largest feasible offer, breaking ties in configured order. |
-| Accounting | [Funding policy](pipeline/src/liquidation/funding_policy.rs) and [journal](pipeline/src/persistance/liquidation_intake.rs) | Calculate capacity per Main account and ledger or per profile and pool. Recheck competing claims at admission. |
+| Accounting | [Accounting](pipeline/src/accounting.rs) and [journal](pipeline/src/persistance/liquidation_intake.rs) | Calculate capacity per Main account and ledger or per profile and pool. Recheck competing claims at admission. |
 | Execution | [Executor](pipeline/src/stages/executor) | Protect the borrower and debt pool across both funding modes. Save the exact request and claim before submission. |
 | Recovery | [Execution worker](pipeline/src/commands/execution_worker.rs) | Check uncertain requests independently of the next discovery cycle. Keep their claims until evidence settles them. |
 | Settlement | [Share watcher](pipeline/src/stages/share_withdraw) and [finalizer](pipeline/src/stages/finalize.rs) | Track collateral, swaps and refills separately from accepted repayments. |
@@ -287,7 +287,7 @@ For a timed-out supply submission, reconcile the original ingress request ID. Ke
 
 Supply-funded liquidations and manual withdrawals use the live position less held collateral and pending debits. An outside deposit or withdrawal changes the next quote. A pending debit stays reserved until its outcome is known, even if the balance has already fallen. The bot checks the journal again before sending and skips a stale read if a debit settled in the meantime.
 
-When Lending confirms a share payout, the bot reserves up to one share per native base unit in the receipt. For example, a position of 130 shares with a receipt for 30 leaves 100 available. If the matching `LiquidationSharesCredited` event reports 25 shares, the reservation drops to 25 and 105 become available. The watcher waits for that event before withdrawing collateral.
+When Lending confirms a share payout, the bot reserves up to one share per native base unit in the receipt. For example, a position of 130 shares with a receipt for 30 leaves 100 available. If the matching `LiquidationSharesCredited` event reports 25 shares, the reservation drops to 25 and 105 become available. The watcher waits for that event before withdrawing collateral. It saves the signed withdrawal and its share claim together, then checks the saved row before writing a recovery result. Shares worth at most ten transfer fees stay supplied when there is no open withdrawal. Closing the holding releases the remaining shares for the next position read. A closed payout with no tokens creates no refill.
 
 A manual withdrawal of `all` uses only free shares. Once Lending accepts a withdrawal the bot tracks its payout separately. A direct payout must match its memo. A combined sweep must account for every input and the actual fee, including any balance carried over from a skipped sweep. The journal saves all members together. Closing an unresolved payout records a reason without reporting any tokens received.
 
@@ -297,7 +297,11 @@ The existing `liquidation_intents` journal also records Main sends, approval fee
 
 For supply-funded liquidations, the intent holds the signed request and the shares reserved at signing. The liquidation result records confirmed proceeds and the refill ID. The supply operation with that ID tracks the deposit through completion.
 
-When a swap can return an unknown amount to Main, the bot checks up to 1,000 account entries since the earliest unresolved receipt, including a two-minute clock margin. If the index lags or the window cannot be verified, the bot defers spending on that ledger. The Balances view shows pending claims and when top-ups require verification. Send an independent top-up with memo `liquidium-topup` and run `liquidator main-topup <ledger> <block>` to identify it. The command records the block as evidence and never adds to the ledger balance.
+Before a supply-funded swap can return debt tokens to Main, the finalizer saves the free balance in the existing intent. The [reconciler](pipeline/src/accounting/reconciler.rs) first subtracts confirmed refills and same-token collateral. It then reserves the increase above the lowest adjusted opening balance, up to the combined expected swap output. If an estimate is unavailable, it protects the full increase. For example, with 100 free, 50 reserved for a confirmed refill and 20 expected from another swap, a balance of 170 leaves 100 available. A confirmed debit lowers the opening balance. A rejected send leaves it unchanged.
+
+Same-token returns use the planned repayment plus positive expected profit or the minimum collateral, whichever is larger, until Lending replies. Estimates can differ from actual proceeds. An outside withdrawal can mask a return and a top-up can look like one. This calculation sizes offers. Only settlement evidence confirms a refill.
+
+The Balances view shows pending claims and expected returns. Send an independent top-up with memo `liquidium-topup` and run `liquidator main-topup <ledger> <block>` to verify it. Each verified block raises the opening balance once for swaps that started before the transfer. Spending remains capped by the live balance.
 
 The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
 

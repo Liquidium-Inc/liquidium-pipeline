@@ -214,19 +214,23 @@ pub(crate) async fn withdraw_amount(
                 return exact();
             }
             let balance = balance_units(ctx, source, asset).await?;
-            let reserved = if source == WithdrawSource::Main && Path::new(&ctx.config.db_path).exists() {
+            let available = if source == WithdrawSource::Main && Path::new(&ctx.config.db_path).exists() {
                 let store = SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 5_000)
                     .map_err(|error| error.to_string())?;
-                let reserved = store
-                    .reserved_resupply_proceeds(*ledger, ctx.config.liquidator_principal, None)
-                    .map_err(|error| error.to_string())?;
-                to_units(&reserved, "reserved resupply proceeds")?
+                let funds = crate::accounting::wallet::MainFunds::preview(
+                    &store,
+                    ctx.config.liquidator_principal,
+                    *ledger,
+                    balance.into(),
+                )
+                .map_err(|error| error.to_string())?;
+                to_units(&funds.available(), "available Main balance")?
             } else {
-                0
+                balance
             };
             balance_after(
-                balance,
-                reserved.saturating_add(to_units(fee, "ledger fee")?),
+                available,
+                to_units(fee, "ledger fee")?,
                 "the ledger fee and reserved proceeds",
             )?
         }

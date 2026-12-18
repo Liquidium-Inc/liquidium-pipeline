@@ -68,6 +68,16 @@ async fn prepared_resupply(store: &SqliteWalStore) -> (DebtProceeds, SupplyOpera
         replay_safe: true,
     };
     operation.token = Some(proceeds.token.clone());
+    operation.main_funds = Some(
+        crate::accounting::wallet::MainFunds::preview(
+            store,
+            proceeds.owner,
+            ledger_of(&proceeds.token).unwrap(),
+            proceeds.received.clone(),
+        )
+        .unwrap(),
+    );
+    operation.resupply_wallet_debit = Some(proceeds.received.clone());
     operation.phase = SupplyPhase::Funding {
         prepared: prepared.clone(),
         profile: proceeds.profile,
@@ -77,63 +87,43 @@ async fn prepared_resupply(store: &SqliteWalStore) -> (DebtProceeds, SupplyOpera
     (proceeds, operation, prepared)
 }
 
-fn incoming(
-    owner: Principal,
-    index: u64,
-    amount: u64,
-) -> liquidium_pipeline_connectors::backend::ledger_history_backend::AccountEntry {
-    use liquidium_pipeline_connectors::backend::ledger_history_backend::{AccountEntry, LedgerParty, LedgerTransfer};
-    AccountEntry {
-        index,
-        timestamp_nanos: None,
-        created_at: None,
-        other: None,
-        transfer: Some((
-            LedgerTransfer {
-                index,
-                from: LedgerParty::Account(Principal::from_slice(&[44]).into()),
-                to: LedgerParty::Account(owner.into()),
-                amount: amount.into(),
-                memo: None,
-                timestamp_nanos: None,
-            },
-            None,
-        )),
-    }
-}
-
 #[tokio::test]
-async fn overlapping_swaps_earmark_each_block_once_before_and_after_a_refill() {
-    use crate::liquidation::funding_policy::unverified_amount;
+async fn overlapping_swaps_preserve_free_funds_after_a_refill_and_restart() {
+    use crate::{accounting::wallet::MainFunds, persistance::LiquidationIntentStatus};
+    use diesel::{
+        RunQueryDsl,
+        sql_types::{Text, Integer},
+    };
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
     let proceeds = ready(&db, 100_000).await;
     let owner = proceeds.owner;
     let ledger = ledger_of(&proceeds.token).unwrap();
-    let mut row = db.get_result("42").await.unwrap().unwrap();
-    let mut meta: LiqMetaWrapper = serde_json::from_str(&row.meta_json).unwrap();
-    meta.receipt.liquidation_result.as_mut().unwrap().collateral_tx.tx_id = Some("500".into());
-    row.meta_json = serde_json::to_string(&meta).unwrap();
-    db.upsert_result(row).await.unwrap();
-    let read = |store: &SqliteWalStore, indices: &[u64]| {
-        let entries = indices.iter().map(|index| incoming(owner, *index, 100_000)).collect();
-        unverified_amount(store, owner, ledger, 0, entries).unwrap()
-    };
-    assert_eq!(read(&db, &[500]), 100_000u64);
+    use crate::persistance::main_transfers::tests::withdrawal;
+    let funds = |db: &SqliteWalStore, raw: u64| MainFunds::preview(db, owner, ledger, raw.into()).unwrap();
+    for id in ["41", "42"] {
+        let scope = serde_json::json!({"supply_ingress": {}, "proceeds":"Swap", "ledger":ledger});
+        diesel::sql_query("INSERT INTO liquidation_intents(intent_id, liquidation_id, request_json, scope_json, status, created_at, updated_at) VALUES (?, ?, '{}', ?, ?, 1, 1)")
+            .bind::<Text,_>(id).bind::<Text,_>(id).bind::<Text,_>(scope.to_string())
+            .bind::<Integer,_>(LiquidationIntentStatus::Accepted as i32)
+            .execute(&mut db.get_conn().unwrap()).unwrap();
+        let checkpoint = db.swap_checkpoint(id, owner, ledger).await.unwrap().unwrap();
+        db.save_swap_opening(id, checkpoint, 100_000u64.into(), Some(100_000u64.into()))
+            .await
+            .unwrap();
+        assert!(!db.needs_swap_opening(id).unwrap());
+    }
+    assert_eq!(funds(&db, 200_000).available(), 100_000u64);
     db.finish_with_resupply("42", proceeds.clone()).await.unwrap();
     db.finish_with_resupply("42", proceeds.clone()).await.unwrap();
-    assert_eq!(read(&db, &[500]), 0u8);
-    assert_eq!(read(&db, &[501, 500]), 100_000u64);
-    assert_eq!(db.main_obligations(owner, ledger).unwrap().reserved, 100_000u64);
-    let other = Principal::from_slice(&[22]);
-    assert_eq!(
-        unverified_amount(&db, owner, other, 0, vec![incoming(owner, 500, 100_000)]).unwrap(),
-        100_000u64
-    );
-    assert_eq!(
-        unverified_amount(&db, owner, ledger, 0, vec![incoming(owner, 500, 99_999)]).unwrap(),
-        99_999u64
-    );
+    assert_eq!(funds(&db, 200_000).available(), 100_000u64);
+    assert_eq!(funds(&db, 300_000).available(), 100_000u64);
+    assert_eq!(funds(&db, 300_000).available_for_refill(&proceeds.received), 100_000u64);
+    let mut pending = withdrawal("competing", owner, ledger);
+    pending.prepared = Some(send(ledger, 29_999));
+    db.prepare_main_withdrawal(&pending, &funds(&db, 300_000)).unwrap();
+    assert_eq!(funds(&db, 100_000).available_for_refill(&proceeds.received), 70_000u64);
+    db.finish_main_attempt(&pending.id, false).unwrap();
     let refill = db.queued_resupply().unwrap().pop().unwrap();
     db.start_resupply(refill, Principal::management_canister(), "test")
         .unwrap();
@@ -145,10 +135,31 @@ async fn overlapping_swaps_earmark_each_block_once_before_and_after_a_refill() {
     };
     db.save_supply_operation(&op).unwrap();
     drop(db);
-    let reopened = store(&file);
-    assert_eq!(reopened.main_obligations(owner, ledger).unwrap().reserved, 0u8);
-    assert_eq!(read(&reopened, &[500]), 0u8);
-    assert_eq!(read(&reopened, &[501, 500]), 100_000u64);
+    let db = store(&file);
+    assert_eq!(funds(&db, 100_000).available(), 100_000u64);
+    assert_eq!(funds(&db, 200_000).available(), 100_000u64);
+    for landed in [false, true] {
+        let mut op = withdrawal(if landed { "landed" } else { "refused" }, owner, ledger);
+        op.prepared = Some(send(ledger, 29_999));
+        db.prepare_main_withdrawal(&op, &funds(&db, 200_000)).unwrap();
+        assert_eq!(funds(&db, 200_000).available(), 70_000u64);
+        db.finish_main_attempt(&op.id, landed).unwrap();
+        if !landed {
+            assert_eq!(funds(&db, 200_000).available(), 100_000u64);
+        }
+    }
+    assert_eq!(funds(&db, 150_000).available(), 70_000u64);
+    let stale = funds(&db, 150_000);
+    for _ in 0..2 {
+        db.record_topup_at(ledger, 500, &5_000u64.into(), crate::utils::now_ts() + 1)
+            .unwrap();
+    }
+    assert_eq!(funds(&db, 155_000).available(), 75_000u64);
+    assert!(
+        stale
+            .check(owner, ledger, &db.main_obligations(owner, ledger).unwrap(), &1u8.into())
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -173,15 +184,13 @@ async fn a_shared_sweep_releases_only_the_members_with_saved_refills() {
             pool = proceeds.pool
         ))
         .unwrap();
-    for (id, remaining) in [(42u128, 100_000u64), (43, 0)] {
+    for (id, reserved) in [(42u128, 100_000u64), (43, 200_000)] {
         row.id = id.to_string();
         meta.receipt.liquidation_result.as_mut().unwrap().id = id;
         row.meta_json = serde_json::to_string(&meta).unwrap();
         db.upsert_result(row.clone()).await.unwrap();
         db.finish_with_resupply(&row.id, proceeds.clone()).await.unwrap();
-        let matched = db.refill_credits_since(proceeds.owner, ledger, 0).unwrap();
-        assert_eq!(matched.unmatched(500, 200_000u64.into()), remaining);
-        assert_eq!(matched.unmatched(501, 200_000u64.into()), 200_000u64);
+        assert_eq!(db.main_obligations(proceeds.owner, ledger).unwrap().reserved, reserved);
     }
 }
 
@@ -278,8 +287,9 @@ async fn replay_refusal_after_a_timeout_and_restart_keeps_resupply_reserved() {
     assert!(reopened.supply_pool_busy(proceeds.pool).unwrap());
     assert_eq!(
         reopened
-            .reserved_resupply_proceeds(ledger_of(&proceeds.token).unwrap(), proceeds.owner, None)
-            .unwrap(),
+            .main_obligations(proceeds.owner, ledger_of(&proceeds.token).unwrap())
+            .unwrap()
+            .reserved,
         proceeds.received,
     );
 }
@@ -306,8 +316,9 @@ async fn definite_first_send_refusal_releases_resupply_reservations() {
     assert!(!store.supply_pool_busy(proceeds.pool).unwrap());
     assert_eq!(
         store
-            .reserved_resupply_proceeds(ledger_of(&proceeds.token).unwrap(), proceeds.owner, None)
-            .unwrap(),
+            .main_obligations(proceeds.owner, ledger_of(&proceeds.token).unwrap())
+            .unwrap()
+            .reserved,
         0u8,
     );
 }
@@ -322,8 +333,9 @@ async fn preserves_one_refill_and_applies_its_fees_once_after_credit() {
     next.finish_with_resupply("42", proceeds.clone()).await.unwrap();
     let reserved = |store: &SqliteWalStore| {
         store
-            .reserved_resupply_proceeds(ledger_of(&proceeds.token).unwrap(), proceeds.owner, None)
+            .main_obligations(proceeds.owner, ledger_of(&proceeds.token).unwrap())
             .unwrap()
+            .reserved
     };
     assert_eq!(reserved(&next), Nat::from(100_000u64));
 
@@ -394,8 +406,9 @@ async fn keeps_proceeds_too_small_to_pay_both_fees_in_the_wallet() {
     assert!(store.queued_resupply().unwrap().is_empty());
     assert_eq!(
         store
-            .reserved_resupply_proceeds(ledger_of(&proceeds.token).unwrap(), proceeds.owner, None)
-            .unwrap(),
+            .main_obligations(proceeds.owner, ledger_of(&proceeds.token).unwrap())
+            .unwrap()
+            .reserved,
         Nat::from(0u8)
     );
     assert!(confirmed_debt_proceeds(&receipt(42), &FinalizerResult::finished_without_swap(None, None)).is_none());
@@ -478,8 +491,9 @@ async fn confirmed_resupply_transfer_releases_the_wallet_while_credit_is_pending
     assert_eq!(store.active_supply_operations().unwrap().len(), 1);
     assert_eq!(
         store
-            .reserved_resupply_proceeds(ledger_of(&proceeds.token).unwrap(), proceeds.owner, None)
-            .unwrap(),
+            .main_obligations(proceeds.owner, ledger_of(&proceeds.token).unwrap())
+            .unwrap()
+            .reserved,
         0u8
     );
     store.create_submitting("wallet", &receipt(77).request).await.unwrap();
@@ -494,8 +508,9 @@ async fn a_capped_refill_releases_excess_proceeds_when_its_transfer_is_prepared(
     store.save_supply_operation(&operation).unwrap();
     assert_eq!(
         store
-            .reserved_resupply_proceeds(ledger_of(&proceeds.token).unwrap(), proceeds.owner, None)
-            .unwrap(),
+            .main_obligations(proceeds.owner, ledger_of(&proceeds.token).unwrap())
+            .unwrap()
+            .reserved,
         Nat::from(60_000u32)
     );
 }

@@ -3,3 +3,10 @@
 pub(crate) mod supply;
 #[path = "accounting/wallet.rs"]
 pub(crate) mod wallet;
+#[path = "accounting/reconciler.rs"]
+mod reconciler;
+pub use reconciler::SwapCheckpoint;
+pub(crate) use reconciler::{Incoming, Provisional, direct_return, protect_swap};
+#[cfg(test)]
+#[path = "accounting/tests/reconciliation.rs"]
+mod reconciliation;

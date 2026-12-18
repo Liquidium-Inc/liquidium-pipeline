@@ -388,6 +388,7 @@ where
         self.refresh_pending_change(&row.id, liq_id, &mut receipt, refreshed)
             .await;
 
+        crate::accounting::protect_swap(self.wal.as_ref(), self.agent.as_ref(), &row.id, &receipt).await?;
         wal_mark_inflight(&*self.wal, &row.id).await?;
         Ok(match self.run_finalizer(liq_id, &receipt).await {
             Ok(result) => self.handle_result(row, liq_id, result, receipt).await,
@@ -2416,5 +2417,54 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         // The reported outcome still carries the failure for export and alerting.
         assert!(matches!(outcomes[0].status, ExecutionStatus::SwapFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn swap_accounting_uses_the_finalizers_generic_journal() {
+        use crate::accounting::SwapCheckpoint;
+        use crate::liquidation::funding_policy::SelectedFunding;
+        use crate::persistance::main_transfers::Obligations;
+
+        let mut receipt = make_swapping_receipt(42);
+        let owner = Principal::from_slice(&[42]);
+        receipt.request.funding = SelectedFunding::Supply { profile: owner };
+        receipt.request.swap_args.as_mut().unwrap().receive_address = Some(owner.to_text());
+        receipt.request.ref_price = 2u8.into();
+        receipt.request.debt_ref_price = 1u8.into();
+        receipt.liquidation_result.as_mut().unwrap().amounts.collateral_received = 3u8.into();
+        let mut wal = MockWalStore::new();
+        wal.expect_swap_checkpoint()
+            .once()
+            .return_once(move |id, account, ledger| {
+                assert_eq!(id, "42");
+                assert_eq!(account, owner);
+                Ok(Some(SwapCheckpoint {
+                    owner,
+                    ledger,
+                    journal: Obligations {
+                        debits: vec![],
+                        reserved: 10u8.into(),
+                        incoming: Default::default(),
+                        settled: 0,
+                    },
+                }))
+            });
+        let mut agent = MockPipelineAgent::new();
+        agent.expect_call_update::<Nat>().once().return_once(|_, method, _| {
+            assert_eq!(method, "icrc1_balance_of");
+            Ok(110u8.into())
+        });
+        wal.expect_save_swap_opening()
+            .once()
+            .return_once(|id, checkpoint, balance, expected| {
+                assert_eq!(id, "42");
+                let window = checkpoint.opening(&balance, expected);
+                assert_eq!(window.opening, 100u8);
+                assert_eq!(window.expected, Some(600u64.into()));
+                Ok(())
+            });
+        crate::accounting::protect_swap(&wal, &agent, "42", &receipt)
+            .await
+            .unwrap();
     }
 }

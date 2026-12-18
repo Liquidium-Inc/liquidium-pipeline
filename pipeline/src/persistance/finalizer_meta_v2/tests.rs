@@ -171,7 +171,7 @@ fn envelope(state: MultiVenueExecutionState) -> FinalizerMetaV2 {
 }
 
 #[tokio::test]
-async fn split_swaps_preserve_each_ledger_receipt_and_skip_opaque_transaction_hashes() {
+async fn split_swaps_reserve_the_net_total_even_with_an_opaque_exchange_hash() {
     use crate::persistance::{
         LiqMetaWrapper, LiqResultRecord, ResultStatus, WalStore, liquidation_intake::tests::receipt,
         resupply::DebtProceeds, sqlite::SqliteWalStore,
@@ -224,12 +224,9 @@ async fn split_swaps_preserve_each_ledger_receipt_and_skip_opaque_transaction_ha
         )
         .await
         .unwrap();
-    let credits = store
-        .refill_credits_since(owner, Principal::from_slice(&[2]), 0)
-        .unwrap();
-    assert_eq!(credits.unmatched(500, 500u64.into()), 0u8);
-    assert_eq!(credits.unmatched(700, 500u64.into()), 0u8);
-    assert_eq!(credits.unmatched(501, 500u64.into()), 500u64);
+    let queued = store.queued_resupply().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].proceeds.received, 1500u64);
 }
 
 #[test]

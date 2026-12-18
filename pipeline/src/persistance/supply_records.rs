@@ -269,15 +269,32 @@ impl SqliteWalStore {
                 return Ok(());
             }
             if let Some(ledger) = main_deposit_ledger(operation)
-                && operation.resupply.is_none()
                 && main_deposit_ledger(&saved).is_none()
             {
                 let funds = operation
                     .main_funds
                     .as_ref()
                     .ok_or(main_transfers::MainWalletHold::Unverified(ledger))?;
-                let required = main_transfers::deposit_debit(operation, ledger)?;
-                main_transfers::check(conn, funds, operation.owner, ledger, &required)?;
+                if let Some(refill) = &operation.resupply {
+                    let required = operation
+                        .resupply_wallet_debit
+                        .as_ref()
+                        .ok_or(main_transfers::MainWalletHold::Unverified(ledger))?;
+                    let current = main_transfers::obligations(conn, operation.owner, ledger)?;
+                    funds.check_refill(operation.owner, ledger, &current, &refill.proceeds.received, required)?;
+                } else {
+                    let required = main_transfers::deposit_debit(operation, ledger)?;
+                    main_transfers::check(conn, funds, operation.owner, ledger, &required)?;
+                }
+            }
+            if saved.resupply.is_none()
+                && let Some(ledger) = main_deposit_ledger(&saved)
+                && matches!(
+                    operation.phase,
+                    SupplyPhase::Crediting { .. } | SupplyPhase::Completed { .. }
+                )
+            {
+                main_transfers::spent(conn, ledger, &main_transfers::deposit_debit(&saved, ledger)?)?;
             }
             supply_reservations::reserve_withdrawal(conn, &saved, operation, before)?;
             let mut stored = operation.clone();

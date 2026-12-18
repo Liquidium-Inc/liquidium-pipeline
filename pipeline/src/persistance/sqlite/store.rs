@@ -190,6 +190,29 @@ impl SqliteWalStore {
 
 #[async_trait]
 impl WalStore for SqliteWalStore {
+    async fn swap_checkpoint(
+        &self,
+        id: &str,
+        owner: candid::Principal,
+        ledger: candid::Principal,
+    ) -> Result<Option<crate::accounting::SwapCheckpoint>> {
+        if !self.needs_swap_opening(id)? {
+            return Ok(None);
+        }
+        let journal = self.main_obligations(owner, ledger)?;
+        Ok(Some(crate::accounting::SwapCheckpoint { owner, ledger, journal }))
+    }
+
+    async fn save_swap_opening(
+        &self,
+        id: &str,
+        before: crate::accounting::SwapCheckpoint,
+        observed: candid::Nat,
+        expected: Option<candid::Nat>,
+    ) -> Result<()> {
+        self.begin_swap(id, &before, before.opening(&observed, expected))
+    }
+
     async fn pending_supply_share_change(&self, pool: candid::Principal) -> anyhow::Result<bool> {
         SqliteWalStore::pending_supply_share_change(self, pool)
     }

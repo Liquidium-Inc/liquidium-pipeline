@@ -6,7 +6,7 @@ use crate::{
         supply_service::{SupplyOperation, SupplyPhase},
     },
     persistance::{
-        resupply::{PendingCredit, reserved_proceeds, wallet_receipt_bound},
+        resupply::{reserved_proceeds, wallet_receipt_bound},
         supply_records::pending_deposits,
     },
     utils::now_ts,
@@ -169,23 +169,39 @@ impl SqliteWalStore {
 
     /// Preserves the original request and records the outcome once.
     pub(crate) fn resolve_main_withdrawal(&self, id: &str, resolution: MainWithdrawalResolution) -> Result<()> {
-        self.close_main_send(id, &serde_json::to_string(&resolution)?)
+        self.close_main_send(
+            id,
+            &serde_json::to_string(&resolution)?,
+            matches!(resolution, MainWithdrawalResolution::Landed { .. }),
+        )
     }
 
-    fn close_main_send(&self, id: &str, receipt: &str) -> Result<()> {
+    fn close_main_send(&self, id: &str, receipt: &str, landed: bool) -> Result<()> {
         self.ensure_writable()?;
-        let changed = diesel::sql_query(
-            "UPDATE liquidation_intents SET status = ?, receipt_json = ?, updated_at = ?
+        self.get_conn()?.immediate_transaction(|conn| {
+            if landed {
+                let row = diesel::sql_query(
+                    "SELECT request_json FROM liquidation_intents WHERE intent_id = ? AND status = ?",
+                )
+                .bind::<Text, _>(id)
+                .bind::<Integer, _>(Status::MainPending as i32)
+                .get_result::<SavedRequest>(conn)?;
+                let send: MainWithdrawal = serde_json::from_str(&row.request_json)?;
+                spent(conn, send.ledger, &send.debit()?)?;
+            }
+            let changed = diesel::sql_query(
+                "UPDATE liquidation_intents SET status = ?, receipt_json = ?, updated_at = ?
              WHERE intent_id = ? AND status = ?",
-        )
-        .bind::<Integer, _>(Status::MainResolved as i32)
-        .bind::<Text, _>(receipt)
-        .bind::<BigInt, _>(now_ts())
-        .bind::<Text, _>(id)
-        .bind::<Integer, _>(Status::MainPending as i32)
-        .execute(&mut self.get_conn()?)?;
-        ensure!(changed == 1, "Main withdrawal is no longer pending");
-        Ok(())
+            )
+            .bind::<Integer, _>(Status::MainResolved as i32)
+            .bind::<Text, _>(receipt)
+            .bind::<BigInt, _>(now_ts())
+            .bind::<Text, _>(id)
+            .bind::<Integer, _>(Status::MainPending as i32)
+            .execute(conn)?;
+            ensure!(changed == 1, "Main withdrawal is no longer pending");
+            Ok(())
+        })
     }
 
     pub(crate) fn pending_main_withdrawals(&self) -> Result<Vec<MainWithdrawal>> {
@@ -209,8 +225,13 @@ impl SqliteWalStore {
         Ok(())
     }
 
+    pub(crate) fn finish_main_attempt(&self, id: &str, landed: bool) -> Result<()> {
+        self.close_main_send(id, r#""finished""#, landed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn finish_main_withdrawal(&self, id: &str) -> Result<()> {
-        self.close_main_send(id, r#""finished""#)
+        self.finish_main_attempt(id, true)
     }
 }
 
@@ -230,7 +251,7 @@ const PENDING_SENDS: &str = "SELECT request_json FROM liquidation_intents
 pub(crate) struct Obligations {
     pub debits: Vec<(String, Nat)>,
     pub reserved: Nat,
-    pub incoming: PendingCredit,
+    pub incoming: crate::accounting::Incoming,
     pub settled: i64,
 }
 
@@ -245,7 +266,7 @@ fn settled(conn: &mut SqliteConnection, ledger: Principal) -> Result<i64> {
         (SELECT COUNT(*) FROM liquidation_results WHERE resupply_json IS NOT NULL AND
             json_extract(resupply_json, '$.proceeds.token.Icp.ledger') = ?) +
         (SELECT COUNT(*) FROM liquidation_intents WHERE status IN (?,?) AND
-            CASE WHEN scope_json IS NOT NULL THEN json_extract(scope_json,'$.ledger')
+            CASE WHEN json_valid(scope_json) THEN json_extract(scope_json,'$.ledger')
             WHEN json_valid(request_json) THEN json_extract(request_json,'$.debt_asset.Icp.ledger') END = ?) +
         (SELECT COUNT(*) FROM liquidation_intents WHERE status = ? AND json_extract(request_json,'$.ledger') = ?) +
         (SELECT COUNT(*) FROM liquidation_intents WHERE status = ? AND json_extract(request_json,'$[0]') = ?) +
@@ -293,7 +314,11 @@ impl MainWithdrawal {
     }
 }
 
-fn obligations(conn: &mut SqliteConnection, owner: Principal, ledger: Principal) -> Result<Obligations> {
+pub(in crate::persistance) fn obligations(
+    conn: &mut SqliteConnection,
+    owner: Principal,
+    ledger: Principal,
+) -> Result<Obligations> {
     let mut debits = Vec::new();
     for entry in open_intents(conn)? {
         if entry.scope.funding == SelectedFunding::Wallet && entry.scope.ledger == Some(ledger) {
@@ -316,7 +341,7 @@ fn obligations(conn: &mut SqliteConnection, owner: Principal, ledger: Principal)
     }
     Ok(Obligations {
         debits,
-        reserved: reserved_proceeds(conn, ledger, owner, None)?,
+        reserved: reserved_proceeds(conn, ledger, Some(owner))?,
         incoming: wallet_receipt_bound(conn, ledger)?,
         settled: settled(conn, ledger)?,
     })
@@ -337,20 +362,35 @@ impl SqliteWalStore {
         self.get_conn()?.transaction(|conn| obligations(conn, owner, ledger))
     }
 
+    #[cfg(test)]
     pub(crate) fn record_topup(&self, ledger: Principal, block: u64, amount: &Nat) -> Result<()> {
+        self.record_topup_at(ledger, block, amount, 0)
+    }
+
+    pub(crate) fn record_topup_at(&self, ledger: Principal, block: u64, amount: &Nat, timestamp: i64) -> Result<()> {
         self.ensure_writable()?;
 
         let now = now_ts();
-        diesel::sql_query(
-            "INSERT INTO liquidation_intents (intent_id, status, request_json, created_at, updated_at)
+        self.get_conn()?.immediate_transaction(|conn| {
+            let inserted = diesel::sql_query(
+                "INSERT INTO liquidation_intents (intent_id, status, request_json, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?) ON CONFLICT(intent_id) DO NOTHING",
-        )
-        .bind::<Text, _>(format!("topup/{ledger}/{block}"))
-        .bind::<Integer, _>(Status::MainTopUp as i32)
-        .bind::<Text, _>(serde_json::to_string(&(ledger, block, amount))?)
-        .bind::<BigInt, _>(now)
-        .bind::<BigInt, _>(now)
-        .execute(&mut self.get_conn()?)?;
+            )
+            .bind::<Text, _>(format!("topup/{ledger}/{block}"))
+            .bind::<Integer, _>(Status::MainTopUp as i32)
+            .bind::<Text, _>(serde_json::to_string(&(ledger, block, amount))?)
+            .bind::<BigInt, _>(now)
+            .bind::<BigInt, _>(now)
+            .execute(conn)?;
+            if inserted == 1 {
+                adjust_openings(conn, ledger, |window| {
+                    if timestamp > window.started {
+                        window.opening += amount.clone();
+                    }
+                })?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
         ensure!(
             self.verified_topup(ledger, block, amount)?,
             "conflicting Main top-up evidence"
@@ -369,5 +409,72 @@ impl SqliteWalStore {
             serde_json::from_str::<(Principal, u64, Nat)>(&row.request_json)
                 .is_ok_and(|(l, b, a)| l == ledger && b == block && a == *amount)
         }))
+    }
+}
+
+/// Applies settled debits to pending return observations in the same commit that releases the claim.
+pub(in crate::persistance) fn spent(conn: &mut SqliteConnection, ledger: Principal, debit: &Nat) -> Result<()> {
+    adjust_openings(conn, ledger, |window| {
+        window.opening = crate::utils::nat_saturating_sub(&window.opening, debit);
+    })
+}
+
+fn adjust_openings(
+    conn: &mut SqliteConnection,
+    ledger: Principal,
+    change: impl Fn(&mut crate::accounting::Provisional),
+) -> Result<()> {
+    for (id, mut window) in wallet_receipt_bound(conn, ledger)?.swaps {
+        if window.started == 0 {
+            continue;
+        }
+        change(&mut window);
+        diesel::sql_query("UPDATE liquidation_intents SET scope_json = json_set(scope_json, '$.opening', json(?)) WHERE intent_id = ?")
+            .bind::<Text,_>(serde_json::to_string(&window)?)
+            .bind::<Text,_>(id)
+            .execute(conn)?;
+    }
+    Ok(())
+}
+
+impl SqliteWalStore {
+    pub(crate) fn needs_swap_opening(&self, id: &str) -> Result<bool> {
+        Ok(diesel::sql_query(
+            "SELECT request_json FROM liquidation_intents WHERE liquidation_id = ?
+            AND json_type(scope_json, '$.supply_ingress') = 'object' AND json_extract(scope_json,'$.proceeds') = 'Swap'
+            AND json_type(scope_json, '$.opening') IS NULL AND json_type(scope_json, '$.swap_started_at') IS NULL",
+        )
+        .bind::<Text, _>(id)
+        .get_result::<SavedRequest>(&mut self.get_conn()?)
+        .optional()?
+        .is_some())
+    }
+
+    pub(crate) fn begin_swap(
+        &self,
+        id: &str,
+        before: &crate::accounting::SwapCheckpoint,
+        window: crate::accounting::Provisional,
+    ) -> Result<()> {
+        let ledger = before.ledger;
+        self.ensure_writable()?;
+        self.get_conn()?.immediate_transaction(|conn| {
+            ensure!(
+                before.journal == obligations(conn, before.owner, ledger)?,
+                MainWalletHold::Unverified(ledger)
+            );
+            let changed = diesel::sql_query(
+                "UPDATE liquidation_intents SET scope_json = json_set(scope_json, '$.opening', json(?))
+                WHERE liquidation_id = ? AND status = ? AND json_extract(scope_json,'$.ledger') = ?
+                AND json_type(scope_json, '$.opening') IS NULL",
+            )
+            .bind::<Text, _>(serde_json::to_string(&window)?)
+            .bind::<Text, _>(id)
+            .bind::<Integer, _>(Status::Accepted as i32)
+            .bind::<Text, _>(ledger.to_text())
+            .execute(conn)?;
+            ensure!(changed == 1, MainWalletHold::Unverified(ledger));
+            Ok(())
+        })
     }
 }

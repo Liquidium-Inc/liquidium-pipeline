@@ -123,7 +123,7 @@ impl SupplyOperations {
             SupplyWallet::Bridge => &self.ctx.bridge_service,
         };
         let mut main_funds = None;
-        let spendable = if source == SupplyWallet::Main && operation.resupply.is_none() {
+        let spendable = if source == SupplyWallet::Main {
             let funds = crate::liquidation::funding_policy::read_main(
                 &self.wal,
                 &self.ctx.agent,
@@ -132,7 +132,10 @@ impl SupplyOperations {
             )
             .await
             .map_err(|error| error.to_string())?;
-            let available = funds.available();
+            let available = match &operation.resupply {
+                Some(deposit) => funds.available_for_refill(&deposit.proceeds.received),
+                None => funds.available(),
+            };
             main_funds = Some(funds);
             available
         } else {

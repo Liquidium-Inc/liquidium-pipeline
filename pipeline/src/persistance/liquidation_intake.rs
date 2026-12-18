@@ -647,6 +647,16 @@ impl LiquidationIntentStore for SqliteWalStore {
             if updated != 1 {
                 anyhow::bail!("intent {intent_id} is missing or already closed");
             }
+            if receipt.request.funding == SelectedFunding::Wallet {
+                let ledger = ledger_of(&receipt.request.debt_asset).map_err(anyhow::Error::msg)?;
+                let saved = diesel::sql_query(
+                    "SELECT intent_id, request_json, scope_json FROM liquidation_intents WHERE intent_id = ?",
+                )
+                .bind::<Text, _>(intent_id)
+                .get_result::<OpenRow>(conn)?;
+                let scope = IntentScope::decode(saved.scope_json.as_deref(), &saved.request_json)?;
+                main_transfers::spent(conn, ledger, &scope.debit)?;
+            }
             supply_reservations::validate_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
             diesel::sql_query(
                 "INSERT INTO liquidation_results (liq_id, status, created_at, updated_at, meta_json, last_error) \

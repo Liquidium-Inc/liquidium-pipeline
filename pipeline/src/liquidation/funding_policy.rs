@@ -7,8 +7,6 @@ mod config;
 #[path = "funding_policy/eligibility.rs"]
 mod eligibility;
 use crate::accounting::wallet as main_funds;
-#[cfg(test)]
-pub(crate) use main_funds::unverified_amount;
 pub(crate) use main_funds::{MainFunds, read_main};
 
 pub use budget::{FundingBudget, FundingCandidate, SelectedFunding};

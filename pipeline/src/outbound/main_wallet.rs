@@ -148,12 +148,14 @@ async fn finish(
             return Err(format!("Main withdrawal {} still pending: {reason}", withdrawal.id));
         }
     };
-    store.finish_main_withdrawal(&withdrawal.id).map_err(|error| {
-        format!(
-            "Main withdrawal {} finished with {result:?}; journal update failed: {error}",
-            withdrawal.id
-        )
-    })?;
+    store
+        .finish_main_attempt(&withdrawal.id, result.is_ok())
+        .map_err(|error| {
+            format!(
+                "Main withdrawal {} finished with {result:?}; journal update failed: {error}",
+                withdrawal.id
+            )
+        })?;
     result
 }
 
@@ -329,14 +331,17 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
                 ctx.agent.read_ingress_status(withdrawal.ledger, &approval.id),
             )
             .await;
-            let resolved = match status {
-                Ok(Ok(RequestStatusResponse::Replied(_) | RequestStatusResponse::Rejected(_))) => true,
-                Ok(Ok(RequestStatusResponse::Received | RequestStatusResponse::Processing)) => false,
-                _ => approval.expired(now_ts()),
+            let charged = match status {
+                Ok(Ok(RequestStatusResponse::Rejected(_))) => false,
+                Ok(Ok(RequestStatusResponse::Replied(reply))) => {
+                    use icrc_ledger_types::icrc2::approve::ApproveError;
+                    !matches!(candid::decode_one::<Result<Nat, ApproveError>>(&reply.arg), Ok(Err(_)))
+                }
+                Ok(Ok(RequestStatusResponse::Received | RequestStatusResponse::Processing)) => break,
+                _ if !approval.expired(now_ts()) => break,
+                _ => true,
             };
-            if resolved {
-                store.finish_main_withdrawal(&withdrawal.id)?;
-            }
+            store.finish_main_attempt(&withdrawal.id, charged)?;
             break;
         }
         let Some(prepared) = withdrawal.prepared.as_ref() else {
@@ -401,7 +406,12 @@ pub(crate) async fn confirm_topup(ctx: &PipelineContext, ledger: Principal, bloc
             && entry.memo.as_deref() == Some(b"liquidium-topup"),
         "expected an incoming Main transfer with memo liquidium-topup"
     );
-    store.record_topup(ledger, block, &entry.amount)
+    store.record_topup_at(
+        ledger,
+        block,
+        &entry.amount,
+        (entry.timestamp_nanos.unwrap_or_default() / 1_000_000_000) as i64,
+    )
 }
 
 #[cfg(test)]

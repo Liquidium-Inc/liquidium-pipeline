@@ -1,19 +1,14 @@
 //! Calculates spendable Main funds from a fresh ledger read and outstanding journal entries.
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use candid::{Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::{
-    backend::ledger_history_backend::{AccountEntry, IndexLedgerHistory, OtherMovement},
-    pipeline_agent::PipelineAgent,
-};
+use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 
 use crate::{
-    liquidation::ledger_party_utils::is_default_account,
     persistance::{
         main_transfers::{MainWalletHold, Obligations},
-        resupply::PendingCredit,
         sqlite::SqliteWalStore,
     },
     utils::nat_saturating_sub,
@@ -24,7 +19,6 @@ pub(crate) struct MainFunds {
     owner: Principal,
     ledger: Principal,
     observed: Nat,
-    unverified: Nat,
     journal: Obligations,
 }
 
@@ -39,11 +33,49 @@ impl MainFunds {
     }
 
     fn remaining(&self, journal: &Obligations) -> Nat {
-        let held = journal.debits.iter().fold(
-            journal.reserved.clone() + self.unverified.clone(),
-            |sum, (_, amount)| sum + amount.clone(),
+        let free = journal.incoming.before_debits(&self.observed, &journal.reserved);
+        let held = journal
+            .debits
+            .iter()
+            .fold(Nat::default(), |sum, (_, amount)| sum + amount.clone());
+        nat_saturating_sub(&free, &held)
+    }
+
+    /// Returns only this refill's share of Main after covering other claims.
+    pub(crate) fn available_for_refill(&self, proceeds: &Nat) -> Nat {
+        let own = proceeds.clone().min(self.journal.reserved.clone());
+        let other = self.journal.reserved.clone() - own.clone();
+        let held = self
+            .journal
+            .debits
+            .iter()
+            .fold(other, |sum, (_, amount)| sum + amount.clone());
+        let remaining = nat_saturating_sub(&self.observed, &held);
+        own.min(remaining)
+    }
+
+    pub(crate) fn check_refill(
+        &self,
+        owner: Principal,
+        ledger: Principal,
+        current: &Obligations,
+        proceeds: &Nat,
+        required: &Nat,
+    ) -> Result<()> {
+        ensure!(
+            owner == self.owner && ledger == self.ledger && current == &self.journal,
+            MainWalletHold::Unverified(ledger)
         );
-        nat_saturating_sub(&self.observed, &held)
+        let available = self.available_for_refill(proceeds);
+        ensure!(
+            *required <= available,
+            MainWalletHold::Insufficient {
+                ledger,
+                available,
+                required: required.clone()
+            }
+        );
+        Ok(())
     }
 
     /// Rechecks competing reservations inside the transaction that admits this debit.
@@ -57,6 +89,7 @@ impl MainFunds {
         ensure!(
             owner == self.owner
                 && ledger == self.ledger
+                && current.reserved == self.journal.reserved
                 && current.settled == self.journal.settled
                 && current.incoming == self.journal.incoming,
             MainWalletHold::Unverified(ledger)
@@ -73,19 +106,13 @@ impl MainFunds {
         Ok(())
     }
 
-    /// Uses the entire observed balance as the upper bound when a preview cannot verify incoming transfers.
+    /// Applies the same journal rules to strategy previews and live admission.
     pub(crate) fn preview(store: &SqliteWalStore, owner: Principal, ledger: Principal, observed: Nat) -> Result<Self> {
-        let journal = store.main_obligations(owner, ledger)?;
-        let unverified = match &journal.incoming {
-            PendingCredit::Bounded(amount) => amount.clone(),
-            PendingCredit::UnknownSince(_) => observed.clone(),
-        };
         Ok(Self {
             owner,
             ledger,
             observed,
-            unverified,
-            journal,
+            journal: store.main_obligations(owner, ledger)?,
         })
     }
 }
@@ -97,69 +124,18 @@ pub(crate) async fn read_main<A: PipelineAgent>(
     ledger: Principal,
 ) -> Result<MainFunds> {
     let journal = store.main_obligations(owner, ledger)?;
-    let observed: Nat = agent
-        .call_update(&ledger, "icrc1_balance_of", Encode!(&Account::from(owner))?)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let unverified = match &journal.incoming {
-        PendingCredit::Bounded(amount) => amount.clone(),
-        PendingCredit::UnknownSince(start) => unmatched_credits(store, agent, owner, ledger, *start).await?,
-    };
+    let observed = balance(agent.as_ref(), owner, ledger).await?;
     Ok(MainFunds {
         owner,
         ledger,
         observed,
-        unverified,
         journal,
     })
 }
 
-/// Limits history reads to the outstanding swap window and requires the index to cover the balance read.
-async fn unmatched_credits<A: PipelineAgent>(
-    store: &SqliteWalStore,
-    agent: &Arc<A>,
-    owner: Principal,
-    ledger: Principal,
-    start: i64,
-) -> Result<Nat> {
-    let history = IndexLedgerHistory::new(agent.clone());
-    let since = start.saturating_sub(120).max(0);
-    let entries = history
-        .verified_entries_since(ledger, owner.into(), (since as u64).saturating_mul(1_000_000_000))
+pub(super) async fn balance<A: PipelineAgent>(agent: &A, owner: Principal, ledger: Principal) -> Result<Nat> {
+    agent
+        .call_update(&ledger, "icrc1_balance_of", Encode!(&Account::from(owner))?)
         .await
         .map_err(anyhow::Error::msg)
-        .context(MainWalletHold::Unverified(ledger))?;
-    unverified_amount(store, owner, ledger, since, entries)
-}
-
-/// Counts each incoming block once, including mints from a return bridge.
-pub(crate) fn unverified_amount(
-    store: &SqliteWalStore,
-    owner: Principal,
-    ledger: Principal,
-    since: i64,
-    entries: Vec<AccountEntry>,
-) -> Result<Nat> {
-    let matched = store.refill_credits_since(owner, ledger, since)?;
-    let mut pending = Nat::default();
-    for entry in entries {
-        let amount = match (entry.transfer, entry.other) {
-            (Some((tx, _)), None) if tx.index == entry.index => {
-                if !is_default_account(&tx.to, owner) || is_default_account(&tx.from, owner) {
-                    continue;
-                }
-                if tx.memo.as_deref() == Some(b"liquidium-topup")
-                    && store.verified_topup(ledger, tx.index, &tx.amount)?
-                {
-                    continue;
-                }
-                tx.amount
-            }
-            (None, Some(OtherMovement::Credit(to, amount))) if is_default_account(&to, owner) => amount,
-            (None, Some(OtherMovement::Debit(..))) => continue,
-            _ => return Err(MainWalletHold::Unverified(ledger).into()),
-        };
-        pending += matched.unmatched(entry.index, amount);
-    }
-    Ok(pending)
 }

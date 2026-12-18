@@ -682,7 +682,7 @@ async fn stale_submitting_ingress_is_visible_without_restarting() {
 
 #[tokio::test]
 async fn a_failed_collateral_delivery_only_guards_main_once_the_swap_can_start() {
-    use crate::{liquidation::share_position_adapter::ledger_of, persistance::resupply::PendingCredit};
+    use crate::liquidation::share_position_adapter::ledger_of;
     use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
 
     let journal = Journal::new();
@@ -712,16 +712,16 @@ async fn a_failed_collateral_delivery_only_guards_main_once_the_swap_can_start()
         store.get_result("42").await.unwrap().unwrap().status,
         ResultStatus::WaitingCollateral
     );
-    assert_eq!(incoming(), PendingCredit::Bounded(0u8.into()));
+    assert!(!incoming().pending());
     assert!(store.main_approval_allowed(ledger).await.unwrap());
     store.update_status("42", ResultStatus::Enqueued, false).await.unwrap();
     store.update_status("42", ResultStatus::InFlight, false).await.unwrap();
     let started = incoming();
-    assert!(matches!(started, PendingCredit::UnknownSince(_)));
+    assert!(started.pending());
     store.update_status("42", ResultStatus::Enqueued, false).await.unwrap();
     assert_eq!(incoming(), started);
     store.update_status("42", ResultStatus::Succeeded, false).await.unwrap();
-    assert_eq!(incoming(), PendingCredit::Bounded(0u8.into()));
+    assert!(!incoming().pending());
 }
 
 #[tokio::test]
@@ -733,7 +733,12 @@ async fn unsettled_supply_proceeds_hold_wallet_funding_and_approvals_before_refi
     supply.swap_args = None;
     supply.collateral_asset = supply.debt_asset.clone();
     let ledger = ledger_of(&supply.debt_asset).unwrap();
+    supply.expected_profit = 2;
+    supply.min_collateral_amount = 0u8.into();
     journal.claim("incoming", &supply, 200).unwrap();
+    let funds =
+        || crate::accounting::wallet::MainFunds::preview(&journal.store, principal(8), ledger, 100u8.into()).unwrap();
+    assert_eq!(funds().available(), 88u8);
     assert!(!journal.store.main_approval_allowed(ledger).await.unwrap());
     assert!(journal.store.main_approval_allowed(principal(77)).await.unwrap());
     let wallet = tests::request();

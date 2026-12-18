@@ -15,7 +15,7 @@ use crate::liquidation::{
 
 use super::{LiqMetaWrapper, ResultStatus, now_secs, sqlite::SqliteWalStore, supply_records::supply_pool_is_owned};
 
-mod credits;
+use crate::accounting::{Incoming, Provisional};
 
 #[cfg(test)]
 #[path = "tests/persistence.rs"]
@@ -38,8 +38,6 @@ pub(crate) struct ResupplyDeposit {
 
 #[derive(Serialize, Deserialize)]
 struct Refill {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    credits: Vec<credits::Credit>,
     operation_id: Option<String>,
     proceeds: DebtProceeds,
 }
@@ -73,9 +71,7 @@ impl SqliteWalStore {
                 return Ok(());
             }
             let covers_fees = proceeds.received > proceeds.token.fee() * 2u8;
-            let meta = saved_metadata(conn, liq_id)?;
             let refill = Refill {
-                credits: credits::settled_credits(conn, liq_id, &meta, &proceeds)?,
                 operation_id: covers_fees.then(|| uuid::Uuid::new_v4().to_string()),
                 proceeds,
             };
@@ -174,22 +170,8 @@ impl SqliteWalStore {
             Ok(())
         })
     }
-
-    pub(crate) fn reserved_resupply_proceeds(
-        &self,
-        ledger: Principal,
-        owner: Principal,
-        except_operation: Option<&str>,
-    ) -> Result<Nat> {
-        let mut conn = self.get_conn()?;
-        if !has_refill_column(&mut conn)? {
-            return Ok(Nat::from(0u8));
-        }
-        reserved_proceeds(&mut conn, ledger, owner, except_operation)
-    }
 }
 
-/// Supports read-only access before a writable startup upgrades the journal.
 fn has_refill_column(conn: &mut SqliteConnection) -> Result<bool> {
     #[derive(QueryableByName)]
     struct Column {
@@ -204,96 +186,85 @@ fn has_refill_column(conn: &mut SqliteConnection) -> Result<bool> {
 }
 
 pub(super) fn wallet_has_reserved_proceeds(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    Ok(wallet_receipt_pending(conn, ledger)? || wallet_proceeds(conn, ledger, None, None)? != 0u8)
+    Ok(wallet_receipt_pending(conn, ledger)? || reserved_proceeds(conn, ledger, None)? != 0u8)
 }
 
 /// Protects debt tokens that can arrive in Main before a refill is queued.
 pub(super) fn wallet_receipt_pending(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    Ok(wallet_receipt_bound(conn, ledger)? != PendingCredit::Bounded(Nat::default()))
+    Ok(wallet_receipt_bound(conn, ledger)?.pending())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PendingCredit {
-    Bounded(Nat),
-    UnknownSince(i64),
+#[derive(QueryableByName)]
+struct PendingReceipt {
+    #[diesel(sql_type = Text)]
+    request_json: String,
+    #[diesel(sql_type = Text)]
+    intent_id: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    opening: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    receipt_json: Option<String>,
+    #[diesel(sql_type = Text)]
+    proceeds: String,
 }
 
-/// Returns the credit limit or the start of the earliest outstanding receipt.
-pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principal) -> Result<PendingCredit> {
-    #[derive(QueryableByName)]
-    struct PendingReceipt {
-        #[diesel(sql_type = Nullable<Text>)]
-        scope_json: Option<String>,
-        #[diesel(sql_type = BigInt)]
-        credit_since: i64,
-        #[diesel(sql_type = Text)]
-        request_json: String,
-        #[diesel(sql_type = Nullable<Text>)]
-        receipt_json: Option<String>,
-    }
-
-    let mut limit = Nat::default();
-    let mut earliest = i64::MAX;
+/// Reads only this ledger's active returns. A planned swap cannot deliver until the first venue call.
+pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principal) -> Result<Incoming> {
     let rows = diesel::sql_query(
-        "SELECT intent.scope_json, intent.request_json, intent.receipt_json,
-                COALESCE(json_extract(intent.scope_json, '$.swap_started_at'), intent.created_at) AS credit_since
+        "SELECT intent.intent_id, intent.request_json, intent.receipt_json, json_extract(intent.scope_json, '$.proceeds') AS proceeds,
+                json_extract(intent.scope_json, '$.opening') AS opening
          FROM liquidation_intents AS intent
          LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
-         WHERE json_type(intent.scope_json, '$.supply_ingress') = 'object'
-         AND (json_extract(intent.scope_json, '$.proceeds') IS NOT 'Swap'
-              OR json_type(intent.scope_json, '$.swap_started_at') = 'integer')
+         WHERE CASE WHEN json_valid(intent.scope_json) THEN
+           json_extract(intent.scope_json, '$.ledger') = ?
+           AND json_type(intent.scope_json, '$.supply_ingress') = 'object'
+           AND (json_extract(intent.scope_json, '$.proceeds') = 'Collateral'
+             OR json_type(intent.scope_json, '$.opening') = 'object'
+             OR json_type(intent.scope_json, '$.swap_started_at') = 'integer') END
          AND (intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?))
-         ORDER BY credit_since",
+         ORDER BY intent.intent_id",
     )
+    .bind::<Text, _>(ledger.to_text())
     .bind::<Integer, _>(super::LiquidationIntentStatus::Submitting as i32)
     .bind::<Integer, _>(super::LiquidationIntentStatus::Ambiguous as i32)
     .bind::<Integer, _>(super::LiquidationIntentStatus::Accepted as i32)
     .bind::<Integer, _>(ResultStatus::Succeeded as i32)
     .bind::<Integer, _>(ResultStatus::FailedPermanent as i32)
     .load::<PendingReceipt>(conn)?;
+    let mut incoming = Incoming::default();
     for row in rows {
-        use super::liquidation_intake::{IntentScope, MainProceeds};
-        let scope = IntentScope::decode(row.scope_json.as_deref(), &row.request_json)?;
-        if !matches!(scope.proceeds, MainProceeds::None) && scope.ledger == Some(ledger) {
-            earliest = earliest.min(row.credit_since);
-            if matches!(scope.proceeds, MainProceeds::Swap) {
-                return Ok(PendingCredit::UnknownSince(earliest));
-            }
-            let Some(receipt) = row.receipt_json else {
-                return Ok(PendingCredit::UnknownSince(earliest));
-            };
-            let receipt: crate::stages::executor::ExecutionReceipt = serde_json::from_str(&receipt)?;
-            let Some(result) = receipt.liquidation_result else {
-                return Ok(PendingCredit::UnknownSince(earliest));
-            };
+        if let Some(opening) = row.opening {
+            incoming.swaps.push((row.intent_id, serde_json::from_str(&opening)?));
+            continue;
+        }
+        let receipt = row
+            .receipt_json
+            .as_deref()
+            .map(serde_json::from_str::<crate::stages::executor::ExecutionReceipt>)
+            .transpose()?;
+        if row.proceeds == "Collateral"
+            && let Some(result) = receipt.and_then(|r| r.liquidation_result)
+        {
             let amounts = result.amounts;
-            let upper = amounts
+            incoming.collateral += amounts
                 .collateral_received_as_shares_native
                 .unwrap_or_default()
                 .max(amounts.collateral_received);
-            if upper == 0u8 {
-                return Ok(PendingCredit::UnknownSince(earliest));
-            }
-            limit += upper;
+        } else if row.proceeds == "Collateral" {
+            let request = serde_json::from_str(&row.request_json)?;
+            incoming.collateral += crate::accounting::direct_return(&request);
+        } else {
+            // Holds only this ledger when an older in-flight operation lacks its opening observation.
+            incoming.swaps.push((row.intent_id, Provisional::default()));
         }
     }
-    Ok(PendingCredit::Bounded(limit))
+    Ok(incoming)
 }
 
 pub(super) fn reserved_proceeds(
     conn: &mut SqliteConnection,
     ledger: Principal,
-    owner: Principal,
-    except_operation: Option<&str>,
-) -> Result<Nat> {
-    wallet_proceeds(conn, ledger, Some(owner), except_operation)
-}
-
-fn wallet_proceeds(
-    conn: &mut SqliteConnection,
-    ledger: Principal,
     owner: Option<Principal>,
-    except_operation: Option<&str>,
 ) -> Result<Nat> {
     #[derive(QueryableByName)]
     struct WalletReservation {
@@ -312,12 +283,7 @@ fn wallet_proceeds(
     .load::<WalletReservation>(conn)?;
     let mut reserved = Nat::from(0u8);
     for row in rows {
-        let Refill {
-            operation_id, proceeds, ..
-        } = serde_json::from_str(&row.resupply_json)?;
-        if except_operation == operation_id.as_deref() {
-            continue;
-        }
+        let Refill { proceeds, .. } = serde_json::from_str(&row.resupply_json)?;
         if owner.is_some_and(|owner| owner != proceeds.owner) {
             continue;
         }

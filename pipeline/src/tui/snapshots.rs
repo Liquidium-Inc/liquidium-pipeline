@@ -69,11 +69,14 @@ pub(super) async fn fetch_balances_snapshot(
                 let ledger = Principal::from_text(&asset_id.address).ok()?;
                 let journal = store.main_obligations(ctx.config.liquidator_principal, ledger).ok()?;
                 let mut details = format!("Main reserved for resupply {} raw", journal.reserved);
-                if matches!(
-                    journal.incoming,
-                    crate::persistance::resupply::PendingCredit::UnknownSince(_)
-                ) {
-                    details.push_str(" · top-ups require verification");
+                if journal.incoming.collateral != 0u8 {
+                    details.push_str(&format!(" · pending collateral {} raw", journal.incoming.collateral));
+                }
+                for (id, claim) in journal.incoming.swaps {
+                    let expected = claim
+                        .expected
+                        .map_or_else(|| "unknown".into(), |amount| amount.to_string());
+                    details.push_str(&format!(" · expected {expected} by {id} · verify top-ups"));
                 }
                 for (id, amount) in journal.debits {
                     details.push_str(&format!(" · claimed {amount} by {id}"));

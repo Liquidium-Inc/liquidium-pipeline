@@ -18,7 +18,7 @@ pub(in crate::persistance) fn send(ledger: Principal, amount: u32) -> PreparedSe
     }
 }
 
-fn withdrawal(id: &str, owner: Principal, ledger: Principal) -> MainWithdrawal {
+pub(in crate::persistance) fn withdrawal(id: &str, owner: Principal, ledger: Principal) -> MainWithdrawal {
     MainWithdrawal {
         id: id.into(),
         owner,
