@@ -16,7 +16,10 @@ use candid::{Encode, Nat, Principal};
 use ic_agent::agent::RequestStatusResponse;
 use icrc_ledger_types::icrc1::{account::Account, transfer::TransferError};
 use liquidium_pipeline_connectors::{
-    backend::icp_backend::{IcpBackend, IcpBackendImpl},
+    backend::{
+        icp_backend::{IcpBackend, IcpBackendImpl},
+        ledger_history_backend::{AccountEntry, LedgerHistoryBackend},
+    },
     outbound::{IcpSend, IcpSender},
     pipeline_agent::PipelineAgent,
 };
@@ -132,43 +135,54 @@ impl SupplyOperation {
     }
 
     /// Checks the original receipt without transmitting to an ineligible pool.
-    pub(super) async fn blocked_refill(&mut self, agent: &impl PipelineAgent) -> Result<(), String> {
+    pub(super) async fn blocked_refill<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
+        &mut self,
+        agent: &impl PipelineAgent,
+        history: impl Fn(Option<u64>) -> F + Send,
+    ) -> Result<(), String> {
         if self.funding_attempt == LedgerTransferAttempt::First && self.transfer_ingress.is_none() {
             self.phase = SupplyPhase::Rejected {
                 reason: "refill destination or capacity changed before sending".into(),
             };
             return Ok(());
         }
-        let SupplyPhase::Funding { prepared, profile, .. } = &self.phase else {
+        let SupplyPhase::Funding {
+            prepared,
+            profile,
+            source_account,
+        } = &self.phase
+        else {
             return Err("missing refill transfer".into());
         };
         let send = IcpSend::from_prepared(prepared)?;
         let ChainAccount::Icp(Account {
             owner,
             subaccount: Some(subaccount),
-        }) = send.to
+        }) = &send.to
         else {
             return Err("missing saved refill subaccount".into());
         };
-        if owner != self.request.pool || send.ledger != ledger_of(self.token.as_ref().ok_or("missing refill token")?)? {
+        if *owner != self.request.pool || send.ledger != ledger_of(self.token.as_ref().ok_or("missing refill token")?)?
+        {
             return Err("saved refill destination does not match the operation".into());
         }
-        let id = self
-            .transfer_ingress
-            .as_ref()
-            .ok_or("refill paused without a request ID")?;
-        let status = agent
-            .read_ingress_status(send.ledger, id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let RequestStatusResponse::Replied(reply) = status else {
-            return Err("refill paused while the original transfer is unresolved".into());
+        let reply = match &self.transfer_ingress {
+            Some(id) => agent.read_ingress_status(send.ledger, id).await.ok(),
+            None => None,
         };
-        let receipt =
-            match candid::decode_one::<Result<Nat, TransferError>>(&reply.arg).map_err(|error| error.to_string())? {
-                Ok(block) | Err(TransferError::Duplicate { duplicate_of: block }) => block,
-                Err(_) => return Err("refill paused without a confirmed transfer".into()),
-            };
+        let receipt = match reply {
+            Some(RequestStatusResponse::Replied(reply)) => {
+                candid::decode_one::<Result<Nat, TransferError>>(&reply.arg).ok()
+            }
+            _ => None,
+        };
+        let receipt = match receipt {
+            Some(Ok(block) | Err(TransferError::Duplicate { duplicate_of: block })) => block,
+            _ => crate::outbound::main_wallet::landed_wallet_transfer(history, source_account.owner, &send)
+                .await?
+                .map(Nat::from)
+                .ok_or("refill paused while the original transfer is unresolved")?,
+        };
         self.funding_landed(*profile, receipt.to_string(), subaccount.to_vec());
         Ok(())
     }
@@ -380,7 +394,11 @@ impl SupplyOperations {
             {
                 let config = &self.ctx.config;
                 let agent = build_ic_agent(&config.ic_url, config.resupply_identity.clone())?;
-                return operation.blocked_refill(&agent).await;
+                return operation
+                    .blocked_refill(&agent, |before| {
+                        self.history.replicated_page(ledger, source_account, before, 100)
+                    })
+                    .await;
             }
         }
         let sender = self.sender(source, &operation.request.id).await?;

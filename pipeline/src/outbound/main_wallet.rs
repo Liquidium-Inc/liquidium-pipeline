@@ -190,7 +190,7 @@ pub(crate) async fn reconcile(
                 .map_err(anyhow::Error::msg)?
                 .context("block was not found in Main wallet history")?;
             ensure!(
-                matches_main_withdrawal(withdrawal.owner, &transfer, &landed, created_at),
+                matches_wallet_transfer(withdrawal.owner, &transfer, &landed, created_at),
                 "block does not match the saved transfer's source, destination, amount and creation time"
             );
         }
@@ -202,7 +202,7 @@ pub(crate) async fn reconcile(
     store.resolve_main_withdrawal(&withdrawal.id, resolution)
 }
 
-fn matches_main_withdrawal(
+fn matches_wallet_transfer(
     owner: Principal,
     send: &IcpSend,
     transfer: &LedgerTransfer,
@@ -259,10 +259,22 @@ async fn unchanged_balance<A: PipelineAgent>(
     Ok(transfers.is_empty() && store.main_obligations(owner, ledger)? == before)
 }
 
+/// Returns only a proven credit, even when the scanned window could prove absence.
+pub(crate) async fn landed_wallet_transfer<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
+    history: impl Fn(Option<u64>) -> F + Send,
+    owner: Principal,
+    send: &IcpSend,
+) -> Result<Option<u64>, String> {
+    Ok(match transfer_evidence(history, owner, send).await? {
+        Some(MainWithdrawalResolution::Landed { block }) => Some(block),
+        _ => None,
+    })
+}
+
 /// Checks both time boundaries before treating an indexed transfer window as complete.
 async fn transfer_evidence<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
     history: impl Fn(Option<u64>) -> F + Send,
-    withdrawal: &MainWithdrawal,
+    owner: Principal,
     send: &IcpSend,
 ) -> Result<Option<MainWithdrawalResolution>, String> {
     let mut complete = true;
@@ -288,11 +300,10 @@ async fn transfer_evidence<F: Future<Output = Result<Vec<AccountEntry>, String>>
                 complete = false;
                 continue;
             };
-            if entry.created_at.is_none() && is_default_account(&tx.from, withdrawal.owner) && tx.amount == send.amount
-            {
+            if entry.created_at.is_none() && is_default_account(&tx.from, owner) && tx.amount == send.amount {
                 complete = false;
             }
-            if matches_main_withdrawal(withdrawal.owner, send, &tx, entry.created_at) {
+            if matches_wallet_transfer(owner, send, &tx, entry.created_at) {
                 return Ok(Some(MainWithdrawalResolution::Landed { block: entry.index }));
             }
             let Some(at) = tx.timestamp_nanos.filter(|at| *at != 0 && *at <= previous) else {
@@ -348,7 +359,7 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
             let evidence = async {
                 let history = IndexLedgerHistory::new(ctx.agent.clone());
                 let page = |before| history.evidence_page(withdrawal.ledger, withdrawal.owner.into(), before, 100);
-                if let Some(proof) = transfer_evidence(page, &withdrawal, &send)
+                if let Some(proof) = transfer_evidence(page, withdrawal.owner, &send)
                     .await
                     .map_err(anyhow::Error::msg)?
                 {

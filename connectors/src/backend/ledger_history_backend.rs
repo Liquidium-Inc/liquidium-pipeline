@@ -59,6 +59,15 @@ impl AccountEntry {
 #[mockall::automock]
 #[async_trait]
 pub trait LedgerHistoryBackend: Send + Sync {
+    /// Reads one replicated page to verify a positive match even if the index is behind.
+    async fn replicated_page(
+        &self,
+        ledger: Principal,
+        account: Account,
+        before: Option<u64>,
+        limit: u64,
+    ) -> Result<Vec<AccountEntry>, String>;
+
     /// Returns the transfers among the newest `max_results` transactions of `account`, newest first.
     async fn recent_transfers(
         &self,
@@ -156,6 +165,13 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         Err("account history exceeds the verification window".into())
     }
 
+    async fn replicated_index(&self, ledger: Principal) -> Result<Principal, String> {
+        if is_icp_ledger(ledger) {
+            return Ok(Principal::from_text(ICP_INDEX).expect("ICP index principal"));
+        }
+        IndexRead::Replicated.ledger_index(self.agent.as_ref(), ledger).await
+    }
+
     /// Checks that the account index covers the ledger tip observed after a balance read.
     async fn ensure_synced(&self, ledger: Principal) -> Result<Principal, String> {
         #[derive(CandidType)]
@@ -163,11 +179,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             start: Nat,
             length: Nat,
         }
-        let index = if is_icp_ledger(ledger) {
-            Principal::from_text(ICP_INDEX).expect("ICP index principal")
-        } else {
-            IndexRead::Replicated.ledger_index(self.agent.as_ref(), ledger).await?
-        };
+        let index = self.replicated_index(ledger).await?;
         let ranges = vec![Range {
             start: Nat::default(),
             length: Nat::default(),
@@ -427,6 +439,18 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
 
 #[async_trait]
 impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
+    async fn replicated_page(
+        &self,
+        ledger: Principal,
+        account: Account,
+        before: Option<u64>,
+        limit: u64,
+    ) -> Result<Vec<AccountEntry>, String> {
+        let index = self.replicated_index(ledger).await?;
+        self.account_page(index, account, before, limit, IndexRead::Replicated)
+            .await
+    }
+
     async fn recent_transfers(
         &self,
         ledger: Principal,

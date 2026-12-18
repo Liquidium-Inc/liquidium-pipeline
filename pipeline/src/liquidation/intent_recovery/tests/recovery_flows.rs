@@ -2,7 +2,9 @@
 use std::sync::Arc;
 
 use candid::Decode;
-use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerHistoryBackend, MockLedgerHistoryBackend};
+use liquidium_pipeline_connectors::backend::ledger_history_backend::{
+    AccountEntry, LedgerHistoryBackend, MockLedgerHistoryBackend,
+};
 use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 use liquidium_pipeline_core::types::protocol_types::ProtocolError;
 
@@ -18,6 +20,16 @@ struct StalledLedger;
 
 #[async_trait::async_trait]
 impl LedgerHistoryBackend for StalledLedger {
+    async fn replicated_page(
+        &self,
+        _: Principal,
+        _: Account,
+        _: Option<u64>,
+        _: u64,
+    ) -> Result<Vec<AccountEntry>, String> {
+        unreachable!()
+    }
+
     async fn recent_transfers(&self, ledger: Principal, _: Account, _: u64) -> Result<Vec<LedgerTransfer>, String> {
         if ledger != debt_ledger() {
             return std::future::pending().await;

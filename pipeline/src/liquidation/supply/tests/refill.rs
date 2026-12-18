@@ -8,7 +8,12 @@ use ic_agent::{
 };
 use icrc_ledger_types::icrc1::{account::Account, transfer::TransferError};
 use liquidium_pipeline_connectors::{
-    backend::icp_backend::IcpBackendImpl, outbound::IcpSend, pipeline_agent::MockPipelineAgent,
+    backend::{
+        icp_backend::IcpBackendImpl,
+        ledger_history_backend::{AccountEntry, LedgerParty, LedgerTransfer},
+    },
+    outbound::IcpSend,
+    pipeline_agent::MockPipelineAgent,
 };
 use liquidium_pipeline_core::{account::model::ChainAccount, ray_math::RAY, tokens::chain_token::ChainToken};
 
@@ -58,17 +63,74 @@ fn status_agent(status: RequestStatusResponse) -> MockPipelineAgent {
     agent
 }
 
+fn refill_transfer(index: u64, subaccount: u8, amount: u8, created_at: u64) -> AccountEntry {
+    let transfer = LedgerTransfer {
+        index,
+        from: LedgerParty::Account(pool().into()),
+        to: LedgerParty::Account(Account {
+            owner: pool(),
+            subaccount: Some([subaccount; 32]),
+        }),
+        amount: amount.into(),
+        memo: None,
+        timestamp_nanos: Some(12350),
+    };
+    AccountEntry {
+        index,
+        timestamp_nanos: transfer.timestamp_nanos,
+        created_at: Some(created_at),
+        transfer: Some((transfer, None)),
+        other: None,
+    }
+}
+
+#[tokio::test]
+async fn ineligible_replay_finds_only_the_saved_transfer_after_ingress_expires() {
+    for with_id in [false, true] {
+        let mut op = refill(LedgerTransferAttempt::Replay);
+        let agent = if with_id {
+            op.transfer_ingress = Some(RequestId::new(&[2; 32]));
+            status_agent(RequestStatusResponse::Unknown)
+        } else {
+            MockPipelineAgent::new()
+        };
+        op.blocked_refill(&agent, |before| async move {
+            Ok(match before {
+                None => vec![
+                    refill_transfer(20, 2, 100, 12345),
+                    refill_transfer(19, 3, 99, 12345),
+                    refill_transfer(18, 3, 100, 12344),
+                ],
+                Some(18) => vec![refill_transfer(17, 3, 100, 12345)],
+                _ => panic!("unexpected cursor"),
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(op.phase, SupplyPhase::Crediting { transfer, subaccount, .. }
+            if transfer == "17" && subaccount == vec![3; 32]));
+    }
+}
+
 #[tokio::test]
 async fn ineligible_refill_releases_only_an_unsent_transfer() {
     let mut first = refill(LedgerTransferAttempt::First);
-    first.blocked_refill(&MockPipelineAgent::new()).await.unwrap();
+    first
+        .blocked_refill(&MockPipelineAgent::new(), |_| async { Ok(vec![]) })
+        .await
+        .unwrap();
     assert!(!first.reserves_pool());
     let mut replay = refill(LedgerTransferAttempt::Replay);
-    assert!(replay.blocked_refill(&MockPipelineAgent::new()).await.is_err());
+    assert!(
+        replay
+            .blocked_refill(&MockPipelineAgent::new(), |_| async { Ok(vec![]) })
+            .await
+            .is_err()
+    );
     assert!(replay.reserves_pool());
     replay.transfer_ingress = Some(RequestId::new(&[2; 32]));
     let agent = status_agent(RequestStatusResponse::Unknown);
-    assert!(replay.blocked_refill(&agent).await.is_err());
+    assert!(replay.blocked_refill(&agent, |_| async { Ok(vec![]) }).await.is_err());
     assert!(matches!(replay.phase, SupplyPhase::Funding { .. }));
     assert!(replay.reserves_pool());
 }
@@ -86,7 +148,9 @@ async fn ineligible_replay_can_recover_the_original_receipt_without_resending() 
         let agent = status_agent(RequestStatusResponse::Replied(ReplyResponse {
             arg: candid::encode_one(reply).unwrap(),
         }));
-        op.blocked_refill(&agent).await.unwrap();
+        op.blocked_refill(&agent, |_| async { panic!("already confirmed") })
+            .await
+            .unwrap();
         assert!(matches!(op.phase, SupplyPhase::Crediting { transfer, subaccount, .. }
             if transfer == "14" && subaccount == vec![3; 32]));
     }

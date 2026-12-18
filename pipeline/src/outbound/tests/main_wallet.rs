@@ -143,7 +143,7 @@ async fn a_later_mint_does_not_hide_a_landed_withdrawal() {
         std::future::ready(Ok(vec![mint.clone(), landed.clone()]))
     };
     assert!(matches!(
-        transfer_evidence(&history, &op, &send).await.unwrap(),
+        transfer_evidence(&history, op.owner, &send).await.unwrap(),
         Some(MainWithdrawalResolution::Landed { block: 22 })
     ));
 }
