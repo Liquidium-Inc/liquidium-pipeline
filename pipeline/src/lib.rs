@@ -1,3 +1,4 @@
+mod accounting;
 pub mod approval_state;
 pub mod config;
 pub mod constants;

@@ -1,3 +1,4 @@
+mod accounting;
 mod commands;
 mod config;
 mod constants;
