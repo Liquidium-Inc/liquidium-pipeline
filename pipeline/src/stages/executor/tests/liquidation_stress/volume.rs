@@ -6,6 +6,7 @@ use std::time::Instant;
 #[derive(Default)]
 struct Report {
     attempts: [usize; 4],
+    signed: [[usize; 4]; POOLS],
     paid: [usize; 4],
     repaid: [u64; 2],
     refused: usize,
@@ -23,6 +24,9 @@ impl Report {
         let count = self.attempts.iter().sum::<usize>();
         assert_eq!(self.paid.iter().sum::<usize>() + self.refused, count);
         assert!(self.paid.iter().all(|n| *n > 0));
+        for (pool, by_mode) in self.signed.iter().enumerate() {
+            assert!(by_mode.iter().all(|n| *n > 0), "pool {pool} missed a mode: {by_mode:?}");
+        }
 
         eprintln!(
             "seed={seed} modes={:?} attempts={:?} paid={:?} refused={} recovered={} repaid_wallet_supply={:?} \
@@ -91,6 +95,8 @@ async fn workload(total: usize, width: usize, window: usize) {
                     }
                     calls.shuffle(&mut random);
                     for call in calls {
+                        let debt = call.request.debt_pool_id.as_slice()[1] as usize;
+                        report.signed[debt][call.mode as usize] += 1;
                         let outcome = match random.random_range(0..20) {
                             0 => Outcome::Refused,
                             1 | 2 => Outcome::LostReply,
@@ -150,7 +156,7 @@ async fn workload(total: usize, width: usize, window: usize) {
 
 #[tokio::test]
 async fn smoke() {
-    workload(200, 10, 200).await;
+    workload(200, 20, 200).await;
 }
 
 #[tokio::test]
