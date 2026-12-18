@@ -650,6 +650,11 @@ fn a_sweep_commits_all_outflows_once_or_none() {
         assert!(settle("second"));
         assert!(!settle("second"));
         assert!(wal.save_supply_operation(&first).is_err());
+        let mut stale = first.clone();
+        stale.park("payout check timed out");
+        assert!(wal.save_supply_operation(&stale).is_err());
+        let completed = wal.supply_operation(&first.request.id).unwrap().unwrap();
+        assert!(matches!(completed.phase, SupplyPhase::Completed { receipt } if receipt == "50"));
         for id in [&first.request.id, &second.request.id] {
             let saved = wal.supply_operation(id).unwrap().unwrap();
             assert!(!saved.active());
