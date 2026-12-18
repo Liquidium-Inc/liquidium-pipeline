@@ -24,6 +24,7 @@ impl SupplyOperations {
             None => None,
         };
         let config = &self.ctx.config;
+        let mut history = None;
         loop {
             let page = self
                 .history
@@ -48,18 +49,33 @@ impl SupplyOperations {
                     continue;
                 }
                 let parts = if is_ledger_account(&payout.from, account) {
-                    let mut entries = Vec::new();
-                    let mut cursor = Some(entry.index.checked_add(1).ok_or("invalid payout index")?);
-                    loop {
-                        let older = self.history.evidence_page(ledger, account, cursor, 1000).await?;
-                        let Some(oldest) = older.last() else { break };
-                        if cursor.is_some_and(|index| oldest.index >= index) {
-                            return Err("incomplete sweep history".into());
-                        }
-                        cursor = Some(oldest.index);
-                        entries.extend(older);
+                    if self
+                        .wal
+                        .payout_recorded(&config.ic_url, ledger, entry.index)
+                        .map_err(|error| error.to_string())?
+                    {
+                        continue;
                     }
-                    let Some(parts) = sweep::prove(query.pool, query.destination, &payout, entries) else {
+                    if history.is_none() {
+                        let mut entries = Vec::new();
+                        let mut cursor = Some(entry.index.checked_add(1).ok_or("invalid payout index")?);
+                        loop {
+                            let older = self.history.evidence_page(ledger, account, cursor, 1000).await?;
+                            let Some(oldest) = older.last() else { break };
+                            if cursor.is_some_and(|index| oldest.index >= index) {
+                                return Err("incomplete sweep history".into());
+                            }
+                            cursor = Some(oldest.index);
+                            entries.extend(older);
+                        }
+                        history = Some(entries);
+                    }
+                    let Some(parts) = sweep::prove(
+                        query.pool,
+                        query.destination,
+                        &payout,
+                        history.as_deref().unwrap_or_default(),
+                    ) else {
                         continue;
                     };
                     if !parts.iter().any(|part| query.matches_outflow_memo(&part.input)) {

@@ -47,18 +47,18 @@ pub(crate) fn prove(
     pool: Principal,
     destination: Principal,
     payout: &LedgerTransfer,
-    entries: Vec<AccountEntry>,
+    entries: &[AccountEntry],
 ) -> Option<Vec<Contribution>> {
     let account = source(pool, destination);
     let mut pending = VecDeque::new();
     let mut last = None;
-    for entry in entries.into_iter().rev() {
+    for entry in entries.iter().rev() {
         if last.is_some_and(|index| index >= entry.index) {
             return None;
         }
         last = Some(entry.index);
-        let Some((transfer, fee)) = entry.transfer else {
-            match entry.other? {
+        let Some((transfer, fee)) = entry.transfer.clone() else {
+            match entry.other.clone()? {
                 OtherMovement::Credit(to, amount) if is_ledger_account(&to, account) && amount != 0u8 => {
                     pending.push_back(Input { amount, outflow: None });
                 }
@@ -130,5 +130,5 @@ fn allocate(inputs: Vec<Input>, fee: Nat, gross: Nat) -> Option<Vec<Contribution
             });
         }
     }
-    parts.iter().all(|part| part.net != 0u8).then_some(parts)
+    parts.iter().any(|part| part.net != 0u8).then_some(parts)
 }

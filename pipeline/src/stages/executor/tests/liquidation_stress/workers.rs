@@ -133,7 +133,7 @@ fn sweep_parts(owner: Principal, names: Vec<String>) -> Vec<sweep::Contribution>
             timestamp_nanos: None,
         }));
     }
-    let parts = sweep::prove(pool(0), owner, &payout, entries).unwrap();
+    let parts = sweep::prove(pool(0), owner, &payout, &entries).unwrap();
     assert_eq!(
         payout.amount,
         parts.iter().map(|p| p.net.0.to_u64().unwrap()).sum::<u64>()

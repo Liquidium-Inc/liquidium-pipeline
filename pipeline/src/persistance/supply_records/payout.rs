@@ -150,7 +150,27 @@ impl Recipient {
     }
 }
 
+fn payout_recorded(conn: &mut SqliteConnection, network: &str, ledger: Principal, block: &str) -> Result<bool> {
+    let used = diesel::sql_query(
+        "SELECT owner_id AS operation_id FROM payout_members WHERE network = ?1 AND ledger = ?2 AND block = ?3
+         UNION ALL SELECT operation_id FROM supply_operations WHERE active = 0 AND CASE WHEN json_valid(state_json) THEN
+         json_extract(state_json, '$.ic_url') = ?1 AND json_extract(state_json, '$.token.Icp.ledger') = ?2
+         AND json_extract(state_json, '$.request.action') = 'Withdraw'
+         AND json_extract(state_json, '$.phase.Completed.receipt') = ?3 END LIMIT 1",
+    )
+    .bind::<Text, _>(network)
+    .bind::<Text, _>(ledger.to_text())
+    .bind::<Text, _>(block)
+    .get_result::<SupplyPayoutConflict>(conn)
+    .optional()?;
+    Ok(used.is_some())
+}
+
 impl SqliteWalStore {
+    pub(crate) fn payout_recorded(&self, network: &str, ledger: Principal, block: u64) -> Result<bool> {
+        payout_recorded(&mut *self.get_conn()?, network, ledger, &block.to_string())
+    }
+
     /// Matches every input against current accepted outflows before settling any member.
     pub(crate) fn settle_payout(
         &self,
@@ -168,17 +188,7 @@ impl SqliteWalStore {
         };
         let block = block.to_string();
         self.get_conn()?.immediate_transaction(|conn| {
-            let used = diesel::sql_query(
-                "SELECT owner_id AS operation_id FROM payout_members WHERE network = ? AND ledger = ? AND block = ?
-                 UNION ALL SELECT operation_id FROM supply_operations WHERE active = 0 AND CASE WHEN json_valid(state_json) THEN
-                 json_extract(state_json, '$.ic_url') = ? AND json_extract(state_json, '$.token.Icp.ledger') = ?
-                 AND json_extract(state_json, '$.request.action') = 'Withdraw'
-                 AND json_extract(state_json, '$.phase.Completed.receipt') = ? END LIMIT 1",
-            )
-            .bind::<Text, _>(network).bind::<Text, _>(ledger.to_text()).bind::<Text, _>(&block)
-            .bind::<Text, _>(network).bind::<Text, _>(ledger.to_text()).bind::<Text, _>(&block)
-            .get_result::<SupplyPayoutConflict>(conn).optional()?;
-            if used.is_some() {
+            if payout_recorded(conn, network, *ledger, &block)? {
                 return Ok(false);
             }
             let mut candidates = Vec::new();

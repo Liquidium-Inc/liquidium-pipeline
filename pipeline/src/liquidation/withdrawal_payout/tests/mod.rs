@@ -187,12 +187,12 @@ fn sweep_carries_dust_and_excludes_a_credit_after_the_snapshot() {
         entry(transfer(13, q.pool.into(), source, 101, Some("withdraw_1"))),
         entry(transfer(12, q.pool.into(), source, 1, Some("dust"))),
     ];
-    let parts = sweep::prove(q.pool, q.destination, &payout, history.clone()).unwrap();
+    let parts = sweep::prove(q.pool, q.destination, &payout, &history).unwrap();
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].net, 1u8);
     assert_eq!(parts[1].net, 99u8);
     history.pop();
-    assert!(sweep::prove(q.pool, q.destination, &payout, history).is_none());
+    assert!(sweep::prove(q.pool, q.destination, &payout, &history).is_none());
 }
 
 #[test]
@@ -220,8 +220,26 @@ fn foreign_credits_pay_their_fee_without_claiming_an_outflow() {
         approval,
         mint,
     ];
-    let parts = sweep::prove(q.pool, q.destination, &payout, history).unwrap();
+    let parts = sweep::prove(q.pool, q.destination, &payout, &history).unwrap();
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].input.index, 14);
     assert_eq!(parts[0].net, 99u8);
+}
+
+#[test]
+fn a_dust_input_can_pay_its_entire_value_in_sweep_fees() {
+    let q = query("w");
+    let source = sweep::source(q.pool, q.destination);
+    let payout = transfer(15, source, q.destination.into(), 51, None);
+    let mut sweep_entry = entry(payout.clone());
+    sweep_entry.transfer.as_mut().unwrap().1 = Some(100u64.into());
+    let history = [
+        sweep_entry,
+        entry(transfer(14, q.pool.into(), source, 150, Some("w"))),
+        entry(transfer(13, q.pool.into(), source, 1, Some("dust"))),
+    ];
+    let parts = sweep::prove(q.pool, q.destination, &payout, &history).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].net, 0u8);
+    assert_eq!(parts[1].net, 51u64);
 }
