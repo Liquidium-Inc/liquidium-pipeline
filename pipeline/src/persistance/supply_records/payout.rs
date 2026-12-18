@@ -203,10 +203,7 @@ impl SqliteWalStore {
                     || op.request.action != SupplyAction::Withdraw {
                     continue;
                 }
-                let phase = match &op.phase {
-                    SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
-                    phase => phase,
-                };
+                let phase = op.effective_phase();
                 match phase {
                     SupplyPhase::AwaitingPayout { amount, outflow_id, after_index } => {
                         candidates.push((outflow_id.clone(), amount.clone(), *after_index, Recipient::Manual(op)));

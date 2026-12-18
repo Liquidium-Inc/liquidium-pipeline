@@ -293,10 +293,7 @@ fn send_debit(prepared: &PreparedSend, ledger: Principal) -> Result<Nat> {
 }
 
 pub(in crate::persistance) fn deposit_debit(op: &SupplyOperation, ledger: Principal) -> Result<Nat> {
-    let phase = match &op.phase {
-        SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
-        other => other,
-    };
+    let phase = op.effective_phase();
     let SupplyPhase::Funding { prepared, .. } = phase else {
         return Err(MainWalletHold::Unverified(ledger).into());
     };

@@ -289,10 +289,7 @@ pub(super) fn reserved_proceeds(
         }
         if let Some(state) = row.state_json {
             let operation: SupplyOperation = serde_json::from_str(&state)?;
-            let phase = match &operation.phase {
-                SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
-                phase => phase,
-            };
+            let phase = operation.effective_phase();
             // Releases wallet funds once the ledger transfer lands. The pool guard still protects share credit.
             if matches!(phase, SupplyPhase::Crediting { .. }) {
                 continue;

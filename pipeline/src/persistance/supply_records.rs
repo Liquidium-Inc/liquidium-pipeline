@@ -330,10 +330,7 @@ pub(super) fn main_deposit_ledger(operation: &SupplyOperation) -> Option<Princip
     ) {
         return None;
     }
-    let phase = match &operation.phase {
-        SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
-        phase => phase,
-    };
+    let phase = operation.effective_phase();
     if !matches!(phase, SupplyPhase::Funding { .. }) {
         return None;
     }
@@ -378,10 +375,7 @@ pub(super) fn manual_claims(conn: &mut SqliteConnection, key: SupplyPositionKey)
         .load::<JsonRow>(conn)?
     {
         let op = row.operation()?;
-        let phase = match &op.phase {
-            SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
-            phase => phase,
-        };
+        let phase = op.effective_phase();
         if matches!(phase, SupplyPhase::Withdrawing { profile, .. } if *profile == key.profile) {
             let (_, shares) = op
                 .withdrawal_claim

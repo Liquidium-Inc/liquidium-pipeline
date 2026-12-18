@@ -221,13 +221,17 @@ impl SupplyOperation {
         self.active() && self.withdrawal_claim.is_none() && self.payout_outflow_id().is_none()
     }
 
+    /// Returns the underlying phase while review pauses automatic work.
+    pub(crate) fn effective_phase(&self) -> &SupplyPhase {
+        match &self.phase {
+            SupplyPhase::NeedsReview { previous, .. } => previous,
+            phase => phase,
+        }
+    }
+
     /// Returns the accepted outflow ID while its payout remains unresolved.
     pub fn payout_outflow_id(&self) -> Option<&str> {
-        let phase = match &self.phase {
-            SupplyPhase::NeedsReview { previous, .. } => previous.as_ref(),
-            phase => phase,
-        };
-        match phase {
+        match self.effective_phase() {
             SupplyPhase::AwaitingPayout { outflow_id, .. } => Some(outflow_id),
             _ => None,
         }
