@@ -160,6 +160,12 @@ async fn smoke() {
 }
 
 #[tokio::test]
+#[ignore = "2,000 mixed requests in repeatable 200-request windows"]
+async fn stress_2k() {
+    workload(2_000, 100, 200).await;
+}
+
+#[tokio::test]
 #[ignore = "10,000 mixed requests in repeatable 200-request windows"]
 async fn stress_10k() {
     workload(10_000, 100, 200).await;
