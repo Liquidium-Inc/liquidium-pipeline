@@ -31,6 +31,7 @@ mod payout;
 mod prepare;
 #[path = "supply/refill.rs"]
 mod refill;
+pub use refill::resupply_destination;
 #[path = "supply/state.rs"]
 mod state;
 #[path = "supply/withdraw.rs"]

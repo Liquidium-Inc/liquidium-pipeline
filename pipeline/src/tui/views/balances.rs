@@ -415,6 +415,7 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let destination = match app.withdraw.destination {
         WithdrawDestination::Main => "main".to_string(),
+        WithdrawDestination::Resupply => "resupply (auto deposit)".to_string(),
         WithdrawDestination::Trader => if is_icp_asset { "trader" } else { "trader (ICP-only)" }.to_string(),
         WithdrawDestination::Recovery => if is_icp_asset {
             "recovery"

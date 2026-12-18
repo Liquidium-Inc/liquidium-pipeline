@@ -103,10 +103,8 @@ enum Commands {
         /// Source account: "main", "trader", "recovery", or "bridge" (non-interactive)
         #[arg(long)]
         source: Option<String>,
-        /// Destination:
-        /// - ICP assets: "main", "trader", "recovery", "bridge", or full Account string
-        /// - native ICP: also a 64-hex ledger account id (exchange deposit addresses)
-        /// - EVM assets: "main", "bridge", or 0x... address
+        /// Sends ICP assets to main, resupply, trader, recovery, bridge or an account address.
+        /// Accepts a ledger account ID for native ICP and main, bridge or a chain address for other chains.
         #[arg(long)]
         destination: Option<String>,
         // Asset symbol (e.g., "ckUSDT") or "all" (non-interactive)
@@ -531,7 +529,7 @@ async fn main() -> ExitCode {
                     }
                     _ => {
                         eprintln!(
-                            "Missing flags. Required for non-interactive: --source <main|trader|recovery|bridge> --destination <main|trader|recovery|bridge|ACCOUNT|0xEVM_ADDRESS> --asset <SYMBOL|all> --amount <DECIMAL|all>.\nRun without flags to use the interactive wizard."
+                            "Missing flags. Required for non-interactive: --source <main|trader|recovery|bridge> --destination <main|resupply|trader|recovery|bridge|ACCOUNT|0xEVM_ADDRESS> --asset <SYMBOL|all> --amount <DECIMAL|all>.\nRun without flags to use the interactive wizard."
                         );
                         ExitCode::FAILURE
                     }

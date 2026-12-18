@@ -70,15 +70,15 @@ fn shared_ledgers_require_an_explicit_registered_pool_even_when_one_is_frozen() 
     ];
     let auto = refill_routes(&registered, &Default::default());
     assert_eq!(auto.len(), 1);
-    assert_eq!(auto[&other], registered[2].principal);
+    assert_eq!(auto[&other].principal, registered[2].principal);
     for dest in &registered {
         let config = FundingConfig::parse_refill_pools(&format!("{ledger}={}", dest.principal)).unwrap();
         let routes = refill_routes(&registered, &config);
         assert_eq!(
-            routes.get(&ledger).copied(),
-            (dest.principal == pool()).then_some(pool())
+            routes.get(&ledger).map(|p| p.principal),
+            (dest.principal != registered[2].principal).then_some(dest.principal)
         );
-        assert_eq!(routes[&other], registered[2].principal);
+        assert_eq!(routes[&other].principal, registered[2].principal);
     }
     assert!(FundingConfig::parse_refill_pools(&format!("{ledger}={0},{ledger}={0}", pool())).is_err());
     assert!(FundingConfig::parse_refill_pools("invalid").is_err());

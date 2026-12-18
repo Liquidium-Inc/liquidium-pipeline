@@ -9,10 +9,10 @@ use liquidium_pipeline_core::types::protocol_types::{AssetType, LendingSupplyPoo
 use std::{collections::BTreeMap, sync::atomic::Ordering, time::Instant};
 
 /// Resolves each ledger before checking freezes so a paused pool cannot redirect funds.
-pub(super) fn refill_routes(
-    pools: &[LendingSupplyPool],
+pub(super) fn refill_routes<'a>(
+    pools: &'a [LendingSupplyPool],
     choices: &BTreeMap<Principal, Principal>,
-) -> BTreeMap<Principal, Principal> {
+) -> BTreeMap<Principal, &'a LendingSupplyPool> {
     let mut candidates = BTreeMap::new();
     for pool in pools {
         let AssetType::CkAsset(ledger) = pool.asset_type else {
@@ -28,11 +28,27 @@ pub(super) fn refill_routes(
     }
     candidates
         .into_iter()
-        .filter_map(|(ledger, candidate)| {
-            let pool = candidate?;
-            (!pool.frozen).then_some((ledger, pool.principal))
-        })
+        .filter_map(|(ledger, candidate)| Some((ledger, candidate?)))
         .collect()
+}
+
+/// Refuses a named top-up with no destination but allows the wallet to wait for a frozen pool.
+pub async fn resupply_destination(
+    ctx: &crate::context::PipelineContext,
+    ledger: Principal,
+) -> Result<Principal, String> {
+    let config = &ctx.config;
+    let account = read_supply_account(ctx.agent.as_ref(), config.lending_canister, config.liquidator_principal)
+        .await
+        .map_err(|error| error.to_string())?;
+    let profile = account.profile.ok_or("Resupply requires an existing Lending profile")?;
+    if !config.liquidation_funding.matches_profile(profile) {
+        return Err("linked profile differs from LIQUIDATION_FUNDING_PROFILE".into());
+    }
+    if !refill_routes(&account.pools, &config.liquidation_funding.refill_pools).contains_key(&ledger) {
+        return Err(format!("no unique registered pool for {ledger}, check RESUPPLY_POOLS"));
+    }
+    Ok(config.resupply_principal)
 }
 
 impl SupplyOperations {
@@ -44,15 +60,13 @@ impl SupplyOperations {
         pool: Principal,
     ) -> Result<bool, String> {
         let config = &self.ctx.config;
-        if config
-            .liquidation_funding
-            .expected_profile
-            .is_some_and(|expected| expected != profile)
-        {
+        if !config.liquidation_funding.matches_profile(profile) {
             return Ok(false);
         }
         let pools = list_supply_pools(self.ctx.agent.as_ref(), config.lending_canister).await?;
-        Ok(refill_routes(&pools, &config.liquidation_funding.refill_pools).get(&ledger) == Some(&pool))
+        Ok(refill_routes(&pools, &config.liquidation_funding.refill_pools)
+            .get(&ledger)
+            .is_some_and(|route| !route.frozen && route.principal == pool))
     }
 
     /// Rotates past slow ledgers and keeps all network calls outside the journal transaction.
@@ -65,16 +79,13 @@ impl SupplyOperations {
         )
         .await?;
         let Some(profile) = account.profile else { return Ok(()) };
-        if config
-            .liquidation_funding
-            .expected_profile
-            .is_some_and(|expected| expected != profile)
-        {
+        if !config.liquidation_funding.matches_profile(profile) {
             anyhow::bail!("linked profile differs from LIQUIDATION_FUNDING_PROFILE");
         }
         let mut routes: Vec<_> = refill_routes(&account.pools, &config.liquidation_funding.refill_pools)
             .into_iter()
-            .filter_map(|(ledger, pool)| Some((pool, token_for_ledger(&self.ctx.registry, ledger)?)))
+            .filter(|(_, pool)| !pool.frozen)
+            .filter_map(|(ledger, pool)| Some((pool.principal, token_for_ledger(&self.ctx.registry, ledger)?)))
             .collect();
         if routes.is_empty() {
             return Ok(());

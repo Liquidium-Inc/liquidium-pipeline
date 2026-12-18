@@ -78,6 +78,7 @@ fn supplied_tokens_can_only_be_withdrawn_to_main() {
         Some((pool(), SupplyAction::Withdraw))
     );
     for destination in [
+        WithdrawDestination::Resupply,
         WithdrawDestination::Trader,
         WithdrawDestination::Recovery,
         WithdrawDestination::Bridge,
@@ -96,6 +97,15 @@ fn supplied_tokens_can_only_be_withdrawn_to_main() {
 
 #[test]
 fn wallet_routes_still_use_the_existing_transfer_path() {
+    assert!(
+        supply_route(WithdrawSource::Main, WithdrawDestination::Resupply)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        WithdrawDestination::Resupply.wallet(),
+        Some(crate::commands::withdrawal::WithdrawDestination::Resupply)
+    );
     assert!(
         supply_route(WithdrawSource::Recovery, WithdrawDestination::Main)
             .unwrap()
@@ -127,7 +137,9 @@ fn pool_choices_are_only_offered_for_the_matching_asset() {
     let mut app = app();
     assert!(input::source_options(&app).contains(&WithdrawSource::Supplied(pool())));
     assert!(input::destination_options(&app).contains(&WithdrawDestination::Supplied(pool())));
+    assert!(input::destination_options(&app).contains(&WithdrawDestination::Resupply));
     app.withdraw_assets[0].chain = "ethereum".into();
+    assert!(!input::destination_options(&app).contains(&WithdrawDestination::Resupply));
     assert!(!input::source_options(&app).contains(&WithdrawSource::Supplied(pool())));
     assert!(!input::destination_options(&app).contains(&WithdrawDestination::Supplied(pool())));
 }

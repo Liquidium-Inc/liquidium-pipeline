@@ -29,7 +29,7 @@ struct Planned {
 pub async fn withdraw() -> Result<()> {
     if plain_logs_enabled() {
         bail!(
-            "Interactive withdraw wizard is disabled in plain-logs mode. Use non-interactive flags: liquidator withdraw --source <main|trader|recovery|bridge> --destination <main|trader|recovery|bridge|ACCOUNT|0xEVM_ADDRESS|SOLANA_BASE58> --asset <SYMBOL|all> --amount <DECIMAL|all>."
+            "Interactive withdraw wizard is disabled in plain-logs mode. Use non-interactive flags: liquidator withdraw --source <main|trader|recovery|bridge> --destination <main|resupply|trader|recovery|bridge|ACCOUNT|0xEVM_ADDRESS|SOLANA_BASE58> --asset <SYMBOL|all> --amount <DECIMAL|all>."
         );
     }
 
@@ -87,7 +87,7 @@ pub async fn withdraw() -> Result<()> {
 ///
 /// Arguments (case-insensitive where noted):
 /// - `source`: "main" | "trader" | "recovery" | "bridge"
-/// - `destination`: for ICP assets: "main" | "trader" | "recovery" | "bridge" | full Account text.
+/// - `destination`: for ICP assets: "main" | "resupply" | "trader" | "recovery" | "bridge" | full Account text.
 ///   for EVM assets: "main" | "bridge" | `0x...`.
 ///   for Solana assets: "main" | "bridge" | base58 pubkey.
 /// - `asset`: token symbol (e.g., "ckUSDT", "USDC") | "all" (`all` executes ICP assets only)
@@ -127,10 +127,11 @@ fn prompt_destination(
     ctx: &PipelineContext,
     token: &ChainToken,
 ) -> Result<Option<(WithdrawDestination, String)>> {
-    use WithdrawDestination::{Bridge, Main, Manual, Recovery, Trader};
+    use WithdrawDestination::{Bridge, Main, Manual, Recovery, Resupply, Trader};
     let choices: &[(&str, WithdrawDestination)] = match token {
         ChainToken::Icp { .. } => &[
             ("Main (Liquidator)", Main),
+            ("Resupply (automatic deposit)", Resupply),
             ("Trader", Trader),
             ("Recovery", Recovery),
             ("Bridge", Bridge),
@@ -216,7 +217,9 @@ async fn plan_one(
     destination: WithdrawDestination,
     typed: &str,
 ) -> Result<Planned> {
-    let to = destination_account(ctx, token, destination, typed).map_err(|err| anyhow!(err))?;
+    let to = destination_account(ctx, token, destination, typed)
+        .await
+        .map_err(|err| anyhow!(err))?;
     let amount = withdraw_amount(ctx, source, asset, token, amount, &to)
         .await
         .map_err(|err| anyhow!(err))?;

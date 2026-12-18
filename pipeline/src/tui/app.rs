@@ -53,6 +53,7 @@ impl WithdrawSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WithdrawDestination {
     Main,
+    Resupply,
     Trader,
     Recovery,
     Bridge,
@@ -68,6 +69,7 @@ impl WithdrawDestination {
             Self::Trader => Some(Wallet::Trader),
             Self::Recovery => Some(Wallet::Recovery),
             Self::Bridge => Some(Wallet::Bridge),
+            Self::Resupply => Some(Wallet::Resupply),
             Self::Manual => Some(Wallet::Manual),
             Self::Supplied(_) => None,
         }

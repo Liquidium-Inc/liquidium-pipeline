@@ -277,7 +277,7 @@ liquidator withdraw
 # Non-interactive withdrawal
 liquidator withdraw \
   --source <main|trader|recovery|bridge> \
-  --destination <main|trader|recovery|bridge|ACCOUNT> \
+  --destination <main|resupply|trader|recovery|bridge|ACCOUNT> \
   --asset <ASSET_SYMBOL|all> \
   --amount <DECIMAL|all>
 ```
@@ -303,6 +303,8 @@ Every supported token in Resupply is intended for automatic deposit. The worker 
 When several pools share a ledger, set `RESUPPLY_POOLS=<ledger-principal>=<pool-principal>` with comma-separated pairs. Without a choice, the worker skips that ledger even if only one of its pools is unfrozen. The configured pool must be registered for that ledger. A single registered pool is selected automatically unless a different one is configured. The worker respects `LIQUIDATION_FUNDING_PROFILE` and leaves other ledgers independent.
 
 The journal stores the exact transfer before sending. Recovery uses the same transfer identity until its outcome is known. After a confirmed send, the worker waits for the Lending deposit event. A refund or late payout becomes available only once the tokens reach Resupply. If a refund is held by the pool, it must first be released to Resupply. A delayed refill leaves Main available for liquidations.
+
+To set aside tokens for automatic supply, choose Resupply in the TUI or use `liquidator withdraw --source main --destination resupply --asset ICP --amount 1`. The named destination checks for an existing profile and a unique registered pool, including frozen pools. This extra transfer costs one ledger fee. A direct pool deposit remains available. Resupply is an ICP destination only and cannot be selected as a manual withdrawal source.
 
 Use `liquidator account show` to check the addresses, and `liquidator balance` or the TUI Balances view to check both balances. A saved refill with a different recipient requires review. The worker never switches its source wallet.
 

@@ -109,6 +109,7 @@ impl WithdrawSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WithdrawDestination {
     Main,
+    Resupply,
     Trader,
     Recovery,
     Bridge,
@@ -121,6 +122,7 @@ impl WithdrawDestination {
     pub(crate) fn parse(text: &str) -> Self {
         match text.trim().to_ascii_lowercase().as_str() {
             "main" => Self::Main,
+            "resupply" => Self::Resupply,
             "trader" => Self::Trader,
             "recovery" => Self::Recovery,
             "bridge" => Self::Bridge,
@@ -130,24 +132,26 @@ impl WithdrawDestination {
 }
 
 /// The account a withdrawal pays into. `typed` is read only for `Manual`.
-pub(crate) fn destination_account(
+pub(crate) async fn destination_account(
     ctx: &PipelineContext,
     token: &ChainToken,
     destination: WithdrawDestination,
     typed: &str,
 ) -> Result<ChainAccount, String> {
-    use WithdrawDestination::{Bridge, Main, Manual, Recovery, Trader};
+    use WithdrawDestination::{Bridge, Main, Manual, Recovery, Resupply, Trader};
     let config = &ctx.config;
     let is_evm = matches!(token, ChainToken::EvmNative { .. } | ChainToken::EvmErc20 { .. });
     match (token, destination) {
         (_, Manual) => parse_typed_destination(token, typed),
         (ChainToken::Icp { .. }, Main) => Ok(ChainAccount::Icp(config.liquidator_principal.into())),
+        (ChainToken::Icp { ledger, .. }, Resupply) => {
+            let owner = crate::liquidation::supply_service::resupply_destination(ctx, *ledger).await?;
+            Ok(ChainAccount::Icp(owner.into()))
+        }
         (ChainToken::Icp { .. }, Trader) => Ok(ChainAccount::Icp(config.trader_principal.into())),
         (ChainToken::Icp { .. }, Recovery) => Ok(ChainAccount::Icp(config.get_recovery_account())),
         (ChainToken::Icp { .. }, Bridge) => Ok(ChainAccount::Icp(config.bridge_ic_account())),
-        (_, Trader | Recovery) => {
-            Err("destination trader/recovery is ICP-only; use main, bridge or a typed address".to_string())
-        }
+        (_, Trader | Recovery | Resupply) => Err("Resupply, Trader and Recovery require an ICP token".to_string()),
         (_, Main) if is_evm => Ok(ChainAccount::Evm(ctx.evm_address.clone())),
         (_, Bridge) if is_evm => Ok(ChainAccount::Evm(config.bridge_evm_address.clone())),
         (_, Main) => Ok(ChainAccount::Solana(WithdrawSource::Main.solana_address(config))),
@@ -428,6 +432,8 @@ mod tests {
         assert_eq!(WithdrawSource::parse(" Liquidator "), Some(WithdrawSource::Main));
         assert_eq!(WithdrawSource::parse("r"), Some(WithdrawSource::Recovery));
         assert_eq!(WithdrawSource::parse("other"), None);
+        assert_eq!(WithdrawSource::parse("resupply"), None);
+        assert_eq!(WithdrawDestination::parse(" Resupply "), WithdrawDestination::Resupply);
         assert_eq!(WithdrawDestination::parse("BRIDGE"), WithdrawDestination::Bridge);
         assert_eq!(WithdrawDestination::parse("aaaaa-aa"), WithdrawDestination::Manual);
     }

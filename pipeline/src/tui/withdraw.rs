@@ -175,7 +175,7 @@ pub(super) fn supply_route(
         (WithdrawSource::Supplied(pool), WithdrawDestination::Main) => Ok(Some((pool, SupplyAction::Withdraw))),
         // Rejects other destinations because pool payouts cannot select their wallet subaccounts.
         (WithdrawSource::Supplied(_), _) => Err(SupplyError::Invalid(
-            "supplied tokens can only be withdrawn to Main; Trader, Recovery, and Bridge destinations are unsupported".into(),
+            "supplied tokens can only be withdrawn to Main".into(),
         )),
         (source, WithdrawDestination::Supplied(pool)) => Ok(Some((
             pool,
@@ -283,7 +283,7 @@ async fn execute_withdraw(
         .registry
         .get(&asset)
         .ok_or_else(|| format!("unknown asset: {}", asset))?;
-    let to = destination_account(&ctx, &token, destination, &manual_destination)?;
+    let to = destination_account(&ctx, &token, destination, &manual_destination).await?;
     let amount = withdraw_amount(&ctx, source, &asset, &token, &amount, &to).await?;
     crate::commands::withdrawal::send_withdrawal(&ctx, source, &asset, to, amount).await
 }

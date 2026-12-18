@@ -133,6 +133,11 @@ impl FundingConfig {
         })
     }
 
+    /// Checks the linked profile against the optional operator pin.
+    pub(crate) fn matches_profile(&self, profile: Principal) -> bool {
+        self.expected_profile.is_none_or(|expected| expected == profile)
+    }
+
     /// Returns eligible funding kinds in the operator's configured order.
     pub fn preference(&self) -> &[FundingSource] {
         &self.preference
