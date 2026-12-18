@@ -1,12 +1,13 @@
 //! Saves pending Main sends, approval fees and confirmed top-ups in the intent journal.
-use super::{LiquidationIntentStatus as Status, SqliteWalStore, open_intents};
+use super::{LiquidationIntentStatus as Status, OpenIntent, SqliteWalStore, open_intents};
+use crate::accounting::wallet::{Debit, DebitId, MainJournal, Spend};
 use crate::{
     liquidation::{
         funding_policy::{MainFunds, SelectedFunding},
         supply_service::{SupplyOperation, SupplyPhase},
     },
     persistance::{
-        resupply::{reserved_proceeds, wallet_receipt_bound},
+        resupply::{reserved_proceeds, wallet_receipt_bound, swap_openings},
         supply_records::pending_deposits,
     },
     utils::now_ts,
@@ -26,21 +27,7 @@ use diesel::{
 use liquidium_pipeline_core::outbound::PreparedSend;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum MainWalletHold {
-    #[error("Main balance changed or has not been verified on ledger {0}")]
-    Unverified(Principal),
-    #[error("Main has a pending withdrawal on ledger {0}")]
-    Withdrawal(Principal),
-    #[error(
-        "Main has {available} native units available on ledger {ledger} after resupply reservations, but the withdrawal and fee require {required}"
-    )]
-    Insufficient {
-        ledger: Principal,
-        available: Nat,
-        required: Nat,
-    },
-}
+pub(crate) use crate::accounting::wallet::{MainWalletHold, Obligations};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Approval {
@@ -143,14 +130,16 @@ impl SqliteWalStore {
         self.ensure_writable()?;
         let required = withdrawal.debit()?;
         self.get_conn()?.immediate_transaction(|conn| {
-            check(conn, funds, withdrawal.owner, withdrawal.ledger, &required)?;
+            let current = obligations(conn, withdrawal.owner, withdrawal.ledger)?;
+            funds.check(withdrawal.owner, withdrawal.ledger, &current, Spend::Free, &required)?;
             diesel::sql_query(
-                "INSERT INTO liquidation_intents (intent_id, status, request_json, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, 0)",
+                "INSERT INTO liquidation_intents (intent_id, status, request_json, scope_json, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, 0)",
             )
             .bind::<Text, _>(&withdrawal.id)
             .bind::<Integer, _>(Status::MainPending as i32)
             .bind::<Text, _>(serde_json::to_string(withdrawal)?)
+            .bind::<Text, _>(serde_json::to_string(&funds.debit_read())?)
             .bind::<BigInt, _>(withdrawal.created_at)
             .execute(conn)?;
             Ok(())
@@ -187,7 +176,7 @@ impl SqliteWalStore {
                 .bind::<Integer, _>(Status::MainPending as i32)
                 .get_result::<SavedRequest>(conn)?;
                 let send: MainWithdrawal = serde_json::from_str(&row.request_json)?;
-                spent(conn, send.ledger, &send.debit()?)?;
+                spent(conn, send.ledger, DebitId::Intent(id.into()), &send.debit()?)?;
             }
             let changed = diesel::sql_query(
                 "UPDATE liquidation_intents SET status = ?, receipt_json = ?, updated_at = ?
@@ -244,18 +233,19 @@ pub(super) fn main_withdrawal_pending(conn: &mut SqliteConnection, ledger: Princ
         .is_some())
 }
 
-const PENDING_SENDS: &str = "SELECT request_json FROM liquidation_intents
-    WHERE status = ? AND json_extract(request_json, '$.ledger') = ?";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Obligations {
-    pub debits: Vec<(String, Nat)>,
-    pub reserved: Nat,
-    pub incoming: crate::accounting::Incoming,
-    pub settled: i64,
+#[derive(QueryableByName)]
+struct PendingSend {
+    #[diesel(sql_type = Text)]
+    request_json: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
+    scope_json: Option<String>,
 }
 
-/// Counts final debits so a send that starts and finishes during a ledger read invalidates it.
+const PENDING_SENDS: &str = "SELECT request_json, scope_json FROM liquidation_intents
+    WHERE status = ? AND json_extract(request_json, '$.ledger') = ?";
+
+/// Counts settlements that can change Main during a read.
+/// Excludes a supply-funded swap until it can deliver funds to Main.
 fn settled(conn: &mut SqliteConnection, ledger: Principal) -> Result<i64> {
     #[derive(QueryableByName)]
     struct Count {
@@ -266,7 +256,10 @@ fn settled(conn: &mut SqliteConnection, ledger: Principal) -> Result<i64> {
         (SELECT COUNT(*) FROM liquidation_results WHERE resupply_json IS NOT NULL AND
             json_extract(resupply_json, '$.proceeds.token.Icp.ledger') = ?) +
         (SELECT COUNT(*) FROM liquidation_intents WHERE status IN (?,?) AND
-            CASE WHEN json_valid(scope_json) THEN json_extract(scope_json,'$.ledger')
+            CASE WHEN json_valid(scope_json) THEN
+                CASE WHEN json_type(scope_json,'$.supply_ingress') IS NULL
+                     OR json_extract(scope_json,'$.proceeds') = 'Collateral'
+                     THEN json_extract(scope_json,'$.ledger') END
             WHEN json_valid(request_json) THEN json_extract(request_json,'$.debt_asset.Icp.ledger') END = ?) +
         (SELECT COUNT(*) FROM liquidation_intents WHERE status = ? AND json_extract(request_json,'$.ledger') = ?) +
         (SELECT COUNT(*) FROM liquidation_intents WHERE status = ? AND json_extract(request_json,'$[0]') = ?) +
@@ -316,26 +309,49 @@ pub(in crate::persistance) fn obligations(
     owner: Principal,
     ledger: Principal,
 ) -> Result<Obligations> {
+    let open = open_intents(conn)?;
+    obligations_with_open(conn, owner, ledger, open)
+}
+
+pub(super) fn obligations_with_open(
+    conn: &mut SqliteConnection,
+    owner: Principal,
+    ledger: Principal,
+    open: Vec<OpenIntent>,
+) -> Result<Obligations> {
     let mut debits = Vec::new();
-    for entry in open_intents(conn)? {
+    for entry in open {
         if entry.scope.funding == SelectedFunding::Wallet && entry.scope.ledger == Some(ledger) {
-            debits.push((entry.id, entry.scope.debit));
+            debits.push(Debit {
+                id: DebitId::Intent(entry.id),
+                amount: entry.scope.debit,
+                before: entry.scope.debit_read,
+            });
         }
     }
     for row in diesel::sql_query(PENDING_SENDS)
         .bind::<Integer, _>(Status::MainPending as i32)
         .bind::<Text, _>(ledger.to_text())
-        .load::<SavedRequest>(conn)?
+        .load::<PendingSend>(conn)?
     {
         let saved: MainWithdrawal = serde_json::from_str(&row.request_json)?;
         ensure!(saved.owner == owner, MainWalletHold::Unverified(ledger));
         let debit = saved.debit()?;
-        debits.push((saved.id, debit));
+        debits.push(Debit {
+            id: DebitId::Intent(saved.id),
+            amount: debit,
+            before: row.scope_json.as_deref().map(serde_json::from_str).transpose()?,
+        });
     }
     for deposit in pending_deposits(conn, owner, ledger)? {
         let debit = deposit_debit(&deposit, ledger)?;
-        debits.push((deposit.request.id, debit));
+        debits.push(Debit {
+            id: DebitId::Deposit(deposit.request.id),
+            amount: debit,
+            before: deposit.debit_read,
+        });
     }
+    debits.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     Ok(Obligations {
         debits,
         reserved: reserved_proceeds(conn, ledger, Some(owner))?,
@@ -344,14 +360,10 @@ pub(in crate::persistance) fn obligations(
     })
 }
 
-pub(in crate::persistance) fn check(
-    conn: &mut SqliteConnection,
-    funds: &MainFunds,
-    owner: Principal,
-    ledger: Principal,
-    required: &Nat,
-) -> Result<()> {
-    funds.check(owner, ledger, &obligations(conn, owner, ledger)?, required)
+impl MainJournal for SqliteWalStore {
+    fn obligations(&self, owner: Principal, ledger: Principal) -> Result<Obligations> {
+        self.main_obligations(owner, ledger)
+    }
 }
 
 impl SqliteWalStore {
@@ -380,11 +392,7 @@ impl SqliteWalStore {
             .bind::<BigInt, _>(now)
             .execute(conn)?;
             if inserted == 1 {
-                adjust_openings(conn, ledger, |window| {
-                    if timestamp > window.started {
-                        window.opening += amount.clone();
-                    }
-                })?;
+                adjust_openings(conn, ledger, |window| window.top_up(timestamp, amount))?;
             }
             Ok::<_, anyhow::Error>(())
         })?;
@@ -410,10 +418,13 @@ impl SqliteWalStore {
 }
 
 /// Applies settled debits to pending return observations in the same commit that releases the claim.
-pub(in crate::persistance) fn spent(conn: &mut SqliteConnection, ledger: Principal, debit: &Nat) -> Result<()> {
-    adjust_openings(conn, ledger, |window| {
-        window.opening = crate::utils::nat_saturating_sub(&window.opening, debit);
-    })
+pub(in crate::persistance) fn spent(
+    conn: &mut SqliteConnection,
+    ledger: Principal,
+    id: DebitId,
+    debit: &Nat,
+) -> Result<()> {
+    adjust_openings(conn, ledger, |window| window.spent(&id, debit))
 }
 
 fn adjust_openings(
@@ -421,7 +432,7 @@ fn adjust_openings(
     ledger: Principal,
     change: impl Fn(&mut crate::accounting::Provisional),
 ) -> Result<()> {
-    for (id, mut window) in wallet_receipt_bound(conn, ledger)?.swaps {
+    for (id, mut window) in swap_openings(conn, ledger)? {
         if window.started == 0 {
             continue;
         }
@@ -439,7 +450,7 @@ impl SqliteWalStore {
         Ok(diesel::sql_query(
             "SELECT request_json FROM liquidation_intents WHERE liquidation_id = ?
             AND json_type(scope_json, '$.supply_ingress') = 'object' AND json_extract(scope_json,'$.proceeds') = 'Swap'
-            AND json_type(scope_json, '$.opening') IS NULL AND json_type(scope_json, '$.swap_started_at') IS NULL",
+            AND json_type(scope_json, '$.opening') IS NULL",
         )
         .bind::<Text, _>(id)
         .get_result::<SavedRequest>(&mut self.get_conn()?)

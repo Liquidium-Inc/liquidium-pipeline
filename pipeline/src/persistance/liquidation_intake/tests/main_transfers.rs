@@ -143,6 +143,7 @@ fn a_completed_send_during_a_balance_read_invalidates_only_that_ledger() {
                 owner,
                 ledger,
                 &store.main_obligations(owner, ledger).unwrap(),
+                Spend::Free,
                 &100u8.into()
             )
             .is_err()
@@ -152,6 +153,7 @@ fn a_completed_send_during_a_balance_read_invalidates_only_that_ledger() {
             owner,
             other,
             &store.main_obligations(owner, other).unwrap(),
+            Spend::Free,
             &100u8.into(),
         )
         .unwrap();

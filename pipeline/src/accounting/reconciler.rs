@@ -3,11 +3,12 @@ use candid::{Nat, Principal};
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 use serde::{Deserialize, Serialize};
 
+use super::wallet::{DebitId, Obligations};
 use crate::{
     liquidation::{
         funding_policy::SelectedFunding, liquidation_math::oracle_implied_output, share_position_adapter::ledger_of,
     },
-    persistance::{WalStore, main_transfers::Obligations},
+    persistance::WalStore,
     stages::executor::ExecutionReceipt,
     utils::{nat_saturating_sub, now_ts},
 };
@@ -18,6 +19,25 @@ pub(crate) struct Provisional {
     pub opening: Nat,
     pub expected: Option<Nat>,
     pub started: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reflected: Vec<DebitId>,
+}
+
+impl Provisional {
+    /// Adjusts a swap once the journal confirms a debit, leaving earlier observed drops intact.
+    pub(crate) fn spent(&mut self, id: &DebitId, amount: &Nat) {
+        if let Some(index) = self.reflected.iter().position(|saved| saved == id) {
+            self.reflected.swap_remove(index);
+        } else {
+            self.opening = nat_saturating_sub(&self.opening, amount);
+        }
+    }
+
+    pub(crate) fn top_up(&mut self, at: i64, amount: &Nat) {
+        if at > self.started {
+            self.opening += amount.clone();
+        }
+    }
 }
 
 /// Combines overlapping returns on the same ledger without assigning individual transfer blocks.
@@ -49,6 +69,14 @@ impl Incoming {
         };
         free - protected
     }
+}
+
+/// Uses the larger reported amount when collateral is paid as shares.
+pub(crate) fn confirmed_return(amounts: liquidium_pipeline_core::types::protocol_types::LiquidationAmounts) -> Nat {
+    amounts
+        .collateral_received_as_shares_native
+        .unwrap_or_default()
+        .max(amounts.collateral_received)
 }
 
 /// Estimates a same-token return until Lending provides the actual collateral amount.
@@ -107,11 +135,30 @@ pub struct SwapCheckpoint {
 }
 
 impl SwapCheckpoint {
+    /// Recognizes an exact drop across outstanding debits with no intervening journal settlement.
+    /// Keeps the claims themselves until their individual outcomes are confirmed.
+    fn reflected_debits(&self, observed: &Nat) -> Vec<DebitId> {
+        let journal = &self.journal;
+        let mut high = observed;
+        for debit in &journal.debits {
+            let Some(before) = &debit.before else { return Vec::new() };
+            if before.settled != journal.settled {
+                return Vec::new();
+            }
+            high = high.max(&before.balance);
+        }
+        if *high != observed.clone() + journal.claimed() {
+            return Vec::new();
+        }
+        journal.debits.iter().map(|debit| debit.id.clone()).collect()
+    }
+
     pub(crate) fn opening(&self, observed: &Nat, expected: Option<Nat>) -> Provisional {
         Provisional {
             opening: self.journal.incoming.before_debits(observed, &self.journal.reserved),
             expected,
             started: now_ts(),
+            reflected: self.reflected_debits(observed),
         }
     }
 }

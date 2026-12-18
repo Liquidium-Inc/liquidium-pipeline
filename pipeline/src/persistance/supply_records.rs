@@ -3,6 +3,7 @@ use super::{
     LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, main_transfers, sqlite::SqliteWalStore,
     supply_reservations,
 };
+use crate::accounting::wallet::{DebitId, Spend};
 use crate::liquidation::{
     share_position_adapter::ledger_of,
     supply_reservations::SupplyPositionKey,
@@ -268,6 +269,8 @@ impl SqliteWalStore {
                 anyhow::ensure!(!operation.active(), "cannot reopen a finished refill");
                 return Ok(());
             }
+            let mut stored = operation.clone();
+            stored.debit_read = saved.debit_read.clone();
             if let Some(ledger) = main_deposit_ledger(operation)
                 && main_deposit_ledger(&saved).is_none()
             {
@@ -275,17 +278,21 @@ impl SqliteWalStore {
                     .main_funds
                     .as_ref()
                     .ok_or(main_transfers::MainWalletHold::Unverified(ledger))?;
-                if let Some(refill) = &operation.resupply {
-                    let required = operation
-                        .resupply_wallet_debit
-                        .as_ref()
-                        .ok_or(main_transfers::MainWalletHold::Unverified(ledger))?;
-                    let current = main_transfers::obligations(conn, operation.owner, ledger)?;
-                    funds.check_refill(operation.owner, ledger, &current, &refill.proceeds.received, required)?;
-                } else {
-                    let required = main_transfers::deposit_debit(operation, ledger)?;
-                    main_transfers::check(conn, funds, operation.owner, ledger, &required)?;
-                }
+                let (spend, required) = match &operation.resupply {
+                    Some(refill) => {
+                        let amount = operation
+                            .resupply_wallet_debit
+                            .clone()
+                            .ok_or(main_transfers::MainWalletHold::Unverified(ledger))?;
+                        (Spend::Refill(&refill.proceeds.received), amount)
+                    }
+                    None => {
+                        stored.debit_read = Some(funds.debit_read());
+                        (Spend::Free, main_transfers::deposit_debit(operation, ledger)?)
+                    }
+                };
+                let current = main_transfers::obligations(conn, operation.owner, ledger)?;
+                funds.check(operation.owner, ledger, &current, spend, &required)?;
             }
             if saved.resupply.is_none()
                 && let Some(ledger) = main_deposit_ledger(&saved)
@@ -294,10 +301,14 @@ impl SqliteWalStore {
                     SupplyPhase::Crediting { .. } | SupplyPhase::Completed { .. }
                 )
             {
-                main_transfers::spent(conn, ledger, &main_transfers::deposit_debit(&saved, ledger)?)?;
+                main_transfers::spent(
+                    conn,
+                    ledger,
+                    DebitId::Deposit(saved.request.id.clone()),
+                    &main_transfers::deposit_debit(&saved, ledger)?,
+                )?;
             }
             supply_reservations::reserve_withdrawal(conn, &saved, operation, before)?;
-            let mut stored = operation.clone();
             stored.transfer_ingress = saved.transfer_ingress.or(operation.transfer_ingress);
             diesel::sql_query("UPDATE supply_operations SET active = ?, state_json = ? WHERE operation_id = ?")
                 .bind::<Integer, _>(i32::from(operation.active()))

@@ -194,35 +194,62 @@ pub(super) fn wallet_receipt_pending(conn: &mut SqliteConnection, ledger: Princi
     Ok(wallet_receipt_bound(conn, ledger)?.pending())
 }
 
-#[derive(QueryableByName)]
-struct PendingReceipt {
-    #[diesel(sql_type = Text)]
-    request_json: String,
-    #[diesel(sql_type = Text)]
-    intent_id: String,
-    #[diesel(sql_type = Nullable<Text>)]
-    opening: Option<String>,
-    #[diesel(sql_type = Nullable<Text>)]
-    receipt_json: Option<String>,
-    #[diesel(sql_type = Text)]
-    proceeds: String,
+/// Reads only swap snapshots so confirming a debit never depends on decoding another receipt.
+pub(super) fn swap_openings(conn: &mut SqliteConnection, ledger: Principal) -> Result<Vec<(String, Provisional)>> {
+    #[derive(QueryableByName)]
+    struct SavedOpening {
+        #[diesel(sql_type = Text)]
+        intent_id: String,
+        #[diesel(sql_type = Text)]
+        opening: String,
+    }
+
+    let rows = diesel::sql_query(
+        "SELECT intent.intent_id, json_extract(intent.scope_json, '$.opening') AS opening
+         FROM liquidation_intents AS intent
+         LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
+         WHERE intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?
+           AND CASE WHEN json_valid(intent.scope_json) THEN
+             json_extract(intent.scope_json, '$.ledger') = ?
+             AND json_type(intent.scope_json, '$.opening') = 'object' END
+         ORDER BY intent.intent_id",
+    )
+    .bind::<Integer, _>(super::LiquidationIntentStatus::Accepted as i32)
+    .bind::<Integer, _>(ResultStatus::Succeeded as i32)
+    .bind::<Integer, _>(ResultStatus::FailedPermanent as i32)
+    .bind::<Text, _>(ledger.to_text())
+    .load::<SavedOpening>(conn)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let opening = serde_json::from_str(&row.opening).unwrap_or_else(|error| {
+                tracing::warn!(intent_id = %row.intent_id, %error, "Cannot verify the swap opening");
+                Provisional::default()
+            });
+            (row.intent_id, opening)
+        })
+        .collect())
 }
 
-/// Reads only this ledger's active returns. A planned swap cannot deliver until the first venue call.
+/// Reads direct returns separately from swaps that have reached their first venue call.
 pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principal) -> Result<Incoming> {
+    #[derive(QueryableByName)]
+    struct PendingReceipt {
+        #[diesel(sql_type = Text)]
+        request_json: String,
+        #[diesel(sql_type = Nullable<Text>)]
+        amounts: Option<String>,
+    }
     let rows = diesel::sql_query(
-        "SELECT intent.intent_id, intent.request_json, intent.receipt_json, json_extract(intent.scope_json, '$.proceeds') AS proceeds,
-                json_extract(intent.scope_json, '$.opening') AS opening
+        "SELECT intent.request_json, CASE WHEN json_valid(intent.receipt_json)
+             THEN json_extract(intent.receipt_json, '$.liquidation_result.amounts') END AS amounts
          FROM liquidation_intents AS intent
          LEFT JOIN liquidation_results AS result ON result.liq_id = intent.liquidation_id
          WHERE CASE WHEN json_valid(intent.scope_json) THEN
            json_extract(intent.scope_json, '$.ledger') = ?
            AND json_type(intent.scope_json, '$.supply_ingress') = 'object'
-           AND (json_extract(intent.scope_json, '$.proceeds') = 'Collateral'
-             OR json_type(intent.scope_json, '$.opening') = 'object'
-             OR json_type(intent.scope_json, '$.swap_started_at') = 'integer') END
-         AND (intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?))
-         ORDER BY intent.intent_id",
+           AND json_extract(intent.scope_json, '$.proceeds') = 'Collateral' END
+         AND (intent.status IN (?, ?) OR (intent.status = ? AND result.status IS NOT ? AND result.status IS NOT ?))",
     )
     .bind::<Text, _>(ledger.to_text())
     .bind::<Integer, _>(super::LiquidationIntentStatus::Submitting as i32)
@@ -231,34 +258,17 @@ pub(super) fn wallet_receipt_bound(conn: &mut SqliteConnection, ledger: Principa
     .bind::<Integer, _>(ResultStatus::Succeeded as i32)
     .bind::<Integer, _>(ResultStatus::FailedPermanent as i32)
     .load::<PendingReceipt>(conn)?;
-    let mut incoming = Incoming::default();
+    let mut collateral = Nat::default();
     for row in rows {
-        if let Some(opening) = row.opening {
-            incoming.swaps.push((row.intent_id, serde_json::from_str(&opening)?));
-            continue;
-        }
-        let receipt = row
-            .receipt_json
-            .as_deref()
-            .map(serde_json::from_str::<crate::stages::executor::ExecutionReceipt>)
-            .transpose()?;
-        if row.proceeds == "Collateral"
-            && let Some(result) = receipt.and_then(|r| r.liquidation_result)
-        {
-            let amounts = result.amounts;
-            incoming.collateral += amounts
-                .collateral_received_as_shares_native
-                .unwrap_or_default()
-                .max(amounts.collateral_received);
-        } else if row.proceeds == "Collateral" {
-            let request = serde_json::from_str(&row.request_json)?;
-            incoming.collateral += crate::accounting::direct_return(&request);
-        } else {
-            // Holds only this ledger when an older in-flight operation lacks its opening observation.
-            incoming.swaps.push((row.intent_id, Provisional::default()));
-        }
+        collateral += match row.amounts {
+            Some(amounts) => crate::accounting::confirmed_return(serde_json::from_str(&amounts)?),
+            None => crate::accounting::direct_return(&serde_json::from_str(&row.request_json)?),
+        };
     }
-    Ok(incoming)
+    Ok(Incoming {
+        collateral,
+        swaps: swap_openings(conn, ledger)?,
+    })
 }
 
 pub(super) fn reserved_proceeds(

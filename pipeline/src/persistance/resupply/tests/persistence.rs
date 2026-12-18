@@ -4,6 +4,7 @@ use liquidium_pipeline_core::outbound::{MockOutboundSender, PreparedSend, SendOu
 use tempfile::NamedTempFile;
 
 use crate::{
+    accounting::wallet::{MainFunds, Spend},
     finalizers::finalizer::FinalizerResult,
     liquidation::{
         funding_policy::SelectedFunding, resupply_proceeds::confirmed_debt_proceeds, share_position_adapter::ledger_of,
@@ -12,7 +13,10 @@ use crate::{
     persistance::{
         LiqMetaWrapper, LiqResultRecord, LiquidationIntentStore, ResultStatus, WalProfitSnapshot, WalStore,
         liquidation_intake::tests::receipt,
-        main_transfers::{MainWalletHold, MainWithdrawal, MainWithdrawalResolution, tests::send},
+        main_transfers::{
+            MainWalletHold, MainWithdrawal, MainWithdrawalResolution,
+            tests::{send, withdrawal},
+        },
     },
     utils::now_ts,
 };
@@ -87,26 +91,139 @@ async fn prepared_resupply(store: &SqliteWalStore) -> (DebtProceeds, SupplyOpera
     (proceeds, operation, prepared)
 }
 
-#[tokio::test]
-async fn overlapping_swaps_preserve_free_funds_after_a_refill_and_restart() {
-    use crate::{accounting::wallet::MainFunds, persistance::LiquidationIntentStatus};
+fn pending_swap(db: &SqliteWalStore, id: &str, ledger: Principal) {
+    use crate::persistance::LiquidationIntentStatus;
     use diesel::{
         RunQueryDsl,
         sql_types::{Text, Integer},
     };
+    let scope = serde_json::json!({"supply_ingress": {}, "proceeds": "Swap", "ledger": ledger});
+    diesel::sql_query(
+        "INSERT INTO liquidation_intents
+         (intent_id, liquidation_id, request_json, scope_json, status, created_at, updated_at)
+         VALUES (?, ?, '{}', ?, ?, 1, 1)",
+    )
+    .bind::<Text, _>(id)
+    .bind::<Text, _>(id)
+    .bind::<Text, _>(scope.to_string())
+    .bind::<Integer, _>(LiquidationIntentStatus::Accepted as i32)
+    .execute(&mut db.get_conn().unwrap())
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_delayed_debit_changes_the_opening_only_if_it_was_not_already_visible() {
+    for observed in [70u64, 100] {
+        let file = NamedTempFile::new().unwrap();
+        let db = store(&file);
+        let owner = Principal::from_slice(&[1]);
+        let ledger = Principal::from_slice(&[2]);
+        let funds = |db: &SqliteWalStore, raw: u64| MainFunds::preview(db, owner, ledger, raw.into()).unwrap();
+        let mut op = withdrawal("early", owner, ledger);
+        op.prepared = Some(send(ledger, 29));
+        db.prepare_main_withdrawal(&op, &funds(&db, 100)).unwrap();
+        pending_swap(&db, "42", ledger);
+        let checkpoint = db.swap_checkpoint("42", owner, ledger).await.unwrap().unwrap();
+        db.save_swap_opening("42", checkpoint, observed.into(), None)
+            .await
+            .unwrap();
+        assert_eq!(funds(&db, observed).available(), observed - 30);
+        drop(db);
+        let db = store(&file);
+        let mut later = withdrawal("later", owner, ledger);
+        later.prepared = Some(send(ledger, 9));
+        db.prepare_main_withdrawal(&later, &funds(&db, observed)).unwrap();
+        db.finish_main_attempt("later", true).unwrap();
+        db.finish_main_attempt("early", true).unwrap();
+        assert_eq!(funds(&db, 60).available(), 60u8);
+        assert_eq!(funds(&db, 90).available(), 60u8);
+    }
+}
+
+#[tokio::test]
+async fn a_deposit_and_wallet_repayment_with_the_same_id_and_amount_have_distinct_claims() {
+    use crate::liquidation::supply_service::{SupplyAction, SupplyRequest, SupplyWallet};
+    let file = NamedTempFile::new().unwrap();
+    let db = store(&file);
+    let paid = receipt(91);
+    let ledger = ledger_of(&paid.request.debt_asset).unwrap();
+    let agent = ic_agent::Agent::builder()
+        .with_url("http://127.0.0.1:4943")
+        .build()
+        .unwrap();
+    let signed = agent
+        .update(&Principal::from_slice(&[42]), "liquidate_with_slippage")
+        .sign()
+        .unwrap();
+    let owner = signed.sender;
+    let funds = |raw: u64| MainFunds::preview(&db, owner, ledger, raw.into()).unwrap();
+    db.admit_wallet("same", &paid.request, &signed, &10_000u64.into(), &funds(500_000))
+        .unwrap();
+    pending_swap(&db, "42", ledger);
+    let before = db.swap_checkpoint("42", owner, ledger).await.unwrap().unwrap();
+    db.save_swap_opening("42", before, 390_000u64.into(), None)
+        .await
+        .unwrap();
+    let request = SupplyRequest {
+        id: "same".into(),
+        pool: Principal::from_slice(&[11]),
+        amount: "all".into(),
+        action: SupplyAction::Deposit {
+            source: SupplyWallet::Main,
+        },
+    };
+    let mut op = db
+        .insert_supply_operation(request, owner, Principal::anonymous(), "test".into())
+        .unwrap();
+    op.token = Some(paid.request.debt_asset.clone());
+    op.phase = SupplyPhase::Funding {
+        prepared: send(ledger, 109_999),
+        profile: owner,
+        source_account: owner.into(),
+    };
+    op.main_funds = Some(funds(390_000));
+    db.save_supply_operation(&op).unwrap();
+    assert_eq!(funds(390_000).available(), 170_000u64);
+    op.phase = SupplyPhase::Crediting {
+        profile: owner,
+        transfer: "501".into(),
+        subaccount: vec![0; 32],
+    };
+    db.save_supply_operation(&op).unwrap();
+    db.mark_accepted("same", "91", &paid).await.unwrap();
+    assert_eq!(funds(380_000).available(), 280_000u64);
+}
+
+#[tokio::test]
+async fn a_broken_collateral_receipt_cannot_roll_back_a_confirmed_wallet_repayment() {
+    let file = NamedTempFile::new().unwrap();
+    let db = store(&file);
+    let paid = receipt(91);
+    let ledger = ledger_of(&paid.request.debt_asset).unwrap();
+    db.create_submitting("wallet", &paid.request).await.unwrap();
+    pending_swap(&db, "42", ledger);
+    db.get_conn()
+        .unwrap()
+        .batch_execute(
+            "UPDATE liquidation_intents SET scope_json = json_set(scope_json, '$.proceeds', 'Collateral'),
+         receipt_json = 'broken' WHERE intent_id = '42'",
+        )
+        .unwrap();
+    db.mark_accepted("wallet", "91", &paid).await.unwrap();
+    assert!(db.get_result("91").await.unwrap().is_some());
+    assert!(db.pending_debts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn overlapping_swaps_preserve_free_funds_after_a_refill_and_restart() {
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
     let proceeds = ready(&db, 100_000).await;
     let owner = proceeds.owner;
     let ledger = ledger_of(&proceeds.token).unwrap();
-    use crate::persistance::main_transfers::tests::withdrawal;
     let funds = |db: &SqliteWalStore, raw: u64| MainFunds::preview(db, owner, ledger, raw.into()).unwrap();
     for id in ["41", "42"] {
-        let scope = serde_json::json!({"supply_ingress": {}, "proceeds":"Swap", "ledger":ledger});
-        diesel::sql_query("INSERT INTO liquidation_intents(intent_id, liquidation_id, request_json, scope_json, status, created_at, updated_at) VALUES (?, ?, '{}', ?, ?, 1, 1)")
-            .bind::<Text,_>(id).bind::<Text,_>(id).bind::<Text,_>(scope.to_string())
-            .bind::<Integer,_>(LiquidationIntentStatus::Accepted as i32)
-            .execute(&mut db.get_conn().unwrap()).unwrap();
+        pending_swap(&db, id, ledger);
         let checkpoint = db.swap_checkpoint(id, owner, ledger).await.unwrap().unwrap();
         db.save_swap_opening(id, checkpoint, 100_000u64.into(), Some(100_000u64.into()))
             .await
@@ -157,7 +274,13 @@ async fn overlapping_swaps_preserve_free_funds_after_a_refill_and_restart() {
     assert_eq!(funds(&db, 155_000).available(), 75_000u64);
     assert!(
         stale
-            .check(owner, ledger, &db.main_obligations(owner, ledger).unwrap(), &1u8.into())
+            .check(
+                owner,
+                ledger,
+                &db.main_obligations(owner, ledger).unwrap(),
+                Spend::Free,
+                &1u8.into()
+            )
             .is_err()
     );
 }
@@ -568,5 +691,9 @@ async fn a_refill_invalidates_a_balance_read_started_before_its_debit() {
     };
     store.save_supply_operation(&operation).unwrap();
     let after = store.main_obligations(proceeds.owner, ledger).unwrap();
-    assert!(before.check(proceeds.owner, ledger, &after, &1u8.into()).is_err());
+    assert!(
+        before
+            .check(proceeds.owner, ledger, &after, Spend::Free, &1u8.into())
+            .is_err()
+    );
 }

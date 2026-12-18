@@ -9,6 +9,7 @@ use diesel::{
 use ic_agent::agent::signed::SignedUpdate;
 
 use crate::{
+    accounting::wallet::{DebitId, DebitRead, Spend},
     executors::executor::ExecutorRequest,
     liquidation::{
         funding_policy::SelectedFunding,
@@ -203,6 +204,8 @@ pub(super) struct IntentScope {
     pub debt_pool: Principal,
     pub ledger: Option<Principal>,
     pub debit: candid::Nat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debit_read: Option<DebitRead>,
     pub collateral_pool: Principal,
     pub receiver: Option<Principal>,
     pub proceeds: MainProceeds,
@@ -244,6 +247,7 @@ impl IntentScope {
             receiver: liquidation.collateral_share_receiver,
             proceeds,
             supply_claim: None,
+            debit_read: None,
         }
     }
 
@@ -285,6 +289,7 @@ impl IntentScope {
             receiver: liquidation.collateral_share_receiver,
             proceeds: MainProceeds::None,
             supply_claim: None,
+            debit_read: None,
         })
     }
 }
@@ -361,6 +366,7 @@ enum Submission<'a> {
     Wallet {
         update: &'a SignedUpdate,
         fee: &'a candid::Nat,
+        before: DebitRead,
     },
     Supply {
         update: &'a SignedUpdate,
@@ -391,7 +397,8 @@ fn insert_submitting(
         supply_before: None,
     };
     match proof {
-        Submission::Wallet { update, fee } => {
+        Submission::Wallet { update, fee, before } => {
+            evidence.scope.debit_read = Some(before);
             evidence.scope.debit = request.liquidation.debt_amount.clone() + fee.clone();
             evidence.wallet_ingress = Some(update);
         }
@@ -452,9 +459,19 @@ impl SqliteWalStore {
         let ledger = ledger_of(&request.debt_asset).map_err(anyhow::Error::msg)?;
         let required = request.liquidation.debt_amount.clone() + fee.clone();
         self.get_conn()?.immediate_transaction(|conn| {
-            check_intent_conflicts(conn, request, None)?;
-            main_transfers::check(conn, funds, update.sender, ledger, &required)?;
-            insert_submitting(conn, id, request, Submission::Wallet { update, fee })
+            let open = check_intent_conflicts(conn, request, None)?;
+            let current = main_transfers::obligations_with_open(conn, update.sender, ledger, open)?;
+            funds.check(update.sender, ledger, &current, Spend::Free, &required)?;
+            insert_submitting(
+                conn,
+                id,
+                request,
+                Submission::Wallet {
+                    update,
+                    fee,
+                    before: funds.debit_read(),
+                },
+            )
         })
     }
 
@@ -655,7 +672,7 @@ impl LiquidationIntentStore for SqliteWalStore {
                 .bind::<Text, _>(intent_id)
                 .get_result::<OpenRow>(conn)?;
                 let scope = IntentScope::decode(saved.scope_json.as_deref(), &saved.request_json)?;
-                main_transfers::spent(conn, ledger, &scope.debit)?;
+                main_transfers::spent(conn, ledger, DebitId::Intent(intent_id.into()), &scope.debit)?;
             }
             supply_reservations::validate_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
             diesel::sql_query(

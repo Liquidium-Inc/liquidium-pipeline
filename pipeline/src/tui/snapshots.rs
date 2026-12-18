@@ -78,8 +78,8 @@ pub(super) async fn fetch_balances_snapshot(
                         .map_or_else(|| "unknown".into(), |amount| amount.to_string());
                     details.push_str(&format!(" · expected {expected} by {id} · verify top-ups"));
                 }
-                for (id, amount) in journal.debits {
-                    details.push_str(&format!(" · claimed {amount} by {id}"));
+                for debit in journal.debits {
+                    details.push_str(&format!(" · claimed {} by {}", debit.amount, debit.id.id()));
                 }
                 Some(details)
             }),

@@ -715,10 +715,23 @@ async fn a_failed_collateral_delivery_only_guards_main_once_the_swap_can_start()
     assert!(!incoming().pending());
     assert!(store.main_approval_allowed(ledger).await.unwrap());
     store.update_status("42", ResultStatus::Enqueued, false).await.unwrap();
-    store.update_status("42", ResultStatus::InFlight, false).await.unwrap();
+    let mut agent = MockPipelineAgent::new();
+    agent.expect_call_update::<Nat>().once().return_once(|_, method, _| {
+        assert_eq!(method, "icrc1_balance_of");
+        Ok(100u8.into())
+    });
+    crate::accounting::protect_swap(store, &agent, "42", &receipt)
+        .await
+        .unwrap();
     let started = incoming();
     assert!(started.pending());
+    assert_eq!(started.swaps[0].1.opening, 100u8);
+    store.update_status("42", ResultStatus::InFlight, false).await.unwrap();
+    assert_eq!(incoming(), started);
     store.update_status("42", ResultStatus::Enqueued, false).await.unwrap();
+    crate::accounting::protect_swap(store, &agent, "42", &receipt)
+        .await
+        .unwrap();
     assert_eq!(incoming(), started);
     store.update_status("42", ResultStatus::Succeeded, false).await.unwrap();
     assert!(!incoming().pending());
