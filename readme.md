@@ -7,6 +7,7 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 
 - [Features](#features)
 - [At a Glance](#at-a-glance)
+- [Bot architecture](#bot-architecture)
 - [Supply-Funded Liquidation Implementation](#supply-funded-liquidation-implementation)
 - [Quick Install](#quick-install)
 - [Configuration](#configuration)
@@ -42,6 +43,39 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 
 ---
 
+## Bot architecture
+
+The liquidation loop discovers borrowers, prices collateral and sizes each offer against a single funding source. The executor reserves the offer before sending it. Repayment can finish while collateral delivery, trading and replenishment are still in progress.
+
+```mermaid
+flowchart LR
+    L[Live balances and positions] --> A[Accounting]
+    J[(SQLite journal)] --> A
+    A --> S[Strategy and manual operations]
+    S --> C[Validate and reserve]
+    C --> J
+    C --> E[Send signed request]
+    E --> J
+    J --> W[Independent recovery and settlement workers]
+    W --> J
+```
+
+| Responsibility | Entry point | Decision |
+|---|---|---|
+| Discovery and pricing | [Liquidation loop](pipeline/src/commands/liquidation_loop.rs) and [strategy](pipeline/src/stages/simple_strategy.rs) | Choose the largest feasible offer, breaking ties in configured order. |
+| Accounting | [Funding policy](pipeline/src/liquidation/funding_policy.rs) and [journal](pipeline/src/persistance/liquidation_intake.rs) | Calculate capacity per Main account and ledger or per profile and pool. Recheck competing claims at admission. |
+| Execution | [Executor](pipeline/src/stages/executor) | Protect the borrower and debt pool across both funding modes. Save the exact request and claim before submission. |
+| Recovery | [Execution worker](pipeline/src/commands/execution_worker.rs) | Check uncertain requests independently of the next discovery cycle. Keep their claims until evidence settles them. |
+| Settlement | [Share watcher](pipeline/src/stages/share_withdraw) and [finalizer](pipeline/src/stages/finalize.rs) | Track collateral, swaps and refills separately from accepted repayments. |
+
+### How to read available funds
+
+At startup and on each cycle, live reads supply the balances for the resources being used. The journal supplies outstanding obligations. A cycle refresh never clears an open claim. For example, 100 live shares with 30 reserved leave 70 available for another borrower. If the balance drops to 70 while the outcome is still uncertain, only 40 are available until the debit is confirmed.
+
+A quote can become stale. Before sending, the bot checks the relevant journal state again inside a short SQLite transaction. A competing claim can reduce the offer or require a fresh read. Network calls happen outside the transaction. An unavailable source can be skipped while other funding sources continue.
+
+The journal records the bot's own actions. An external withdrawal and an incoming credit can offset each other between two balance reads. A balance change alone cannot identify a liquidation, prove a swap completed or authorize replaying an uncertain withdrawal. Keep the original request IDs and settlement evidence for recovery.
+
 ## Supply-Funded Liquidation Implementation
 
 The diagram follows a liquidation from funding selection through settlement and supply replenishment.
@@ -49,11 +83,8 @@ The diagram follows a liquidation from funding selection through settlement and 
 ```mermaid
 flowchart TD
     A[Discover liquidation candidate] --> B[Build native-unit quote]
-    B --> C[Try configured funding order]
-    C --> D{Full target covered?}
-    D -->|Yes| E[Select first eligible source]
-    D -->|Neither source| F[Try partial sizing in preference order]
-    F --> E
+    B --> C[Compare available wallet and supply funds]
+    C --> E[Select largest feasible offer from one source]
     E --> G{Funding source}
     G -->|Wallet| H[Existing authorization and funding flow]
     G -->|Supply| I[Check linked profile, no debt and supplied balance]
@@ -154,7 +185,7 @@ Common share-payout park cases:
 | Position empty, row still expects tokens | Lending profile position and withdraw history | `--absent` if empty (proceeds to swap with arrived amount), or `--release` to re-check. |
 | Credited profile mismatch | Lending position and liquidation result | Reconcile position and transfers before releasing. |
 
-A parked share row with an open withdraw blocks new withdraws from that same pool until resolved.
+An uncertain share debit keeps its reservation. An accepted withdrawal has already burned shares, so a late token payout alone does not reserve them again. Use `--landed <payout_block>` for a proven transfer or `--close-payout <reason>` to close an accepted payout without claiming a token credit. A combined payout must account for its entire fee and all contributing withdrawals.
 
 **Interrupted liquidation calls** carry an intent UUID in the `liquidation-call-unanswered` alert. Use that ID to inspect the request. The `liquidator reconcile` command needs a liquidation row, which may not exist yet.
 
