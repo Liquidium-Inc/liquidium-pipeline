@@ -581,3 +581,56 @@ async fn waiting_rows_do_not_starve_the_next_page_or_hide_an_unbounded_withdrawa
     watcher.tick().await.unwrap();
     assert!(fixture.holding("1000").await.open.is_none());
 }
+
+#[tokio::test]
+async fn dust_stays_supplied_and_stale_recovery_cannot_reopen_it() {
+    let mut row = held_record("7", 100, 1, true);
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    meta.share_holding.as_mut().unwrap().earmarked_shares = Some(90u8.into());
+    encode_meta(&mut row, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![row.clone()]).await;
+    let key = crate::liquidation::supply_reservations::SupplyPositionKey {
+        profile: liquidator(),
+        pool: pool(),
+    };
+    assert_eq!(fixture.wal.position_checkpoint(key).unwrap().held, 90u8);
+    fixture.tick(liquid_pool(100, 100)).await;
+    let (closed, meta) = fixture.row("7").await;
+    assert_eq!(closed.status, ResultStatus::Succeeded);
+    assert!(meta.share_holding.unwrap().released_at.is_some());
+    assert_eq!(fixture.wal.position_checkpoint(key).unwrap().held, 0u8);
+    assert!(fixture.wal.save_holding(&row, &row, None).await.is_err());
+    fixture.tick(MockSharePositions::new()).await;
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn a_duplicate_signed_attempt_rolls_back_the_holding_update() {
+    use crate::persistance::HoldingAttempt;
+
+    let row = held_record("7", SEIZED, 1, true);
+    let fixture = Fixture::with_rows(vec![row.clone()]).await;
+    let attempt = HoldingAttempt {
+        id: ic_agent::RequestId::new(&[5; 32]),
+        profile: liquidator(),
+        pool: pool(),
+        destination: trader(),
+        expiry: 1_000,
+    };
+    fixture
+        .wal
+        .track_withdrawal(
+            attempt.id,
+            attempt.profile,
+            attempt.pool,
+            attempt.destination,
+            attempt.expiry,
+        )
+        .unwrap();
+    let mut next = row.clone();
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    meta.share_holding.as_mut().unwrap().withdrawal_ingress = Some(attempt.id);
+    encode_meta(&mut next, &meta).unwrap();
+    assert!(fixture.wal.save_holding(&row, &next, Some(attempt)).await.is_err());
+    assert_eq!(fixture.row("7").await.0.meta_json, row.meta_json);
+}

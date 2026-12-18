@@ -100,6 +100,7 @@ pub(super) fn record_attempt(
 
 impl SqliteWalStore {
     /// Saves the signed call window before a withdrawal can run.
+    #[cfg(test)]
     pub(crate) fn track_withdrawal(
         &self,
         id: ic_agent::RequestId,

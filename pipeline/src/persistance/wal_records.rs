@@ -175,6 +175,15 @@ pub struct LiqResultRecord {
     pub meta_json: String,
 }
 
+/// Identifies a signed watcher request saved with its share claim.
+pub struct HoldingAttempt {
+    pub id: ic_agent::RequestId,
+    pub profile: candid::Principal,
+    pub pool: candid::Principal,
+    pub destination: candid::Principal,
+    pub expiry: u64,
+}
+
 #[allow(dead_code)]
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
@@ -184,6 +193,16 @@ pub trait WalStore: Send + Sync {
     /// Returns pools with an unbounded withdrawal on any page of held or parked rows.
     async fn guarded_share_pools(&self) -> Result<std::collections::HashSet<candid::Principal>> {
         anyhow::bail!("share withdrawal guards are unavailable in this store")
+    }
+
+    /// Saves the new holding only while the original row is still current.
+    async fn save_holding(
+        &self,
+        _prior: &LiqResultRecord,
+        _next: &LiqResultRecord,
+        _attempt: Option<HoldingAttempt>,
+    ) -> Result<()> {
+        anyhow::bail!("conditional holding updates are unavailable in this store")
     }
 
     async fn upsert_result(&self, row: LiqResultRecord) -> Result<()>;

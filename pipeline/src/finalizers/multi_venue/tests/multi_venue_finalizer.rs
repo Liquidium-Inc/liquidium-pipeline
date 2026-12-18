@@ -172,6 +172,20 @@ impl WalStore for TestWal {
         Ok(false)
     }
 
+    async fn save_holding(
+        &self,
+        prior: &LiqResultRecord,
+        next: &LiqResultRecord,
+        attempt: Option<crate::persistance::HoldingAttempt>,
+    ) -> anyhow::Result<()> {
+        assert!(attempt.is_none());
+        let mut saved = self.row.lock().expect("WAL lock");
+        let row = saved.as_mut().expect("WAL row");
+        anyhow::ensure!(row.id == prior.id && row.status == prior.status && row.meta_json == prior.meta_json);
+        *row = next.clone();
+        Ok(())
+    }
+
     async fn upsert_result(&self, row: LiqResultRecord) -> anyhow::Result<()> {
         *self.row.lock().expect("WAL lock") = Some(row);
         Ok(())
@@ -2891,7 +2905,7 @@ mod share_row_reconcile {
             assert!(holding.open.is_none());
             assert_eq!(holding.unresolved_payouts.len(), 1);
             if retire {
-                assert_eq!(status(&wal), ResultStatus::Unresumable);
+                assert_eq!(status(&wal), ResultStatus::FailedPermanent);
                 assert_eq!(holding.remaining(), 0u8);
                 assert_eq!(holding.written_off, rest);
             } else {

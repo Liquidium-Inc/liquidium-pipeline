@@ -5,11 +5,18 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// Hands the row to the finalizer with the amount that arrived as its collateral.
     pub(super) async fn release(&self, entry: &mut HeldRow) -> Result<(), String> {
         if entry.holding.arrived == 0u8 {
+            let rest = entry.holding.remaining();
+            if entry.holding.open.is_some() || rest > Self::min_withdraw(entry) {
+                return self.park(entry, "withdraw", "no confirmed payout".into()).await;
+            }
             let note = format!(
-                "no tokens were withdrawn: the held amount {} is below the least withdraw",
-                Self::shown(entry, &entry.holding.seized)
+                "retained {} as supplied capital, no tokens to swap",
+                Self::shown(entry, &rest)
             );
-            return self.park(entry, "withdraw", note).await;
+            entry.holding.written_off += rest;
+            entry.holding.last_note = Some(note);
+            entry.holding.released_at = Some(now_ts());
+            return self.persist_holding(entry, ResultStatus::Succeeded, None, None).await;
         }
         let now = now_ts();
         entry.holding.released_at = Some(now);
@@ -19,15 +26,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             // The swap spends the amount that arrived, not the seized amount.
             liquidation.amounts.collateral_received = entry.holding.arrived.clone();
         }
-        entry.wrapper.share_holding = Some(entry.holding.clone());
-        entry.row.status = ResultStatus::Enqueued;
-        entry.row.last_error = None;
-        entry.row.updated_at = now;
-        encode_meta(&mut entry.row, &entry.wrapper)?;
-        self.wal
-            .upsert_result(entry.row.clone())
-            .await
-            .map_err(|error| error.to_string())?;
+        self.persist_holding(entry, ResultStatus::Enqueued, None, None).await?;
         info!(
             event = "share_holding_released",
             liq_id = %entry.row.id,
@@ -48,27 +47,36 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     }
 
     pub(super) async fn save(&self, entry: &mut HeldRow) -> Result<(), String> {
-        entry.wrapper.share_holding = Some(entry.holding.clone());
-        entry.row.updated_at = now_ts();
-        encode_meta(&mut entry.row, &entry.wrapper)?;
-        self.wal
-            .upsert_result(entry.row.clone())
+        self.persist_holding(entry, ResultStatus::HeldAsShares, None, None)
             .await
-            .map_err(|error| format!("failed to save share state for {}: {error}", entry.row.id))
+    }
+
+    pub(super) async fn persist_holding(
+        &self,
+        entry: &mut HeldRow,
+        status: ResultStatus,
+        error: Option<String>,
+        attempt: Option<crate::persistance::HoldingAttempt>,
+    ) -> Result<(), String> {
+        entry.wrapper.share_holding = Some(entry.holding.clone());
+        let mut next = entry.row.clone();
+        next.status = status;
+        next.last_error = error;
+        next.updated_at = now_ts();
+        encode_meta(&mut next, &entry.wrapper)?;
+        self.wal
+            .save_holding(&entry.row, &next, attempt)
+            .await
+            .map_err(|error| error.to_string())?;
+        entry.row = next;
+        Ok(())
     }
 
     /// Stops automatic work on the row and tells an operator why.
     pub(super) async fn park(&self, entry: &mut HeldRow, step: &str, note: String) -> Result<(), String> {
         entry.holding.last_note = Some(note.clone());
-        entry.wrapper.share_holding = Some(entry.holding.clone());
-        entry.row.status = ResultStatus::OperatorRequired;
-        entry.row.last_error = Some(note.clone());
-        entry.row.updated_at = now_ts();
-        encode_meta(&mut entry.row, &entry.wrapper)?;
-        self.wal
-            .upsert_result(entry.row.clone())
-            .await
-            .map_err(|error| error.to_string())?;
+        self.persist_holding(entry, ResultStatus::OperatorRequired, Some(note.clone()), None)
+            .await?;
         warn!(liq_id = %entry.row.id, "[shares] 🛑 operator required: {note}");
         self.watchdog
             .notify(WatchdogEvent::OperatorRequired {

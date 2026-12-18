@@ -240,6 +240,51 @@ impl WalStore for SqliteWalStore {
         Ok(rows.into_iter().map(Self::from_row).collect())
     }
 
+    async fn save_holding(
+        &self,
+        prior: &LiqResultRecord,
+        next: &LiqResultRecord,
+        attempt: Option<crate::persistance::HoldingAttempt>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        anyhow::ensure!(
+            prior.id == next.id
+                && matches!(
+                    prior.status,
+                    ResultStatus::HeldAsShares | ResultStatus::OperatorRequired
+                ),
+            "invalid holding transition"
+        );
+        self.get_conn()?.immediate_transaction(|conn| {
+            let current = tbl::table
+                .find(&prior.id)
+                .filter(tbl::status.eq(prior.status as i32))
+                .filter(tbl::meta_json.eq(&prior.meta_json));
+            let changed = diesel::update(current)
+                .set((
+                    tbl::status.eq(next.status as i32),
+                    tbl::attempt.eq(next.attempt),
+                    tbl::error_count.eq(next.error_count),
+                    tbl::last_error.eq(&next.last_error),
+                    tbl::updated_at.eq(next.updated_at),
+                    tbl::meta_json.eq(&next.meta_json),
+                ))
+                .execute(conn)?;
+            anyhow::ensure!(changed == 1, "holding changed during recovery");
+            if let Some(attempt) = attempt {
+                crate::persistance::supply_records::record_attempt(
+                    conn,
+                    attempt.id,
+                    attempt.profile,
+                    attempt.pool,
+                    attempt.destination,
+                    attempt.expiry,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     async fn upsert_result(&self, row: LiqResultRecord) -> Result<()> {
         self.ensure_writable()?;
         let mut conn = self.get_conn()?;

@@ -169,22 +169,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 amount,
                 after_index,
                 at,
-            }) => {
-                let Some(_guard) = Self::try_lock_pool(pool).await else {
-                    return Ok(());
-                };
-                let current = self
-                    .wal
-                    .get_result(&entry.row.id)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if current
-                    .is_none_or(|row| row.meta_json != entry.row.meta_json || row.status != ResultStatus::HeldAsShares)
-                {
-                    return Ok(());
-                }
-                self.check_payout(entry, outflow_id, amount, after_index, at).await
-            }
+            }) => self.check_payout(entry, outflow_id, amount, after_index, at).await,
             Some(OpenWithdraw::Submitting {
                 amount,
                 expiry_timestamp,

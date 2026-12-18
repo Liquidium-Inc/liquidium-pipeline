@@ -19,7 +19,7 @@ use liquidium_pipeline_core::{
 };
 
 impl SupplyOperations {
-    pub(super) fn sign_withdrawal(
+    pub(crate) fn sign_withdrawal(
         &self,
         profile: Principal,
         pool: Principal,
@@ -36,22 +36,6 @@ impl SupplyOperations {
             .with_arg(args)
             .sign()
             .map_err(|error| error.to_string())
-    }
-
-    /// Records a watcher attempt before the holding enters its submitting phase.
-    pub(crate) fn sign_holding_withdrawal(
-        &self,
-        profile: Principal,
-        pool: Principal,
-        amount: Nat,
-        destination: Principal,
-        expiry: u64,
-    ) -> Result<SignedUpdate, String> {
-        let update = self.sign_withdrawal(profile, pool, amount, destination, expiry)?;
-        self.wal
-            .track_withdrawal(update.request_id, profile, pool, destination, expiry)
-            .map_err(|error| error.to_string())?;
-        Ok(update)
     }
 
     pub(crate) async fn send_withdrawal(&self, update: &SignedUpdate) -> Result<WithdrawAccepted, WithdrawFailure> {

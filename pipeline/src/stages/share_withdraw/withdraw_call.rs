@@ -110,7 +110,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             .payouts
             .as_ref()
             .map(|service| {
-                service.sign_holding_withdrawal(
+                service.sign_withdrawal(
                     entry.holding.profile,
                     entry.holding.pool,
                     amount.clone(),
@@ -127,7 +127,15 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             after_index,
             at,
         });
-        self.save(entry).await?;
+        let attempt = update.as_ref().map(|signed| crate::persistance::HoldingAttempt {
+            id: signed.request_id,
+            profile: entry.holding.profile,
+            pool: entry.holding.pool,
+            destination,
+            expiry: expiry_timestamp,
+        });
+        self.persist_holding(entry, ResultStatus::HeldAsShares, None, attempt)
+            .await?;
         Ok(SavedIntent {
             update,
             amount,

@@ -94,6 +94,7 @@ impl OperatorConsole for OperatorDesk {
                 ..
             }) = holding.open
         {
+            drop(_pool_guard);
             let service = self.supply.as_ref().ok_or("supply operations unavailable")?;
             let block = receipt.parse::<u64>().map_err(|_| "expected a ledger block")?;
             let query = crate::liquidation::withdrawal_payout::PayoutQuery::for_withdrawal(
@@ -234,6 +235,7 @@ impl MultiVenueFinalizer {
         if row.status != ResultStatus::OperatorRequired {
             return Err(format!("row {} is {:?}, not parked", row.id, row.status));
         }
+        let prior = row.clone();
         let released_to = match wrapper.share_holding.as_mut() {
             Some(holding) if matches!(request.action, ReconcileAction::ClosePayout(_)) => {
                 let ReconcileAction::ClosePayout(reason) = &request.action else {
@@ -261,7 +263,8 @@ impl MultiVenueFinalizer {
                 let fee = wrapper.receipt.request.collateral_asset.fee();
                 if holding.arrived == 0u8 && rest <= crate::stages::share_withdraw_watcher::withdrawal_threshold(fee) {
                     holding.written_off += rest;
-                    row.status = ResultStatus::Unresumable;
+                    holding.released_at = Some(crate::utils::now_ts());
+                    row.status = ResultStatus::FailedPermanent;
                 } else {
                     holding.next_try_at = 0;
                     row.status = ResultStatus::HeldAsShares;
@@ -296,7 +299,11 @@ impl MultiVenueFinalizer {
             None => return Err(format!("row {} has no open question; use --release", row.id)),
         };
         row.last_error = None;
-        self.persist_wrapper(wal, row, wrapper).await?;
+        row.updated_at = crate::utils::now_ts();
+        crate::wal::encode_meta(row, wrapper)?;
+        wal.save_holding(&prior, row, None)
+            .await
+            .map_err(|error| error.to_string())?;
         info!(liquidation_id = %row.id, action = ?request.action, "Operator released a parked share row");
         Ok(Some(format!("{report}released row {} to {released_to}\n", row.id)))
     }
