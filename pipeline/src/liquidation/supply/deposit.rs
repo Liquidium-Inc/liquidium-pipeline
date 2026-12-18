@@ -68,29 +68,51 @@ pub(crate) async fn send_deposit_funding(
     Ok(())
 }
 
-/// Returns the transfer amount after fitting the net supply credit to the pool cap.
-pub(super) fn resupply_transfer_amount(
-    received: &Nat,
-    spendable: &Nat,
-    fee: &Nat,
-    lending_index: &Nat,
-    total_supply: &Nat,
-    supply_cap: Option<&Nat>,
-) -> Option<Nat> {
-    use crate::utils::nat_saturating_sub;
+/// Uses the current cap for both preparation and the final check before the first send.
+pub(super) struct RefillCapacity {
+    index: Nat,
+    room: Option<Nat>,
+}
 
-    let index = if lending_index == &0u8 {
-        Nat::from(RAY)
-    } else {
-        lending_index.clone()
-    };
-    let net = nat_saturating_sub(received.min(spendable), &(fee.clone() + fee.clone()));
-    let net = match supply_cap {
-        Some(cap) => net.min(nat_saturating_sub(cap, &total_supply.ray_mul(&index))),
-        None => net,
-    };
-    let shares = net.clone() * RAY / index.clone();
-    (shares * index / RAY != 0u8).then(|| net + fee.clone())
+impl RefillCapacity {
+    fn from_pool(pool: &Pool) -> Option<Self> {
+        Self::new(
+            pool.frozen,
+            &pool.lending_index,
+            &pool.total_supply_at_last_sync,
+            pool.supply_cap.as_ref(),
+        )
+    }
+
+    pub(super) fn new(frozen: bool, index: &Nat, supply: &Nat, cap: Option<&Nat>) -> Option<Self> {
+        if frozen {
+            return None;
+        }
+        let index = if index == &0u8 { Nat::from(RAY) } else { index.clone() };
+        let room = cap.map(|cap| crate::utils::nat_saturating_sub(cap, &supply.ray_mul(&index)));
+        if room.as_ref().is_some_and(|room| room == &0u8) {
+            return None;
+        }
+        Some(Self { index, room })
+    }
+
+    /// Leaves one percent of remaining room for interest between preparation and pool credit.
+    pub(super) fn transfer(&self, spendable: &Nat, fee: &Nat) -> Option<Nat> {
+        let mut net = crate::utils::nat_saturating_sub(spendable, &(fee.clone() * 2u8));
+        if let Some(room) = &self.room {
+            net = net.min(room.clone() * 99u8 / 100u8);
+        }
+        self.fits(&net).then(|| net + fee.clone())
+    }
+
+    /// Checks the exact net credit against live room without subtracting the buffer twice.
+    pub(super) fn fits(&self, net: &Nat) -> bool {
+        if self.room.as_ref().is_some_and(|room| net > room) {
+            return false;
+        }
+        let shares = net.clone() * RAY / self.index.clone();
+        shares * self.index.clone() / RAY != 0u8
+    }
 }
 
 impl SupplyOperations {
@@ -143,17 +165,9 @@ impl SupplyOperations {
         let available = crate::utils::nat_saturating_sub(&spendable, &fee);
         let amount = if let Some(resupply) = &operation.resupply {
             let pool_state = self.refill_pool(pool).await?;
-            if pool_state.frozen {
-                return Err(PreparationError::Frozen);
-            }
-            let Some(amount) = resupply_transfer_amount(
-                &resupply.proceeds.received,
-                &spendable,
-                &fee,
-                &pool_state.lending_index,
-                &pool_state.total_supply_at_last_sync,
-                pool_state.supply_cap.as_ref(),
-            ) else {
+            let Some(amount) = RefillCapacity::from_pool(&pool_state)
+                .and_then(|capacity| capacity.transfer((&spendable).min(&resupply.proceeds.received), &fee))
+            else {
                 operation.phase = SupplyPhase::Rejected {
                     reason: "waiting for spendable funds and room under the pool cap".into(),
                 };
@@ -252,18 +266,8 @@ impl SupplyOperations {
             let state = self.refill_pool(pool).await?;
             let fee = operation.token.as_ref().ok_or("missing refill token")?.fee();
             let debit = &batch.proceeds.received;
-            let allowed = resupply_transfer_amount(
-                debit,
-                debit,
-                &fee,
-                &state.lending_index,
-                &state.total_supply_at_last_sync,
-                state.supply_cap.as_ref(),
-            );
-            if state.frozen {
-                return Self::finish_preparation(operation, Err(PreparationError::Frozen));
-            }
-            if !allowed.is_some_and(|amount| amount + fee == *debit) {
+            let net = crate::utils::nat_saturating_sub(debit, &(fee * 2u8));
+            if !RefillCapacity::from_pool(&state).is_some_and(|capacity| capacity.fits(&net)) {
                 operation.phase = SupplyPhase::Rejected {
                     reason: "pool capacity changed before sending, will prepare a new refill".into(),
                 };

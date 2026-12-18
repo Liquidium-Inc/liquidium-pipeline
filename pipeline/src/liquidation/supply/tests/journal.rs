@@ -566,45 +566,34 @@ fn history_includes_a_tracked_operation_that_finishes_outside_the_recent_window(
 }
 
 #[test]
-fn refill_limits_the_transfer_to_cap_room_after_both_fees() {
-    use crate::liquidation::supply_service::deposit::resupply_transfer_amount;
+fn a_capped_refill_can_still_send_after_interest_accrues() {
+    use crate::liquidation::supply_service::deposit::RefillCapacity;
     use liquidium_pipeline_core::ray_math::RAY;
 
-    let received = Nat::from(120u8);
+    let capacity = |supply: u32| RefillCapacity::new(false, &RAY.into(), &supply.into(), Some(&1000u32.into()));
     let fee = Nat::from(5u8);
-    let index = Nat::from(RAY);
-    let supply = Nat::from(910u32);
-    let capped = resupply_transfer_amount(&received, &received, &fee, &index, &supply, Some(&1000u32.into()));
-    assert_eq!(capped, Some(95u8.into()));
-    let uncapped = resupply_transfer_amount(&received, &received, &fee, &index, &supply, None);
-    assert_eq!(uncapped, Some(115u8.into()));
-    assert_eq!(
-        resupply_transfer_amount(&received, &40u8.into(), &fee, &index, &supply, None),
-        Some(35u8.into())
-    );
-    assert_eq!(
-        resupply_transfer_amount(&received, &10u8.into(), &fee, &index, &supply, None),
-        None
-    );
-    assert_eq!(
-        resupply_transfer_amount(&received, &200u8.into(), &fee, &index, &supply, None),
-        uncapped
-    );
-    assert_eq!(
-        resupply_transfer_amount(&received, &received, &fee, &index, &supply, Some(&supply)),
-        None
-    );
-    assert_eq!(
-        resupply_transfer_amount(
-            &received,
-            &received,
-            &fee,
-            &Nat::from(RAY * 2),
-            &455u32.into(),
-            Some(&911u32.into())
-        ),
-        None
-    );
+    let transfer = capacity(900).unwrap().transfer(&120u8.into(), &fee).unwrap();
+    assert_eq!(transfer, 104u8);
+    let net = transfer - fee;
+    assert!(capacity(901).unwrap().fits(&net));
+    assert!(!capacity(902).unwrap().fits(&net));
+    assert!(capacity(1000).is_none());
+    assert!(capacity(1001).is_none());
+    assert!(RefillCapacity::new(true, &RAY.into(), &0u8.into(), None).is_none());
+}
+
+#[test]
+fn a_refill_must_cover_both_fees_and_mint_shares() {
+    use crate::liquidation::supply_service::deposit::RefillCapacity;
+    use liquidium_pipeline_core::ray_math::RAY;
+
+    let fee = Nat::from(5u8);
+    let room = RefillCapacity::new(false, &0u8.into(), &0u8.into(), None).unwrap();
+    assert_eq!(room.transfer(&40u8.into(), &fee), Some(35u8.into()));
+    assert_eq!(room.transfer(&10u8.into(), &fee), None);
+    let high_index = RefillCapacity::new(false, &(RAY * 2).into(), &0u8.into(), None).unwrap();
+    assert_eq!(high_index.transfer(&11u8.into(), &fee), None);
+    assert_eq!(high_index.transfer(&12u8.into(), &fee), Some(7u8.into()));
 }
 
 #[test]
