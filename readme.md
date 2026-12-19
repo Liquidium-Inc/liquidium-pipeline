@@ -356,6 +356,48 @@ cargo build --release
 cargo test --workspace --locked
 ```
 
+### Liquidation stress tests
+
+The [cross-chain replay](scripts/cross_chain/README.md) runs saved normal, burst
+and disrupted market scenarios through the signed executor. It includes optional
+2,000- and 10,000-request runs with deterministic simulated failures.
+
+Run the local suite with a temporary SQLite journal and simulated Lending and ledger calls.
+It exercises wallet and supply funding with both token and share payouts. It uses a test
+signer, a fixed lending index and synthetic balances. No live funds or swap venues are involved.
+
+```bash
+cargo test --locked -p liquidium-pipeline --lib liquidation_stress
+```
+
+The default suite includes 200 mixed requests, simultaneous claims on the last available
+funds, duplicate borrowers, circular share credits, manual transfers, delayed payouts and
+recovery after cancellation. A separate strategy case plans and executes all four routes.
+
+CI runs the default suite on pull requests targeting `main` and on pushes to `main`.
+Only pull requests targeting `main` run the parallel job that checks a backlog of 2,000
+deferred holdings and runs 2,000 mixed requests with seed 117, 500 per route.
+The 10,000-request test is available to run locally on demand.
+The 100,000-request soak runs only on demand. In GitHub Actions, select **Liquidation soak**
+and choose **Run workflow**. To replay a previous run, enter the seed from its log.
+
+Run the larger workloads individually. Set `LIQ_STRESS_SEED` to replay the same requests,
+reply order and simulated failures. The local default is 117.
+
+```bash
+RUST_LOG=liquidium_pipeline=error LIQ_STRESS_SEED=117 cargo test --locked -p liquidium-pipeline --lib liquidation_stress::volume::stress_2k -- --ignored --nocapture
+RUST_LOG=liquidium_pipeline=error LIQ_STRESS_SEED=117 cargo test --locked -p liquidium-pipeline --lib liquidation_stress::volume::stress_10k -- --ignored --nocapture
+RUST_LOG=liquidium_pipeline=error cargo test --locked --release -p liquidium-pipeline --lib liquidation_stress::volume::soak_100k -- --ignored --nocapture
+cargo test --locked -p liquidium-pipeline --lib liquidation_stress::workers::two_thousand -- --ignored
+```
+
+The 2,000- and 10,000-request tests hold 100 signed calls in flight per batch.
+The 100,000-request soak holds 250. Each pair of batches starts with a fresh journal. The second batch borrows
+against pools that received collateral in the first. After each batch the test reopens the
+journal, recovers lost replies and compares spendable balances with an independent tally.
+The report includes repayment totals, refusals, recoveries and local batch timings.
+The watcher test puts a ready withdrawal behind 2,000 deferred holdings in one journal.
+
 ### Logging & Plain-Logs Build
 
 Use `RUST_LOG=debug` for verbose output. For Grafana/Loki stacks (no ASCII tables, spinners, or banners), build with `--features plain-logs`:

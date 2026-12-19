@@ -1,0 +1,28 @@
+name: Liquidation soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Numeric seed to replay a previous run (defaults to the run ID)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Run 100,000 mixed liquidation requests
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      RUST_LOG: liquidium_pipeline=error
+      LIQ_STRESS_SEED: ${{ inputs.seed || github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run and report the replay seed
+        run: |
+          echo "LIQ_STRESS_SEED=$LIQ_STRESS_SEED"
+          cargo test --locked --release -p liquidium-pipeline --lib liquidation_stress::volume::soak_100k -- --ignored --nocapture
