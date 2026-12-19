@@ -100,6 +100,49 @@ fn payout_claim(op: &mut SupplyOperation, block: u64, memo: &[u8]) {
 }
 
 #[test]
+fn a_trader_deposit_missing_its_ledger_only_holds_the_source_wallet() {
+    use crate::accounting::wallet::{Wallet, WalletJournal};
+    let (file, wal) = journal();
+    let mut op = save_new(
+        &wal,
+        SupplyRequest {
+            action: SupplyAction::Deposit {
+                source: SupplyWallet::Trader,
+            },
+            ..request()
+        },
+    );
+    op.phase = funding();
+    assert!(op.token.is_none());
+    assert!(wal.save_supply_operation(&op).is_err());
+    let mut conn = diesel::SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
+    diesel::sql_query("UPDATE supply_operations SET state_json = ? WHERE operation_id = ?")
+        .bind::<Text, _>(serde_json::to_string(&op).unwrap())
+        .bind::<Text, _>(&op.request.id)
+        .execute(&mut conn)
+        .unwrap();
+    let ledger = Principal::from_slice(&[11]);
+    assert!(wal.obligations(Wallet::Trader(pool()), ledger).is_err());
+    op.park("missing ledger");
+    wal.save_supply_operation(&op).unwrap();
+    op.token = Some(ChainToken::Icp {
+        ledger,
+        symbol: "ICP".into(),
+        decimals: 8,
+        fee: 10u8.into(),
+    });
+    assert!(wal.save_supply_operation(&op).is_err());
+    assert!(wal.obligations(Wallet::Trader(pool()), ledger).is_err());
+    for wallet in [
+        Wallet::Main(op.owner),
+        Wallet::Resupply(pool()),
+        Wallet::Trader(op.owner),
+    ] {
+        assert!(wal.obligations(wallet, ledger).unwrap().debits.is_empty());
+    }
+}
+
+#[test]
 fn a_legacy_funding_operation_resumes_as_a_replay() {
     let mut saved = serde_json::to_value(operation(funding())).unwrap();
     saved.as_object_mut().unwrap().remove("funding_attempt");

@@ -320,7 +320,9 @@ impl SqliteWalStore {
                 return Ok(());
             }
             let mut stored = operation.clone();
-            if deposit_wallet(operation).is_some() && deposit_wallet(&saved).is_none() {
+            if let Some(wallet) = deposit_wallet(operation)
+                && (deposit_wallet(&saved) != Some(wallet) || deposit_ledger(&saved) != deposit_ledger(operation))
+            {
                 check_deposit(conn, operation)?;
             }
             supply_reservations::reserve_withdrawal(conn, &saved, operation, before)?;
@@ -343,7 +345,8 @@ impl SqliteWalStore {
 
 /// Checks the signed wallet and fee-inclusive charge inside the admission transaction.
 pub(super) fn check_deposit(conn: &mut SqliteConnection, operation: &SupplyOperation) -> Result<Nat> {
-    let (wallet, ledger) = deposit_wallet(operation).ok_or_else(|| anyhow::anyhow!("missing deposit wallet"))?;
+    let wallet = deposit_wallet(operation).ok_or_else(|| anyhow::anyhow!("missing deposit wallet"))?;
+    let ledger = deposit_ledger(operation).ok_or_else(|| anyhow::anyhow!("missing deposit ledger"))?;
     let funds = operation
         .wallet_funds
         .as_ref()
@@ -355,7 +358,7 @@ pub(super) fn check_deposit(conn: &mut SqliteConnection, operation: &SupplyOpera
 }
 
 /// Returns the source of a prepared transfer until the ledger confirms or rejects it.
-fn deposit_wallet(operation: &SupplyOperation) -> Option<(Wallet, Principal)> {
+fn deposit_wallet(operation: &SupplyOperation) -> Option<Wallet> {
     let SupplyPhase::Funding { source_account, .. } = operation.effective_phase() else {
         return None;
     };
@@ -371,7 +374,11 @@ fn deposit_wallet(operation: &SupplyOperation) -> Option<(Wallet, Principal)> {
         } => Wallet::Trader(source_account.owner),
         _ => return None,
     };
-    Some((wallet, ledger_of(operation.token.as_ref()?).ok()?))
+    Some(wallet)
+}
+
+fn deposit_ledger(operation: &SupplyOperation) -> Option<Principal> {
+    ledger_of(operation.token.as_ref()?).ok()
 }
 
 pub(super) fn pending_deposits(
@@ -410,18 +417,10 @@ pub(super) fn pending_deposits(
                 return Err(error.into());
             }
         };
-        if let SupplyPhase::Funding { .. } = op.effective_phase()
-            && matches!(
-                op.request.action,
-                SupplyAction::Deposit {
-                    source: SupplyWallet::Main | SupplyWallet::Resupply | SupplyWallet::Trader
-                }
-            )
+        if deposit_wallet(&op) == Some(wallet)
+            && deposit_ledger(&op).ok_or(main_transfers::WalletHold::Unverified(ledger))? == ledger
         {
-            let route = deposit_wallet(&op).ok_or(main_transfers::WalletHold::Unverified(ledger))?;
-            if route == (wallet, ledger) {
-                pending.push(op);
-            }
+            pending.push(op);
         }
     }
     Ok(pending)
