@@ -1,5 +1,8 @@
 use candid::{CandidType, Decode, Encode, Nat, Principal};
-use ic_agent::Agent;
+use ic_agent::{
+    Agent, AgentError, RequestId,
+    agent::{CallResponse, RequestStatusResponse, signed::SignedUpdate},
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -42,6 +45,48 @@ pub trait PipelineAgent: Send + Sync {
     ) -> Result<R, String>;
 
     async fn call_update_raw(&self, canister: &Principal, method: &str, arg: Vec<u8>) -> Result<Vec<u8>, String>;
+
+    /// Reads the certified status of an existing ingress request.
+    async fn read_ingress_status(
+        &self,
+        canister: Principal,
+        request_id: &RequestId,
+    ) -> Result<RequestStatusResponse, AgentError> {
+        self.timed_ingress_status(canister, request_id)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    /// Returns the request status and the subnet time certified in the same response.
+    async fn timed_ingress_status(
+        &self,
+        canister: Principal,
+        request_id: &RequestId,
+    ) -> Result<(RequestStatusResponse, Nat), AgentError> {
+        let (status, certificate) = self.agent().request_status_raw(request_id, canister).await?;
+        let mut time = ic_agent::lookup_value(&certificate, ["time".as_bytes()])?;
+        let nanos = Nat::decode(&mut time).map_err(|error| AgentError::MessageError(error.to_string()))?;
+        Ok((status, nanos))
+    }
+
+    /// Sends the saved envelope and, if needed, polls its original ingress request for a reply.
+    async fn call_signed_update(&self, update: &SignedUpdate) -> Result<Vec<u8>, String> {
+        let agent = self.agent();
+        let canister = update.effective_canister_id;
+        match agent
+            .update_signed(canister, update.signed_update.clone())
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            CallResponse::Response(reply) => Ok(reply),
+            CallResponse::Poll(id) if id == update.request_id => agent
+                .wait(&id, canister)
+                .await
+                .map(|(reply, _)| reply)
+                .map_err(|error| error.to_string()),
+            CallResponse::Poll(_) => Err("replica returned a different ingress request ID".into()),
+        }
+    }
 
     /// Returns the reply bytes of an update call, or the reason for no reply.
     /// An implementation that cannot tell the reason returns `Ambiguous`.

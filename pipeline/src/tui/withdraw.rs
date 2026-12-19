@@ -285,10 +285,7 @@ async fn execute_withdraw(
         .ok_or_else(|| format!("unknown asset: {}", asset))?;
     let to = destination_account(&ctx, &token, destination, &manual_destination)?;
     let amount = withdraw_amount(&ctx, source, &asset, &token, &amount, &to).await?;
-    source
-        .transfers(&ctx)
-        .transfer_by_asset_id(&asset, to, amount.value)
-        .await
+    crate::commands::withdrawal::send_withdrawal(&ctx, source, &asset, to, amount).await
 }
 
 #[cfg(test)]

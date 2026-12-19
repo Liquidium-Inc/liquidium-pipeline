@@ -1,5 +1,69 @@
 use super::*;
 
+#[tokio::test]
+async fn wallet_refresh_rejects_stale_collateral_but_accepts_pending_change() {
+    use crate::liquidation::lending_queries::{LiquidationRefreshError, refresh_liquidation_receipt};
+
+    let owner = Principal::anonymous();
+    let token = ChainToken::Icp {
+        ledger: p("ryjl3-tyaaa-aaaaa-aaaba-cai"),
+        symbol: "ICP".into(),
+        decimals: 8,
+        fee: Nat::from(10_000u64),
+    };
+    let mut current = make_liquidation_result(7);
+    current.change_tx.status = TransferStatus::Pending;
+    current.collateral_tx.status = TransferStatus::Success;
+    current.collateral_tx.tx_id = Some("block-7".into());
+    current.amounts.debt_repaid = 100u64.into();
+    let mut receipt = ExecutionReceipt {
+        request: make_request(owner, token),
+        liquidation_result: Some(current.clone()),
+        status: ExecutionStatus::Success,
+        change_received: false,
+    };
+    let mut settled = current.clone();
+    settled.change_tx.status = TransferStatus::Success;
+    let mut stale = settled.clone();
+    stale.collateral_tx.status = TransferStatus::Pending;
+    let mut wrong = settled.clone();
+    wrong.amounts.debt_repaid = 99u64.into();
+    let mut missing_block = settled.clone();
+    missing_block.collateral_tx.tx_id = None;
+    let mut wrong_amount = settled.clone();
+    wrong_amount.amounts.collateral_received = 101u64.into();
+    let mut failed = settled.clone();
+    failed.status = LiquidationStatus::FailedLiquidation("refused".into());
+    let mut wrong_timestamp = settled.clone();
+    wrong_timestamp.timestamp += 1;
+    for fresh in [
+        stale,
+        wrong,
+        missing_block,
+        wrong_amount,
+        failed,
+        wrong_timestamp,
+        settled.clone(),
+        current.clone(),
+    ] {
+        let valid = fresh == settled;
+        let mut agent = MockPipelineAgent::new();
+        agent
+            .expect_call_query::<Result<LiquidationResult, ProtocolError>>()
+            .once()
+            .return_once(move |_, _, _| Ok(Ok(fresh)));
+        let saved = receipt.liquidation_result.clone();
+        let result = refresh_liquidation_receipt(&agent, &owner, &mut receipt).await;
+        if valid {
+            assert!(result.unwrap());
+            assert!(receipt.change_received);
+        } else {
+            assert!(matches!(result, Err(LiquidationRefreshError::InconsistentResult(7))));
+            assert_eq!(receipt.liquidation_result, saved);
+        }
+    }
+}
+
 /// The finalizer reads the pool again while the change is pending.
 /// For a share payout, the swap must still use the amount that the withdraw paid.
 #[test]

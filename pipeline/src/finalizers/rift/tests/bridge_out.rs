@@ -25,6 +25,7 @@ async fn an_order_near_its_deadline_is_dropped_before_any_funding() {
 #[tokio::test]
 async fn an_unsettled_funding_transfer_settles_before_the_deadline_drops_the_order() {
     let mut sender = MockOutboundSender::new();
+    sender.expect_open_window_secs().return_const(3600i64);
     sender.expect_settle().times(1).returning(|_| SendOutcome::Landed {
         receipt: "block-9".into(),
     });
@@ -32,12 +33,7 @@ async fn an_unsettled_funding_transfer_settles_before_the_deadline_drops_the_ord
     let mut state = state_at(RiftStep::BridgeOut);
     state.order.as_mut().unwrap().deposit_deadline = deadline_in(30 * 60);
     state.funding = Some(crate::outbound::driver::OutboundRecord {
-        prepared: liquidium_pipeline_core::outbound::PreparedSend {
-            sender: "icp".into(),
-            identity: "funding-1".into(),
-            payload: "{}".into(),
-            replay_safe: false,
-        },
+        prepared: funding_send(false),
         phase: crate::outbound::driver::OutboundPhase::Submitted { at: now_ts() },
         decision: None,
     });
