@@ -1352,10 +1352,17 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
     for mut receipt in [receipt(), held_receipt(None)] {
         receipt.request.liquidation.collateral_share_receiver =
             receipt.liquidation_result.as_ref().unwrap().collateral_share_receiver;
-        let wal = Arc::new(BatchWal::new([receipt.clone()]));
-        wal.update_row(7, |row| {
-            let mut wrapper = decode_receipt_wrapper(row).unwrap().unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let wal = Arc::new(crate::persistance::sqlite::SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+        let mut row = row_for_receipt(receipt.clone());
+        let mut agent = MockPipelineAgent::new();
+        {
+            let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
             if let Some(profile) = receipt.request.liquidation.collateral_share_receiver {
+                agent.expect_call_update::<Nat>().once().returning(|_, method, _| {
+                    assert_eq!(method, "icrc1_balance_of");
+                    Ok(TOTAL_PAY.into())
+                });
                 let mut holding = crate::persistance::ShareHolding::new(
                     profile,
                     receipt.request.liquidation.collateral_pool_id,
@@ -1372,8 +1379,9 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
             row.error_count = MAX_FINALIZER_ERRORS;
             row.updated_at = crate::utils::now_ts();
             row.last_error = Some("Kraken unavailable".to_string());
-            encode_meta(row, &wrapper).unwrap();
-        });
+            encode_meta(&mut row, &wrapper).unwrap();
+        }
+        wal.upsert_result(row).await.unwrap();
         let mexc = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
         let destination = recovery_account();
         let expected_destination = ic_ledger_types::AccountIdentifier::new(
@@ -1390,7 +1398,10 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
                 assert_eq!(token.symbol(), "ICP");
                 assert_eq!(account, &ChainAccount::IcpLedger(expected_destination.clone()));
                 assert_eq!(amount, Nat::from(TOTAL_PAY - 10_000));
-                let wrapper = decode_receipt_wrapper(&observed_wal.row(7)).unwrap().unwrap();
+                let row = futures::executor::block_on(observed_wal.get_result("7"))
+                    .unwrap()
+                    .unwrap();
+                let wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
                 let FinalizerMetaPayload::RecoverySweep(state) = wrapper.meta_v2.unwrap().payload else {
                     panic!("the recovery transfer must be committed before submission");
                 };
@@ -1403,11 +1414,12 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
             wal.clone(),
             finalizer,
             Arc::new(SimpleProfitCalculator),
-            Arc::new(MockPipelineAgent::new()),
+            Arc::new(agent),
             Principal::anonymous(),
             5,
             120,
-        );
+        )
+        .with_trader(Principal::anonymous());
 
         let outcomes = stage.process(&()).await.expect("automatic recovery");
         assert_eq!(outcomes.len(), 1);
@@ -1415,7 +1427,10 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
         let note = outcomes[0].note().unwrap();
         assert!(note.contains("two hours") && note.contains("Kraken unavailable"));
         assert!(note.contains("timeout-recovery-block"));
-        assert_eq!(wal.status(7), ResultStatus::Succeeded);
+        assert_eq!(
+            wal.get_result("7").await.unwrap().unwrap().status,
+            ResultStatus::Succeeded
+        );
         assert_eq!(mexc.previews(), 0, "no more route searches at the deadline");
         assert_eq!(mexc.calls(), 0);
         assert!(stage.process(&()).await.unwrap().is_empty());

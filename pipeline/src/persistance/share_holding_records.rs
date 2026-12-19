@@ -190,6 +190,19 @@ impl ShareHolding {
         nat_saturating_sub(&self.seized, &gone)
     }
 
+    /// Budgets the net accepted slices before any confirmation of delivery.
+    pub(crate) fn net_withdrawals(&self) -> Nat {
+        self.withdrawals
+            .iter()
+            .filter(|slice| {
+                !self
+                    .unresolved_payouts
+                    .iter()
+                    .any(|closed| closed.outflow_id == slice.outflow_id)
+            })
+            .fold(Nat::default(), |sum, slice| sum + slice.net())
+    }
+
     /// Returns the supply interest: the amount that the withdraws took above the seized amount.
     pub fn interest(&self) -> Nat {
         nat_saturating_sub(&self.withdrawn, &self.seized)

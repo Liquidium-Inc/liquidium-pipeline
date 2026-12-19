@@ -2,9 +2,14 @@
 use super::*;
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
-    /// Hands the row to the finalizer with the amount that arrived as its collateral.
+    /// Hands the finalizer a budget after all material slices have been debited.
     pub(super) async fn release(&self, entry: &mut HeldRow) -> Result<(), String> {
-        if entry.holding.arrived == 0u8 {
+        let budget = if entry.wrapper.receipt.request.swap_args.is_some() && !entry.holding.withdrawals.is_empty() {
+            entry.holding.net_withdrawals()
+        } else {
+            entry.holding.arrived.clone()
+        };
+        if budget == 0u8 {
             let rest = entry.holding.remaining();
             if entry.holding.open.is_some() || rest > Self::min_withdraw(entry) {
                 return self.park(entry, "withdraw", "no confirmed payout".into()).await;
@@ -23,20 +28,20 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             };
             return self.persist_holding(entry, status, None, None).await;
         }
+        entry.holding.written_off += entry.holding.remaining();
         let now = now_ts();
         entry.holding.released_at = Some(now);
         entry.holding.open = None;
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
         if let Some(liquidation) = entry.wrapper.receipt.liquidation_result.as_mut() {
-            // The swap spends the amount that arrived, not the seized amount.
-            liquidation.amounts.collateral_received = entry.holding.arrived.clone();
+            liquidation.amounts.collateral_received = budget.clone();
         }
         self.persist_holding(entry, ResultStatus::Enqueued, None, None).await?;
         info!(
             event = "share_holding_released",
             liq_id = %entry.row.id,
             seized = %ChainTokenAmount::from_raw(token.clone(), entry.holding.seized.clone()).formatted(),
-            arrived = %ChainTokenAmount::from_raw(token.clone(), entry.holding.arrived.clone()).formatted(),
+            budget = %ChainTokenAmount::from_raw(token.clone(), budget).formatted(),
             interest = %ChainTokenAmount::from_raw(token, entry.holding.interest()).formatted(),
             held_secs = entry.holding.held_secs(now),
             "[shares] ✅ tokens withdrawn; row enqueued for finalization"

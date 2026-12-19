@@ -21,13 +21,13 @@ pub(in crate::persistance) fn claims(conn: &mut SqliteConnection, ledger: Princi
     // Skips queued share budgets until admission creates their first debit.
     let rows = tbl::table
         .filter(
-            diesel::dsl::sql::<diesel::sql_types::Bool>("status = ")
+            diesel::dsl::sql::<diesel::sql_types::Bool>("(status = ")
                 .bind::<diesel::sql_types::Integer, _>(ResultStatus::InFlight as i32)
                 .sql(
                     " OR CASE WHEN json_valid(meta_json) THEN
             json_extract(meta_json, '$.share_holding') IS NULL OR json_extract(meta_json, '$.meta_v2') IS NOT NULL
             OR json_extract(meta_json, '$.venue_execution') IS NOT NULL OR json_array_length(meta_json, '$.meta') > 0
-            ELSE TRUE END",
+            ELSE TRUE END)",
                 ),
         )
         .filter(
@@ -36,6 +36,8 @@ pub(in crate::persistance) fn claims(conn: &mut SqliteConnection, ledger: Princi
                     ResultStatus::InFlight,
                     ResultStatus::FailedRetryable,
                     ResultStatus::Enqueued,
+                    ResultStatus::WaitingCollateral,
+                    ResultStatus::WaitingProfit,
                     ResultStatus::OperatorRequired,
                     ResultStatus::Unresumable,
                 ]
@@ -93,7 +95,12 @@ impl TraderJournal for SqliteWalStore {
             matches!(row.status, ResultStatus::Enqueued | ResultStatus::FailedRetryable)
                 && crate::wal::liq_id_from_receipt(&meta.receipt).map_err(anyhow::Error::msg)? == row.id
                 && !committed(&meta)
-                && meta.share_holding.is_some()
+                && meta
+                    .share_holding
+                    .as_ref()
+                    .is_some_and(|holding| holding.withdrawals.iter().all(|slice| {
+                        slice.destination == trader && slice.ledger == ledger && slice.pool == holding.pool
+                    }))
                 && *budget != 0u8
                 && debit(&meta, ResultStatus::InFlight, ledger).as_ref() == Some(budget),
             "swap budget differs from receipt"

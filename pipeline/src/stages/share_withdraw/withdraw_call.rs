@@ -116,7 +116,11 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     ) -> Result<SavedIntent, String> {
         let destination = self.destination(entry);
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
-        let after_index = self.positions.newest_index(token, destination).await?;
+        let after_index = if entry.wrapper.receipt.request.swap_args.is_some() {
+            0
+        } else {
+            self.positions.newest_index(token, destination).await?
+        };
         let expiry_timestamp = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
         let update = self
             .payouts
@@ -228,7 +232,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         Ok(true)
     }
 
-    /// Saves a withdraw that the canister accepted, with its id. The next ticks look for its payout.
+    /// Saves the verified debit and releases a finished swap budget.
     async fn record_accepted(
         &self,
         entry: &mut HeldRow,
@@ -241,7 +245,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             intent.destination,
             now_ts(),
         )?;
-        entry.holding.open = Some(OpenWithdraw::Accepted {
+        entry.holding.open = entry.wrapper.receipt.request.swap_args.is_none().then(|| OpenWithdraw::Accepted {
             outflow_id: accepted.outflow_id.clone(),
             amount: accepted.amount.clone(),
             after_index: intent.after_index,
@@ -257,6 +261,9 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             destination = %intent.destination,
             "[shares] 📤 withdraw accepted"
         );
+        if entry.holding.open.is_none() && entry.holding.remaining() <= Self::min_withdraw(entry) {
+            return self.release(entry).await;
+        }
         self.save(entry).await
     }
 

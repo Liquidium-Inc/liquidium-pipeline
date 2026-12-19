@@ -583,7 +583,6 @@ async fn recovered_share_payout_waits_for_supply_reservations_then_withdraws_onc
     fixture.store.upsert_result(row).await.unwrap();
 
     let mut positions = share_pool_mock(seized.clone(), seized.clone());
-    positions.expect_newest_index().once().returning(|_, _| Ok(500));
     let expected_amount = seized.clone();
     let expected_profile = accepted.funding.funding_profile;
     positions
@@ -601,20 +600,6 @@ async fn recovered_share_payout_waits_for_supply_reservations_then_withdraws_onc
             })
         });
     fixture.withdraw_tick(positions).await;
-    assert_eq!(
-        fixture.store.get_result("42").await.unwrap().unwrap().status,
-        ResultStatus::HeldAsShares
-    );
-
-    let mut positions = MockSharePositions::new();
-    let received = seized.clone() - Nat::from(10_000u64);
-    let payout = received.clone();
-    positions.expect_arrived().once().returning(move |query| {
-        assert_eq!(query.outflow_id, "supply-withdrawal");
-        assert_eq!(query.after_index, 500);
-        Ok(Some(payout.clone()))
-    });
-    fixture.withdraw_tick(positions).await;
     fixture.withdraw_tick(MockSharePositions::new()).await;
 
     let row = fixture.store.get_result("42").await.unwrap().unwrap();
@@ -622,7 +607,10 @@ async fn recovered_share_payout_waits_for_supply_reservations_then_withdraws_onc
     assert_eq!(row.status, ResultStatus::Enqueued);
     let holding = wrapper.share_holding.unwrap();
     assert!(holding.open.is_none());
-    assert_eq!(holding.arrived, received);
+    assert_eq!(holding.arrived, 0u8);
+    assert_eq!(holding.withdrawals.len(), 1);
+    assert_eq!(holding.withdrawals[0].outflow_id, "supply-withdrawal");
+    let received = holding.net_withdrawals();
     let liquidation = wrapper.receipt.liquidation_result.unwrap();
     assert_eq!(liquidation.supply_funding.as_ref(), Some(&accepted.funding));
     assert_eq!(

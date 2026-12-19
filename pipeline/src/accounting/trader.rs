@@ -74,8 +74,13 @@ pub(crate) fn debit(meta: &LiqMetaWrapper, status: ResultStatus, ledger: Princip
         None if original && request.swap_args.is_some() => {
             let liq = meta.receipt.liquidation_result.as_ref()?;
             let direct = meta.share_holding.is_none()
-                && matches!(status, ResultStatus::Enqueued | ResultStatus::FailedRetryable)
-                && crate::liquidation::collateral_payout_utils::collateral_landed(request, liq);
+                && matches!(
+                    status,
+                    ResultStatus::Enqueued
+                        | ResultStatus::FailedRetryable
+                        | ResultStatus::WaitingCollateral
+                        | ResultStatus::WaitingProfit
+                );
             (direct || status == ResultStatus::InFlight || committed(meta))
                 .then(|| liq.amounts.collateral_received.clone())
         }

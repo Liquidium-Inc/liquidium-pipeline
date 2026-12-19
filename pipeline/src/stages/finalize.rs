@@ -6,6 +6,7 @@ use candid::Principal;
 use futures::FutureExt;
 use tracing::{debug, error, info, warn};
 
+use super::swap_selection::{Selection, SwapBatch};
 use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult};
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::finalizers::profit_calculator::ProfitCalculator;
@@ -133,6 +134,7 @@ where
     /// Parks each settled row with its collateral kept, instead of selling it.
     /// Only a simulator build with no venue sets it.
     pub retain_collateral: bool,
+    selection: Option<Selection>,
 }
 
 impl<F, D, P, A> FinalizeStage<F, D, P, A>
@@ -161,7 +163,16 @@ where
             cex_retry_max_secs,
             watchdog: noop_watchdog(),
             retain_collateral: false,
+            selection: None,
         }
+    }
+
+    pub(crate) fn with_trader(mut self, trader: Principal) -> Self
+    where
+        D: crate::accounting::trader::TraderJournal + 'static,
+    {
+        self.selection = Some(Selection::new(self.wal.clone(), trader));
+        self
     }
 
     pub fn with_watchdog(mut self, watchdog: Arc<dyn Watchdog>) -> Self {
@@ -281,13 +292,13 @@ where
 
     /// Rows with a readable receipt and liquidation result. Any other row is
     /// quarantined, so it cannot block the rest.
-    async fn decode_rows(&self, rows: Vec<LiqResultRecord>) -> Vec<(LiqResultRecord, ExecutionReceipt)> {
+    async fn decode_rows(&self, rows: Vec<LiqResultRecord>) -> Vec<(LiqResultRecord, LiqMetaWrapper)> {
         let mut decoded = Vec::with_capacity(rows.len());
         for row in rows {
             let meta = decode_receipt_wrapper(&row)
                 .and_then(|meta| meta.ok_or_else(|| format!("receipt not found in WAL meta_json for {}", row.id)));
             match meta {
-                Ok(meta) if meta.receipt.liquidation_result.is_some() => decoded.push((row, meta.receipt)),
+                Ok(meta) if meta.receipt.liquidation_result.is_some() => decoded.push((row, meta)),
                 Ok(_) => {
                     let error = format!("missing liquidation_result for WAL id {}", row.id);
                     self.quarantine_row(&row.id, error).await;
@@ -304,6 +315,7 @@ where
         &self,
         row: &LiqResultRecord,
         mut receipt: ExecutionReceipt,
+        batch: &mut SwapBatch,
     ) -> Result<Option<Finished>, String> {
         let liq = receipt
             .liquidation_result
@@ -384,10 +396,16 @@ where
         if self.retry_not_due(row, liq_id, wrapper.as_ref()) {
             return Ok(None);
         }
+        if wrapper.as_ref().is_some_and(Selection::needs_budget) {
+            let selection = self.selection.as_ref().ok_or("Trader accounting unavailable")?;
+            if !selection.admit(self.agent.as_ref(), row, &receipt, batch).await? {
+                return Ok(None);
+            }
+        } else {
+            wal_mark_inflight(&*self.wal, &row.id).await?;
+        }
         self.refresh_pending_change(&row.id, liq_id, &mut receipt, refreshed)
             .await;
-
-        wal_mark_inflight(&*self.wal, &row.id).await?;
         Ok(match self.run_finalizer(liq_id, &receipt).await {
             Ok(result) => self.handle_result(row, liq_id, result, receipt).await,
             Err(error) => self.handle_error(row, liq_id, error, receipt).await,
@@ -746,19 +764,27 @@ where
     A: PipelineAgent + Sync + Send,
 {
     async fn process(&self, _: &'a ()) -> Result<Vec<LiquidationOutcome>, String> {
-        let rows = self.wal.get_pending(100).await.map_err(|e| e.to_string())?;
-        debug!("Finalizing rows {:?}", rows);
+        let mut rows = self.wal.get_pending(100).await.map_err(|e| e.to_string())?;
+        if let Some(selection) = &self.selection {
+            selection.extend(&*self.wal, &mut rows).await?;
+        }
+        let mut rows = self.decode_rows(rows).await;
+        if self.selection.is_some() {
+            Selection::order(&mut rows);
+        }
+        let mut batch = SwapBatch::default();
+        debug!(count = rows.len(), "Finalizing pending rows");
 
         // Each row runs on its own. A row that fails or is not reached stays in
         // the WAL for the next cycle, and the finished rows keep their outcomes.
         let started = std::time::Instant::now();
         let mut finished = vec![];
-        for (row, receipt) in self.decode_rows(rows).await {
+        for (row, wrapper) in rows {
             if started.elapsed() > BATCH_TIME_BUDGET {
                 warn!("[finalize] batch time budget spent; the rest of the batch waits for the next cycle");
                 break;
             }
-            match self.finalize_row(&row, receipt).await {
+            match self.finalize_row(&row, wrapper.receipt, &mut batch).await {
                 Ok(Some(done)) => finished.push((row, done)),
                 Ok(None) => {}
                 Err(error) => warn!("[finalize] row {} waits for the next cycle: {error}", row.id),

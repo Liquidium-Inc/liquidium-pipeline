@@ -343,8 +343,10 @@ impl MultiVenueFinalizer {
                     crate::utils::now_ts(),
                 )?;
                 if release.rest_is_absent {
-                    if holding.arrived == 0u8 {
-                        return Err(format!("row {} has no arrived tokens, so it has nothing to swap", row.id));
+                    if holding.arrived == 0u8
+                        && (wrapper.receipt.request.swap_args.is_none() || holding.net_withdrawals() == 0u8)
+                    {
+                        return Err(format!("row {} has no withdrawal budget to swap", row.id));
                     }
                     let rest = holding.remaining();
                     holding.written_off += rest;
@@ -357,7 +359,14 @@ impl MultiVenueFinalizer {
                     // Restarts attribution at the liquidation timestamp without changing the holding age.
                     holding.share_event_cursor = None;
                 }
-                holding.open = release.open;
+                holding.open = match release.open {
+                    Some(OpenWithdraw::Accepted { .. })
+                        if wrapper.receipt.request.swap_args.is_some() && !holding.withdrawals.is_empty() =>
+                    {
+                        None
+                    }
+                    open => open,
+                };
                 holding.next_try_at = 0;
                 holding.last_note = None;
                 row.status = ResultStatus::HeldAsShares;
@@ -483,7 +492,11 @@ fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
                     "  withdraw {outflow_id} of {} waits for its payout: --landed <block> checks a payout, --release waits again, --close-payout <reason> closes without credit",
                     shown(amount)
                 ),
-                None => "  no open withdraw: --release lets the bot withdraw what is still held; --absent, when the position is empty, sends the row to the swap with what arrived".to_string(),
+                None if wrapper.receipt.request.swap_args.is_some() => format!(
+                    "  --release resumes withdrawals. If the position is empty, --absent releases the accepted budget {} subject to available Trader funds.",
+                    shown(&holding.net_withdrawals())
+                ),
+                None => "  --release resumes withdrawals. If the position is empty, --absent writes off the rest after a payout.".to_string(),
             });
         }
         None => {

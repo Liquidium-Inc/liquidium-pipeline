@@ -359,6 +359,7 @@ async fn init(
             config.cex_retry_base_secs,
             config.cex_retry_max_secs,
         )
+        .with_trader(config.trader_principal)
         .with_watchdog(slack_watchdog.clone())
         // A simulator build with no venue keeps the collateral; a default build always has a venue.
         .with_retained_collateral(crate::simulator::ENABLED && config.enabled_swap_venues.is_empty()),

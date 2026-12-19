@@ -39,7 +39,7 @@ async fn with_submitting_withdraw(fixture: &Fixture, expiry_timestamp: Option<u6
 }
 
 #[tokio::test]
-async fn a_held_row_is_withdrawn_and_enqueued_with_the_arrived_amount() {
+async fn a_held_row_is_enqueued_at_acceptance_without_claiming_delivery() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
 
     // Leaves the surplus supplied even for the only held row.
@@ -47,37 +47,14 @@ async fn a_held_row_is_withdrawn_and_enqueued_with_the_arrived_amount() {
     accept(&mut positions, SEIZED, SEIZED, "withdraw_1");
     fixture.tick(positions).await;
 
-    let (row, _) = fixture.row("7").await;
-    assert_eq!(row.status, ResultStatus::HeldAsShares);
-    assert!(matches!(
-        fixture.holding("7").await.open,
-        Some(OpenWithdraw::Accepted { ref outflow_id, after_index: 500, .. }) if outflow_id == "withdraw_1"
-    ));
-
-    // The payout is not on the ledger yet. The row stays held, and no new withdraw starts.
-    fixture.tick(payout(None)).await;
-    assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
-
-    // The pool paid the withdraw minus two ledger fees.
-    let mut arrival = MockSharePositions::new();
-    arrival.expect_arrived().times(1).returning(|query| {
-        assert_eq!(query.outflow_id, "withdraw_1");
-        assert_eq!(query.pool, pool());
-        assert_eq!(query.destination, trader());
-        assert_eq!(query.after_index, 500);
-        assert_eq!(query.min_amount, Nat::from(SEIZED - 30));
-        assert_eq!(query.max_amount, Nat::from(SEIZED));
-        Ok(Some(Nat::from(SEIZED - 20)))
-    });
-    fixture.tick(arrival).await;
-
     let (row, wrapper) = fixture.row("7").await;
     assert_eq!(row.status, ResultStatus::Enqueued);
     let liquidation = wrapper.receipt.liquidation_result.unwrap();
     assert_eq!(liquidation.amounts.collateral_received, Nat::from(SEIZED - 20));
     let holding = wrapper.share_holding.unwrap();
     assert_eq!(holding.seized, Nat::from(SEIZED));
-    assert_eq!(holding.arrived, Nat::from(SEIZED - 20));
+    assert_eq!(holding.arrived, 0u8);
+    assert_eq!(holding.net_withdrawals(), SEIZED - 20);
     assert_eq!(holding.interest(), Nat::from(0u8));
     assert!(holding.released_at.is_some());
     assert_eq!(holding.open, None);
@@ -183,18 +160,16 @@ async fn liquidity_for_a_part_withdraws_the_part_and_the_rest_later() {
     let mut positions = liquid_pool(40_000, SEIZED);
     accept(&mut positions, 40_000, 40_000, "withdraw_1");
     fixture.tick(positions).await;
-    fixture.tick(payout(Some(39_980))).await;
 
     let holding = fixture.holding("7").await;
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
     assert_eq!(holding.remaining(), Nat::from(60_000u64));
-    assert_eq!(holding.arrived, Nat::from(39_980u64));
+    assert_eq!(holding.net_withdrawals(), Nat::from(39_980u64));
 
     // Withdraws only the recorded rest, leaving the surplus supplied.
     let mut positions = liquid_pool(1_000_000, 60_010);
     accept(&mut positions, 60_000, 60_000, "withdraw_2");
     fixture.tick(positions).await;
-    fixture.tick(payout(Some(59_980))).await;
 
     let (row, wrapper) = fixture.row("7").await;
     assert_eq!(row.status, ResultStatus::Enqueued);
@@ -212,7 +187,6 @@ async fn an_empty_position_parks_the_row_and_a_written_off_rest_sends_it_to_the_
     let mut positions = liquid_pool(40_000, SEIZED);
     accept(&mut positions, 40_000, 40_000, "withdraw_1");
     fixture.tick(positions).await;
-    fixture.tick(payout(Some(39_980))).await;
 
     // The position is empty, but the row still expects 60,000.
     fixture.tick(liquid_pool(1_000_000, 0)).await;
@@ -364,7 +338,7 @@ async fn a_parked_accepted_withdrawal_frees_its_pool() {
     let mut positions = liquid_pool(1_000_000, 30_000);
     accept(&mut positions, 30_000, 30_000, "withdraw_2");
     fixture.tick(positions).await;
-    assert!(fixture.holding("8").await.open.is_some());
+    assert_eq!(fixture.row("8").await.0.status, ResultStatus::Enqueued);
 }
 
 /// A parked row without an open withdraw still owns its shares.
@@ -397,8 +371,8 @@ async fn two_rows_of_one_pool_withdraw_one_after_the_other() {
     accept(&mut positions, SEIZED, SEIZED, "withdraw_1");
     accept(&mut positions, 30_000, 30_000, "withdraw_2");
     fixture.tick(positions).await;
-    assert!(fixture.holding("7").await.open.is_some());
-    assert!(fixture.holding("8").await.open.is_some());
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
+    assert_eq!(fixture.row("8").await.0.status, ResultStatus::Enqueued);
 }
 
 /// A parked row of the same pool keeps its shares. Thus the last held row must not take the whole position.
@@ -428,6 +402,9 @@ async fn a_row_without_a_swap_withdraws_to_the_main_account() {
     });
     fixture.tick(positions).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
+    fixture.tick(payout(Some(SEIZED - 20))).await;
+    assert_eq!(fixture.holding("7").await.arrived, SEIZED - 20);
 }
 
 /// One row for each case of the payout check: the lookup finds nothing or fails, before or after an hour.
@@ -484,10 +461,7 @@ async fn a_row_that_waits_leaves_the_pool_to_the_next_row() {
     let (_, waiting) = fixture.row("7").await;
     assert!(waiting.share_holding.unwrap().open.is_none());
     let (_, withdrawing) = fixture.row("8").await;
-    assert!(matches!(
-        withdrawing.share_holding.unwrap().open,
-        Some(OpenWithdraw::Accepted { .. })
-    ));
+    assert_eq!(withdrawing.share_holding.unwrap().withdrawals.len(), 1);
 }
 
 #[tokio::test]
@@ -542,7 +516,7 @@ async fn a_queued_deposit_allows_the_automatic_withdrawal() {
     let mut positions = liquid_pool(1_000_000, SEIZED);
     accept(&mut positions, SEIZED, SEIZED, "withdraw_1");
     fixture.tick(positions).await;
-    assert!(fixture.holding("7").await.open.is_some());
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
 }
 
 #[tokio::test]
@@ -572,11 +546,13 @@ async fn waiting_rows_do_not_starve_the_next_page_or_hide_an_unbounded_withdrawa
     watcher.tick().await.unwrap();
     assert!(*watcher.totals_logged_at.lock().unwrap() > 0);
     assert!(watcher.exposure.lock().unwrap().by_asset.is_empty());
-    assert!(matches!(
-        fixture.holding("7").await.open,
-        Some(OpenWithdraw::Accepted { .. })
-    ));
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
 
+    fixture
+        .wal
+        .upsert_result(held_record("7", SEIZED, 200, true))
+        .await
+        .unwrap();
     with_submitting_withdraw(&fixture, Some((now_ts() + 120) as u64), now_ts()).await;
     fixture.make_due("1000").await;
     watcher.tick().await.unwrap();
@@ -653,7 +629,6 @@ async fn capped_partial_withdrawals_use_only_the_remaining_earmark_after_restart
         accept(&mut positions, ask, accepted, id);
         fixture.tick(positions).await;
         assert_eq!(fixture.holding("7").await.earmarked_shares, Some(shares.into()));
-        fixture.tick(payout(Some(accepted - 10))).await;
     }
     let holding = fixture.holding("7").await;
     assert_eq!(holding.withdrawn, 598u64);
@@ -671,7 +646,8 @@ async fn capped_partial_withdrawals_use_only_the_remaining_earmark_after_restart
         assert_eq!(slice.net(), amount - 20);
         assert!(slice.accepted_at > 0);
     }
-    assert_eq!(holding.arrived, 568u64);
+    assert_eq!(holding.arrived, 0u8);
+    assert_eq!(holding.net_withdrawals(), 538u64);
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
 }
 

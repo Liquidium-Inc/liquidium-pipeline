@@ -266,7 +266,7 @@ async fn delayed_equal_payouts_settle_manual_and_watcher_withdrawals_exactly_onc
     let mut fixture = Fixture::new();
     let count = 20;
     let requests = (0..count)
-        .map(|id| request(id as u64, Mode::SupplyShares, 1, 0, CREDIT))
+        .map(|id| request(id as u64, Mode::WalletShares, 0, 0, CREDIT))
         .collect();
     fixture.accepted(requests, count).await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -431,14 +431,16 @@ async fn two_thousand_deferred_holdings_leave_free_shares_and_do_not_starve_the_
     worker.tick().await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let last = fixture.wal.get_result("12000").await.unwrap().unwrap();
-    assert!(
+    assert_eq!(last.status, ResultStatus::Enqueued);
+    assert_eq!(
         decode_receipt_wrapper(&last)
             .unwrap()
             .unwrap()
             .share_holding
             .unwrap()
-            .open
-            .is_some()
+            .withdrawals
+            .len(),
+        1
     );
     assert_eq!(fixture.supply(0), START - CREDIT);
 }

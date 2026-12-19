@@ -175,7 +175,9 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 expiry_timestamp,
                 ..
             }) => self.review_unknown_withdraw(entry, amount, expiry_timestamp).await,
-            None if entry.holding.arrived != 0u8 && entry.holding.remaining() <= Self::min_withdraw(entry) => {
+            None if (entry.holding.arrived != 0u8 || !entry.holding.withdrawals.is_empty())
+                && entry.holding.remaining() <= Self::min_withdraw(entry) =>
+            {
                 self.release(entry).await
             }
             None if busy.contains(&pool) => Ok(()),

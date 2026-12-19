@@ -3,8 +3,20 @@ use super::*;
 use crate::accounting::trader::{TraderJournal, funds};
 use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 
+use crate::{
+    finalizers::{
+        finalizer::{Finalizer, FinalizerError, FinalizerResult},
+        profit_calculator::SimpleProfitCalculator,
+    },
+    stage::PipelineStage,
+    stages::finalize::FinalizeStage,
+};
+
 fn queued(id: &str, budget: u64) -> LiqResultRecord {
     let mut row = held_record(id, budget, 1, true);
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    meta.receipt.request.liquidation.collateral_share_receiver = Some(liquidator());
+    encode_meta(&mut row, &meta).unwrap();
     row.status = ResultStatus::Enqueued;
     row
 }
@@ -21,6 +33,42 @@ fn balance(value: u64) -> MockPipelineAgent {
             Ok(value.into())
         });
     agent
+}
+
+struct SwapLog(Mutex<Vec<u128>>);
+
+#[async_trait::async_trait]
+impl Finalizer for SwapLog {
+    async fn finalize(&self, _: &dyn WalStore, receipt: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+        self.0.lock().unwrap().push(receipt.liquidation_result.unwrap().id);
+        Ok(FinalizerResult::finished_without_swap(None, None))
+    }
+}
+
+fn stage(
+    fixture: &Fixture,
+    balances: Vec<u64>,
+) -> FinalizeStage<SwapLog, SqliteWalStore, SimpleProfitCalculator, MockPipelineAgent> {
+    let mut agent = MockPipelineAgent::new();
+    for available in balances {
+        agent
+            .expect_call_update::<Nat>()
+            .once()
+            .return_once(move |_, method, _| {
+                assert_eq!(method, "icrc1_balance_of");
+                Ok(available.into())
+            });
+    }
+    FinalizeStage::new(
+        fixture.wal.clone(),
+        Arc::new(SwapLog(Mutex::new(Vec::new()))),
+        Arc::new(SimpleProfitCalculator),
+        Arc::new(agent),
+        pool(),
+        0,
+        0,
+    )
+    .with_trader(trader())
 }
 
 #[tokio::test]
@@ -71,4 +119,49 @@ async fn admission_checks_the_exact_budget_ledger_and_saved_receipt() {
     wal.upsert_result(queued("7", 30)).await.unwrap();
     assert!(wal.start_swap(&row, trader(), ledger, &20u8.into(), &before).is_err());
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
+}
+
+#[tokio::test]
+async fn largest_fitting_swap_wins_with_oldest_first_on_ties() {
+    let mut recent = queued("3", 20);
+    recent.created_at = 9;
+    let fixture = Fixture::with_rows(vec![queued("1", 30), queued("2", 10), recent, queued("4", 20)]).await;
+    let stage = stage(&fixture, vec![20, 20, 0]);
+    stage.process(&()).await.unwrap();
+    assert_eq!(*stage.finalizer.0.lock().unwrap(), vec![4]);
+    assert_eq!(fixture.row("1").await.0.status, ResultStatus::Enqueued);
+    assert_eq!(fixture.row("2").await.0.status, ResultStatus::Enqueued);
+}
+
+#[tokio::test]
+async fn rotating_pages_find_a_funded_swap_behind_a_large_backlog() {
+    let mut rows: Vec<_> = (1000..1200).map(|id| queued(&id.to_string(), 30)).collect();
+    let mut small = queued("1200", 10);
+    small.updated_at = 999;
+    rows.push(small);
+    let fixture = Fixture::with_rows(rows).await;
+    let stage = stage(&fixture, vec![10, 10, 10, 10]);
+    for _ in 0..3 {
+        stage.process(&()).await.unwrap();
+    }
+    assert_eq!(*stage.finalizer.0.lock().unwrap(), vec![1200]);
+}
+
+#[tokio::test]
+async fn a_direct_payment_is_reserved_before_the_settlement_worker_observes_it() {
+    let mut row = queued("7", 20);
+    row.status = ResultStatus::WaitingCollateral;
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    meta.share_holding = None;
+    meta.receipt.request.liquidation.collateral_share_receiver = None;
+    let result = meta.receipt.liquidation_result.as_mut().unwrap();
+    result.collateral_share_receiver = None;
+    result.collateral_tx.status = TransferStatus::Pending;
+    encode_meta(&mut row, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![row, queued("8", 10)]).await;
+    let stage = stage(&fixture, vec![20, 30]);
+    stage.process(&()).await.unwrap();
+    assert!(stage.finalizer.0.lock().unwrap().is_empty());
+    stage.process(&()).await.unwrap();
+    assert_eq!(*stage.finalizer.0.lock().unwrap(), vec![8]);
 }
