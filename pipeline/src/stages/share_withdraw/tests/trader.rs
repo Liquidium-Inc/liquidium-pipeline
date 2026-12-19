@@ -356,6 +356,44 @@ async fn a_changed_trader_parks_only_the_original_token_payout_before_quoting() 
 }
 
 #[tokio::test]
+async fn cross_asset_bad_debt_retains_only_verified_dust_and_counts_no_debt_proceeds() {
+    use crate::{finalizers::liquidation_outcome::Profit, liquidation::funding_policy::SelectedFunding};
+
+    for (seized, status) in [(5u64, ResultStatus::Enqueued), (101, ResultStatus::OperatorRequired)] {
+        let mut row = held_record("7", seized, 100, false);
+        let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+        let req = &mut meta.receipt.request;
+        req.funding = SelectedFunding::Supply { profile: liquidator() };
+        req.liquidation.collateral_share_receiver = Some(liquidator());
+        req.liquidation.buy_bad_debt = true;
+        if let ChainToken::Icp { ledger, .. } = &mut req.debt_asset {
+            *ledger = pool();
+        }
+        assert_ne!(req.collateral_asset.asset_id(), req.debt_asset.asset_id());
+        let amounts = &mut meta.receipt.liquidation_result.as_mut().unwrap().amounts;
+        amounts.collateral_received = 0u8.into();
+        amounts.collateral_received_as_shares_native = Some(seized.into());
+        meta.share_holding.as_mut().unwrap().earmarked_shares = Some(seized.into());
+        encode_meta(&mut row, &meta).unwrap();
+        let fixture = Fixture::with_rows(vec![row]).await;
+        fixture.tick(MockSharePositions::new()).await;
+        let (row, meta) = fixture.row("7").await;
+        assert_eq!(row.status, status);
+        let holding = meta.share_holding.unwrap();
+        assert!(holding.withdrawals.is_empty());
+        if status == ResultStatus::Enqueued {
+            assert_eq!(holding.retained, seized);
+            assert!(holding.released_at.is_some());
+            let outcomes = stage(&fixture, vec![]).process(&()).await.unwrap();
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].profit, Profit::Estimated(-50_000_000));
+        } else {
+            assert!(holding.released_at.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn no_swap_profit_uses_verified_shares_or_net_accepted_slices_and_stays_provisional() {
     use crate::{
         finalizers::liquidation_outcome::Profit, liquidation::funding_policy::SelectedFunding,

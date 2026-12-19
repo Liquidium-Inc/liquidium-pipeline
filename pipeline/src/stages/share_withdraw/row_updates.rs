@@ -2,7 +2,7 @@
 use super::*;
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
-    /// Releases the earmark after Lending credits same-asset collateral to the funding profile.
+    /// Releases verified same-asset collateral or unswappable dust in the funding profile.
     pub(super) async fn retain_supply(&self, entry: &mut HeldRow) -> Result<bool, String> {
         use crate::liquidation::funding_policy::SelectedFunding;
         let request = &entry.wrapper.receipt.request;
@@ -12,11 +12,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         if request.swap_args.is_some() || entry.holding.withdrawn != 0u8 {
             return Ok(false);
         }
-        let holding = &mut entry.holding;
+        let holding = &entry.holding;
+        let same_asset = request.collateral_asset.asset_id() == request.debt_asset.asset_id();
         if profile != holding.profile
             || request.liquidation.collateral_share_receiver != Some(profile)
             || request.liquidation.collateral_pool_id != holding.pool
-            || request.collateral_asset.asset_id() != request.debt_asset.asset_id()
+            || (!same_asset && holding.remaining() > Self::min_withdraw(entry))
         {
             self.park(
                 entry,
