@@ -18,7 +18,7 @@ use liquidium_pipeline_core::{
 
 use crate::{
     context::PipelineContext,
-    liquidation::ledger_party_utils::{is_default_account, is_ledger_account},
+    liquidation::ledger_party_utils::is_ledger_account,
     persistance::{
         main_transfers::{MainWithdrawal, MainWithdrawalResolution},
         sqlite::SqliteWalStore,
@@ -190,7 +190,7 @@ pub(crate) async fn reconcile(
                 .map_err(anyhow::Error::msg)?
                 .context("block was not found in Main wallet history")?;
             ensure!(
-                matches_wallet_transfer(withdrawal.owner, &transfer, &landed, created_at),
+                matches_wallet_transfer(withdrawal.owner.into(), &transfer, &landed, created_at),
                 "block does not match the saved transfer's source, destination, amount and creation time"
             );
         }
@@ -203,7 +203,7 @@ pub(crate) async fn reconcile(
 }
 
 fn matches_wallet_transfer(
-    owner: Principal,
+    source: Account,
     send: &IcpSend,
     transfer: &LedgerTransfer,
     created_at: Option<u64>,
@@ -215,7 +215,7 @@ fn matches_wallet_transfer(
         }
         _ => false,
     };
-    is_default_account(&transfer.from, owner)
+    is_ledger_account(&transfer.from, source)
         && destination_matches
         && transfer.amount == send.amount
         && created_at == Some(send.created_at_time_nanos)
@@ -262,10 +262,10 @@ async fn unchanged_balance<A: PipelineAgent>(
 /// Returns only a proven credit, even when the scanned window could prove absence.
 pub(crate) async fn landed_wallet_transfer<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
     history: impl Fn(Option<u64>) -> F + Send,
-    owner: Principal,
+    source: Account,
     send: &IcpSend,
 ) -> Result<Option<u64>, String> {
-    Ok(match transfer_evidence(history, owner, send).await? {
+    Ok(match transfer_evidence(history, source, send).await? {
         Some(MainWithdrawalResolution::Landed { block }) => Some(block),
         _ => None,
     })
@@ -274,7 +274,7 @@ pub(crate) async fn landed_wallet_transfer<F: Future<Output = Result<Vec<Account
 /// Checks both time boundaries before treating an indexed transfer window as complete.
 async fn transfer_evidence<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
     history: impl Fn(Option<u64>) -> F + Send,
-    owner: Principal,
+    source: Account,
     send: &IcpSend,
 ) -> Result<Option<MainWithdrawalResolution>, String> {
     let mut complete = true;
@@ -300,10 +300,10 @@ async fn transfer_evidence<F: Future<Output = Result<Vec<AccountEntry>, String>>
                 complete = false;
                 continue;
             };
-            if entry.created_at.is_none() && is_default_account(&tx.from, owner) && tx.amount == send.amount {
+            if entry.created_at.is_none() && is_ledger_account(&tx.from, source) && tx.amount == send.amount {
                 complete = false;
             }
-            if matches_wallet_transfer(owner, send, &tx, entry.created_at) {
+            if matches_wallet_transfer(source, send, &tx, entry.created_at) {
                 return Ok(Some(MainWithdrawalResolution::Landed { block: entry.index }));
             }
             let Some(at) = tx.timestamp_nanos.filter(|at| *at != 0 && *at <= previous) else {
@@ -365,7 +365,7 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
                     .replicated_pages(send.ledger, withdrawal.owner.into())
                     .await
                     .map_err(anyhow::Error::msg)?;
-                if let Some(proof) = transfer_evidence(|before| pages.page(before, 100), withdrawal.owner, &send)
+                if let Some(proof) = transfer_evidence(|before| pages.page(before, 100), withdrawal.owner.into(), &send)
                     .await
                     .map_err(anyhow::Error::msg)?
                 {

@@ -132,7 +132,7 @@ async fn an_incomplete_replicated_window_cannot_release_a_main_debit() {
             _ => panic!("unexpected cursor"),
         })
     };
-    assert!(transfer_evidence(page, op.owner, &send).await.is_err());
+    assert!(transfer_evidence(page, op.owner.into(), &send).await.is_err());
 }
 
 #[tokio::test]
@@ -166,7 +166,7 @@ async fn a_later_mint_does_not_hide_a_landed_withdrawal() {
         std::future::ready(Ok(vec![mint.clone(), landed.clone()]))
     };
     assert!(matches!(
-        transfer_evidence(&history, op.owner, &send).await.unwrap(),
+        transfer_evidence(&history, op.owner.into(), &send).await.unwrap(),
         Some(MainWithdrawalResolution::Landed { block: 22 })
     ));
 }

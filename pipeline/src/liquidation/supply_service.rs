@@ -195,12 +195,15 @@ impl SupplyOperations {
         Ok(())
     }
 
+    fn matches_config(&self, operation: &SupplyOperation) -> bool {
+        operation.owner == self.ctx.config.liquidator_principal
+            && operation.lending_canister == self.ctx.config.lending_canister
+            && operation.ic_url == self.ctx.config.ic_url
+    }
+
     /// Stops on configuration changes and parks unresolved failures after the review deadline.
     async fn advance_operation(&self, operation: &mut SupplyOperation) {
-        if operation.owner != self.ctx.config.liquidator_principal
-            || operation.lending_canister != self.ctx.config.lending_canister
-            || operation.ic_url != self.ctx.config.ic_url
-        {
+        if !self.matches_config(operation) {
             operation.park("identity or network changed; restore the original configuration before rechecking");
             return;
         }

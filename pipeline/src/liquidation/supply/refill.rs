@@ -2,7 +2,7 @@
 use super::{
     OPERATION_STEP_TIMEOUT, SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase, SupplyRequest, SupplyWallet,
 };
-use crate::liquidation::supply_adapter::{list_supply_pools, read_supply_account, token_for_ledger};
+use crate::liquidation::supply_adapter::{read_supply_account, token_for_ledger};
 use candid::Principal;
 use futures::{StreamExt, stream};
 use liquidium_pipeline_core::types::protocol_types::{AssetType, LendingSupplyPool};
@@ -53,20 +53,20 @@ pub async fn resupply_destination(
 
 impl SupplyOperations {
     /// Revalidates the destination of a prepared transfer after a restart or configuration change.
-    pub(super) async fn refill_route_current(
+    pub(super) fn refill_route_current(
         &self,
         profile: Principal,
         ledger: Principal,
         pool: Principal,
-    ) -> Result<bool, String> {
+        pools: &[LendingSupplyPool],
+    ) -> bool {
         let config = &self.ctx.config;
         if !config.liquidation_funding.matches_profile(profile) {
-            return Ok(false);
+            return false;
         }
-        let pools = list_supply_pools(self.ctx.agent.as_ref(), config.lending_canister).await?;
-        Ok(refill_routes(&pools, &config.liquidation_funding.refill_pools)
+        refill_routes(pools, &config.liquidation_funding.refill_pools)
             .get(&ledger)
-            .is_some_and(|route| !route.frozen && route.principal == pool))
+            .is_some_and(|route| !route.frozen && route.principal == pool)
     }
 
     /// Rotates past slow ledgers and keeps all network calls outside the journal transaction.

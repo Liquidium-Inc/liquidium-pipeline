@@ -6,8 +6,7 @@ use crate::{
     context::build_ic_agent,
     liquidation::{
         share_position_adapter::ledger_of,
-        share_profile_adapter::verify_share_profile,
-        supply_adapter::{check_deposit, deposit_subaccount},
+        supply_adapter::{VerifiedDeposit, check_deposit, verify_deposit},
     },
     outbound::driver::LedgerTransferAttempt,
     persistance::sqlite::SqliteWalStore,
@@ -134,15 +133,31 @@ impl SupplyOperation {
         };
     }
 
+    /// Returns the original funding subaccount even if the pool no longer accepts new deposits.
+    pub(super) fn saved_deposit_subaccount(&self, send: &IcpSend) -> Result<[u8; 32], String> {
+        let ChainAccount::Icp(Account {
+            owner,
+            subaccount: Some(subaccount),
+        }) = &send.to
+        else {
+            return Err("missing saved deposit subaccount".into());
+        };
+        if *owner != self.request.pool || send.ledger != ledger_of(self.token.as_ref().ok_or("missing deposit token")?)?
+        {
+            return Err("saved deposit destination does not match the operation".into());
+        }
+        Ok(*subaccount)
+    }
+
     /// Checks the original receipt without transmitting to an ineligible pool.
-    pub(super) async fn blocked_refill<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
+    pub(super) async fn blocked_funding<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
         &mut self,
         agent: &impl PipelineAgent,
         history: impl Fn(Option<u64>) -> F + Send,
     ) -> Result<(), String> {
         if self.funding_attempt == LedgerTransferAttempt::First && self.transfer_ingress.is_none() {
             self.phase = SupplyPhase::Rejected {
-                reason: "refill destination or capacity changed before sending".into(),
+                reason: "deposit destination or capacity changed before sending".into(),
             };
             return Ok(());
         }
@@ -155,17 +170,7 @@ impl SupplyOperation {
             return Err("missing refill transfer".into());
         };
         let send = IcpSend::from_prepared(prepared)?;
-        let ChainAccount::Icp(Account {
-            owner,
-            subaccount: Some(subaccount),
-        }) = &send.to
-        else {
-            return Err("missing saved refill subaccount".into());
-        };
-        if *owner != self.request.pool || send.ledger != ledger_of(self.token.as_ref().ok_or("missing refill token")?)?
-        {
-            return Err("saved refill destination does not match the operation".into());
-        }
+        let subaccount = self.saved_deposit_subaccount(&send)?;
         let reply = match &self.transfer_ingress {
             Some(id) => agent.read_ingress_status(send.ledger, id).await.ok(),
             None => None,
@@ -178,10 +183,10 @@ impl SupplyOperation {
         };
         let receipt = match receipt {
             Some(Ok(block) | Err(TransferError::Duplicate { duplicate_of: block })) => block,
-            _ => crate::outbound::main_wallet::landed_wallet_transfer(history, source_account.owner, &send)
+            _ => crate::outbound::main_wallet::landed_wallet_transfer(history, *source_account, &send)
                 .await?
                 .map(Nat::from)
-                .ok_or("refill paused while the original transfer is unresolved")?,
+                .ok_or("deposit paused while the original transfer is unresolved")?,
         };
         self.funding_landed(*profile, receipt.to_string(), subaccount.to_vec());
         Ok(())
@@ -212,12 +217,37 @@ impl SupplyOperation {
 }
 
 impl SupplyOperations {
+    /// Checks the journal's identity and network before resolving a funding destination.
+    async fn verified_deposit(
+        &self,
+        operation: &SupplyOperation,
+        profile: Principal,
+    ) -> Result<Option<VerifiedDeposit>, String> {
+        if !self.matches_config(operation) {
+            return Err("restore the original owner and network to verify a deposit".into());
+        }
+        let ledger = ledger_of(operation.token.as_ref().ok_or("missing deposit token")?)?;
+        let verified = verify_deposit(
+            self.ctx.agent.as_ref(),
+            operation.lending_canister,
+            operation.owner,
+            profile,
+            operation.request.pool,
+            ledger,
+        )
+        .await?;
+        Ok(verified.filter(|route| {
+            !operation.request.action.uses_resupply()
+                || self.refill_route_current(profile, ledger, route.pool, &route.pools)
+        }))
+    }
+
     /// Reads the pool again before each refill send because a freeze can follow preparation.
     async fn refill_pool(&self, pool: Principal, ledger: Principal) -> Result<Pool, String> {
         let state: Option<Pool> = self
             .ctx
             .agent
-            .call_query(
+            .call_update(
                 &self.ctx.config.lending_canister,
                 "get_pool",
                 Encode!(&pool).map_err(|error| error.to_string())?,
@@ -296,15 +326,10 @@ impl SupplyOperations {
                 "amount must cover pool sweep fees and fit the source balance including transfer fee".into(),
             ));
         }
-        let subaccount = self.deposit_subaccount(profile, pool).await?;
-        let to = ChainAccount::Icp(Account {
-            owner: pool,
-            subaccount: Some(
-                subaccount
-                    .try_into()
-                    .map_err(|_| "invalid pool subaccount length".to_string())?,
-            ),
-        });
+        let Some(verified) = self.verified_deposit(operation, profile).await? else {
+            return Err(PreparationError::Rejected("deposit route is no longer eligible".into()));
+        };
+        let to = ChainAccount::Icp(verified.account());
         let sender = self.sender(source, &operation.request.id).await?;
         let prepared = sender.prepare_with_fee(
             &OutboundIntent {
@@ -359,50 +384,35 @@ impl SupplyOperations {
             operation.park("funding account changed; restore it before rechecking");
             return Ok(());
         }
-        verify_share_profile(
-            self.ctx.agent.as_ref(),
-            &self.ctx.config.lending_canister,
-            operation.owner,
-            profile,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        let subaccount = self.deposit_subaccount(profile, pool).await?;
-        if source == SupplyWallet::Resupply {
-            let token = operation.token.as_ref().ok_or("missing refill token")?;
-            let ledger = ledger_of(token)?;
+        let token = operation.token.as_ref().ok_or("missing deposit token")?;
+        let ledger = ledger_of(token)?;
+        let verified = self.verified_deposit(operation, profile).await?;
+        let eligible = if let Some(route) = &verified
+            && source == SupplyWallet::Resupply
+        {
             let SupplyPhase::Funding { prepared, .. } = &operation.phase else {
                 return Err("missing refill transfer".into());
             };
             let send = IcpSend::from_prepared(prepared)?;
             let net = crate::utils::nat_saturating_sub(&send.amount, &token.fee());
-            let expected = Account {
-                owner: pool,
-                subaccount: Some(
-                    subaccount
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| "invalid deposit subaccount")?,
-                ),
-            };
-            if send.ledger != ledger
-                || send.to != ChainAccount::Icp(expected)
-                || send.fee != Some(token.fee())
-                || !self.refill_route_current(profile, ledger, pool).await?
-                || !RefillCapacity::from_pool(&self.refill_pool(pool, ledger).await?)
+            send.ledger == ledger
+                && send.to == ChainAccount::Icp(route.account())
+                && send.fee == Some(token.fee())
+                && RefillCapacity::from_pool(&self.refill_pool(pool, ledger).await?)
                     .is_some_and(|capacity| capacity.fits(&net))
-            {
-                let config = &self.ctx.config;
-                let agent = build_ic_agent(&config.ic_url, config.resupply_identity.clone())?;
-                return operation
-                    .blocked_refill(&agent, |before| {
-                        self.history.replicated_page(ledger, source_account, before, 100)
-                    })
-                    .await;
-            }
-        }
+        } else {
+            true
+        };
+        let Some(verified) = verified.filter(|_| eligible) else {
+            let agent = self.funding_agent(source)?;
+            return operation
+                .blocked_funding(&agent, |before| {
+                    self.history.replicated_page(ledger, source_account, before, 100)
+                })
+                .await;
+        };
         let sender = self.sender(source, &operation.request.id).await?;
-        send_deposit_funding(&self.wal, operation, &sender, subaccount).await
+        send_deposit_funding(&self.wal, operation, &sender, verified.subaccount.to_vec()).await
     }
 
     /// Checks the pool credit after funding without sending another ledger transfer.
@@ -429,19 +439,23 @@ impl SupplyOperations {
         Ok(())
     }
 
-    /// Uses the selected wallet's signing identity and source account.
-    async fn sender(
-        &self,
-        wallet: SupplyWallet,
-        id: &str,
-    ) -> Result<IcpSender<IcpBackendImpl<ic_agent::Agent>>, String> {
+    fn funding_agent(&self, wallet: SupplyWallet) -> Result<ic_agent::Agent, String> {
         let identity = match wallet {
             SupplyWallet::Main => self.ctx.config.liquidator_identity.clone(),
             SupplyWallet::Resupply => self.ctx.config.resupply_identity.clone(),
             SupplyWallet::Trader | SupplyWallet::Recovery => self.ctx.config.trader_identity.clone(),
             SupplyWallet::Bridge => self.ctx.config.bridge_ic_identity.clone(),
         };
-        let agent = Arc::new(build_ic_agent(&self.ctx.config.ic_url, identity)?);
+        build_ic_agent(&self.ctx.config.ic_url, identity)
+    }
+
+    /// Uses the selected wallet's signing identity and source account.
+    async fn sender(
+        &self,
+        wallet: SupplyWallet,
+        id: &str,
+    ) -> Result<IcpSender<IcpBackendImpl<ic_agent::Agent>>, String> {
+        let agent = Arc::new(self.funding_agent(wallet)?);
         let wal = self.wal.clone();
         let id = id.to_owned();
         Ok(IcpSender::new(
@@ -456,12 +470,5 @@ impl SupplyOperations {
             wallet.account(&self.ctx),
         )
         .single_attempt())
-    }
-
-    /// Returns the pool's deposit address only when it has the required 32 bytes.
-    pub(super) async fn deposit_subaccount(&self, profile: Principal, pool: Principal) -> Result<Vec<u8>, String> {
-        deposit_subaccount(self.ctx.agent.as_ref(), profile, pool)
-            .await
-            .map(|subaccount| subaccount.to_vec())
     }
 }

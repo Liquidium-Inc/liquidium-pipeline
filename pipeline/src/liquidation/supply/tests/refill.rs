@@ -94,7 +94,7 @@ async fn ineligible_replay_finds_only_the_saved_transfer_after_ingress_expires()
         } else {
             MockPipelineAgent::new()
         };
-        op.blocked_refill(&agent, |before| async move {
+        op.blocked_funding(&agent, |before| async move {
             Ok(match before {
                 None => vec![
                     refill_transfer(20, 2, 100, 12345),
@@ -113,24 +113,48 @@ async fn ineligible_replay_finds_only_the_saved_transfer_after_ingress_expires()
 }
 
 #[tokio::test]
+async fn a_frozen_deposit_recovers_only_the_transfer_from_its_saved_subaccount() {
+    let mut op = refill(LedgerTransferAttempt::Replay);
+    op.request.action = SupplyAction::Deposit {
+        source: SupplyWallet::Recovery,
+    };
+    let SupplyPhase::Funding { source_account, .. } = &mut op.phase else {
+        unreachable!()
+    };
+    let recovery = Account {
+        owner: pool(),
+        subaccount: Some([7; 32]),
+    };
+    *source_account = recovery;
+    op.blocked_funding(&MockPipelineAgent::new(), |_| async {
+        let mut landed = refill_transfer(20, 3, 100, 12345);
+        landed.transfer.as_mut().unwrap().0.from = LedgerParty::Account(recovery);
+        Ok(vec![refill_transfer(21, 3, 100, 12345), landed])
+    })
+    .await
+    .unwrap();
+    assert!(matches!(op.phase, SupplyPhase::Crediting { transfer, .. } if transfer == "20"));
+}
+
+#[tokio::test]
 async fn ineligible_refill_releases_only_an_unsent_transfer() {
     let mut first = refill(LedgerTransferAttempt::First);
     first
-        .blocked_refill(&MockPipelineAgent::new(), |_| async { Ok(vec![]) })
+        .blocked_funding(&MockPipelineAgent::new(), |_| async { Ok(vec![]) })
         .await
         .unwrap();
     assert!(!first.reserves_pool());
     let mut replay = refill(LedgerTransferAttempt::Replay);
     assert!(
         replay
-            .blocked_refill(&MockPipelineAgent::new(), |_| async { Ok(vec![]) })
+            .blocked_funding(&MockPipelineAgent::new(), |_| async { Ok(vec![]) })
             .await
             .is_err()
     );
     assert!(replay.reserves_pool());
     replay.transfer_ingress = Some(RequestId::new(&[2; 32]));
     let agent = status_agent(RequestStatusResponse::Unknown);
-    assert!(replay.blocked_refill(&agent, |_| async { Ok(vec![]) }).await.is_err());
+    assert!(replay.blocked_funding(&agent, |_| async { Ok(vec![]) }).await.is_err());
     assert!(matches!(replay.phase, SupplyPhase::Funding { .. }));
     assert!(replay.reserves_pool());
 }
@@ -148,7 +172,7 @@ async fn ineligible_replay_can_recover_the_original_receipt_without_resending() 
         let agent = status_agent(RequestStatusResponse::Replied(ReplyResponse {
             arg: candid::encode_one(reply).unwrap(),
         }));
-        op.blocked_refill(&agent, |_| async { panic!("already confirmed") })
+        op.blocked_funding(&agent, |_| async { panic!("already confirmed") })
             .await
             .unwrap();
         assert!(matches!(op.phase, SupplyPhase::Crediting { transfer, subaccount, .. }

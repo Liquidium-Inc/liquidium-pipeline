@@ -144,12 +144,19 @@ impl SupplyOperations {
             return Err(SupplyError::Invalid("a confirmed receipt is required".into()));
         }
         operation.phase = match previous {
-            SupplyPhase::Funding { profile, .. } => {
+            SupplyPhase::Funding { profile, prepared, .. } => {
+                if !self.matches_config(operation) {
+                    return Err(SupplyError::Invalid(
+                        "restore the original owner and network to confirm a deposit".into(),
+                    ));
+                }
                 let receipt = super::ledger_block(&receipt)?.to_string();
-                let subaccount = self
-                    .deposit_subaccount(profile, operation.request.pool)
-                    .await
-                    .map_err(SupplyError::Unavailable)?;
+                let send = liquidium_pipeline_connectors::outbound::IcpSend::from_prepared(&prepared)
+                    .map_err(SupplyError::Invalid)?;
+                let subaccount = operation
+                    .saved_deposit_subaccount(&send)
+                    .map_err(SupplyError::Invalid)?
+                    .to_vec();
                 operation.restart_review();
                 SupplyPhase::Crediting {
                     profile,
