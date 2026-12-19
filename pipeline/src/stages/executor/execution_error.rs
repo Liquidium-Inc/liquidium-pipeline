@@ -1,11 +1,7 @@
-use candid::Principal;
-
 use super::supply_submission::SupplySubmissionError;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ExecutionError {
-    #[error("could not check manual supply for pool {pool}: {source}")]
-    CheckManualSupply { pool: Principal, source: anyhow::Error },
     #[error("could not encode wallet liquidation request: {0}")]
     EncodeWalletRequest(#[from] candid::Error),
     #[error("failed to persist liquidation intent {intent_id}: {source}")]

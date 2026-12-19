@@ -1,3 +1,4 @@
+mod accounting;
 mod commands;
 mod config;
 mod constants;
@@ -102,10 +103,8 @@ enum Commands {
         /// Source account: "main", "trader", "recovery", or "bridge" (non-interactive)
         #[arg(long)]
         source: Option<String>,
-        /// Destination:
-        /// - ICP assets: "main", "trader", "recovery", "bridge", or full Account string
-        /// - native ICP: also a 64-hex ledger account id (exchange deposit addresses)
-        /// - EVM assets: "main", "bridge", or 0x... address
+        /// Sends ICP assets to main, resupply, trader, recovery, bridge or an account address.
+        /// Accepts a ledger account ID for native ICP and main, bridge or a chain address for other chains.
         #[arg(long)]
         destination: Option<String>,
         // Asset symbol (e.g., "ckUSDT") or "all" (non-interactive)
@@ -249,6 +248,19 @@ enum Commands {
         action: Option<SupplyReconcileAction>,
     },
 
+    /// Closes a failed supply payout only after verifying that retries ended and no payment landed.
+    SupplyCollateralAbsent {
+        id: u128,
+        #[arg(long)]
+        db_path: PathBuf,
+        /// Identifies the terminal Lending outflow with no remaining retries.
+        #[arg(long)]
+        lending_evidence: String,
+        /// Identifies the ledger history checked for the missing payout.
+        #[arg(long)]
+        ledger_evidence: String,
+    },
+
     /// Records an operator's verified absence of a wallet liquidation while the daemon is stopped.
     WalletIntentAbsent {
         id: String,
@@ -275,7 +287,7 @@ enum Commands {
         action: SupplyHoldingAction,
     },
 
-    /// Reconciles a saved Main wallet withdrawal against ledger evidence.
+    /// Reconciles a saved Main or Trader wallet withdrawal against ledger evidence.
     MainWithdrawalReconcile {
         id: String,
         #[command(subcommand)]
@@ -300,7 +312,7 @@ enum Commands {
 enum SupplyReconcileAction {
     /// Rechecks the saved operation without sending a new withdrawal.
     Recheck,
-    /// Records a verified funding block, Lending outflow ID, or payout block.
+    /// Records a verified funding block or Lending outflow ID.
     Landed { receipt: String },
     /// Records that the expired funding transfer or withdrawal did not happen.
     Absent,
@@ -512,7 +524,7 @@ async fn main() -> ExitCode {
                     }
                     _ => {
                         eprintln!(
-                            "Missing flags. Required for non-interactive: --source <main|trader|recovery|bridge> --destination <main|trader|recovery|bridge|ACCOUNT|0xEVM_ADDRESS> --asset <SYMBOL|all> --amount <DECIMAL|all>.\nRun without flags to use the interactive wizard."
+                            "Missing flags. Required for non-interactive: --source <main|trader|recovery|bridge> --destination <main|resupply|trader|recovery|bridge|ACCOUNT|0xEVM_ADDRESS> --asset <SYMBOL|all> --amount <DECIMAL|all>.\nRun without flags to use the interactive wizard."
                         );
                         ExitCode::FAILURE
                     }
@@ -644,6 +656,36 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Commands::SupplyCollateralAbsent {
+            id,
+            db_path,
+            lending_evidence,
+            ledger_evidence,
+        } => {
+            let result: anyhow::Result<()> = async {
+                anyhow::ensure!(db_path.is_file(), "execution journal does not exist");
+                let Some(_lease) = control_plane::try_acquire_db_lock(&db_path)? else {
+                    anyhow::bail!("stop the daemon before closing a collateral payout");
+                };
+                let path = db_path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid journal path"))?;
+                let db = persistance::sqlite::SqliteWalStore::new(path)?;
+                stages::settlement_watcher::record_collateral_absence(&db, id, &lending_evidence, &ledger_evidence)
+                    .await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    println!("Recorded terminal collateral failure for liquidation {id}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Collateral reconciliation failed: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::WalletIntentAbsent {
             id,
             db_path,
@@ -704,7 +746,7 @@ async fn main() -> ExitCode {
             }
         }
         Commands::MainWithdrawalReconcile { id, action } => {
-            use persistance::main_wallet::MainWithdrawalResolution;
+            use persistance::main_transfers::MainWithdrawalResolution;
 
             let resolution = match action {
                 MainWithdrawalAction::Landed { block } => MainWithdrawalResolution::Landed { block },

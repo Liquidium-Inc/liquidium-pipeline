@@ -950,6 +950,8 @@ mod tests {
             ),
             liquidator_identity: Arc::new(AnonymousIdentity {}),
             trader_identity: Arc::new(AnonymousIdentity {}),
+            resupply_identity: Arc::new(AnonymousIdentity {}),
+            resupply_principal: Principal::from_slice(&[21]),
             bridge_ic_identity: Arc::new(AnonymousIdentity {}),
             liquidator_principal: Principal::from_text("aaaaa-aa").expect("principal"),
             trader_principal: Principal::from_text("2vxsx-fae").expect("principal"),

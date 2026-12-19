@@ -10,7 +10,10 @@ use std::{
 
 use async_trait::async_trait;
 use candid::{Nat, Principal};
-use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
+use liquidium_pipeline_connectors::{
+    backend::ledger_history_backend::{AccountEntry, LedgerParty, LedgerTransfer, MockLedgerHistoryBackend},
+    pipeline_agent::MockPipelineAgent,
+};
 use liquidium_pipeline_core::{
     account::model::ChainAccount,
     tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
@@ -135,6 +138,7 @@ impl TestWal {
                 payload: FinalizerMetaPayload::RecoverySweep(state),
             }),
             share_holding: None,
+            shortfall_since: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
             last_retry_reason: None,
@@ -168,12 +172,22 @@ impl TestWal {
 
 #[async_trait]
 impl WalStore for TestWal {
-    async fn manual_supply_busy(&self, _pool: Principal) -> anyhow::Result<bool> {
+    async fn pending_supply_share_change(&self, _pool: Principal) -> anyhow::Result<bool> {
         Ok(false)
     }
 
-    async fn pending_supply_share_change(&self, _pool: Principal) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn save_holding(
+        &self,
+        prior: &LiqResultRecord,
+        next: &LiqResultRecord,
+        attempt: Option<crate::persistance::HoldingAttempt>,
+    ) -> anyhow::Result<()> {
+        assert!(attempt.is_none());
+        let mut saved = self.row.lock().expect("WAL lock");
+        let row = saved.as_mut().expect("WAL row");
+        anyhow::ensure!(row.id == prior.id && row.status == prior.status && row.meta_json == prior.meta_json);
+        *row = next.clone();
+        Ok(())
     }
 
     async fn upsert_result(&self, row: LiqResultRecord) -> anyhow::Result<()> {
@@ -222,6 +236,7 @@ impl WalStore for TestWal {
 struct BatchWal {
     rows: Mutex<Vec<LiqResultRecord>>,
     recovery_writes_to_fail: AtomicUsize,
+    fail_reads: bool,
 }
 
 impl BatchWal {
@@ -229,6 +244,7 @@ impl BatchWal {
         Self {
             rows: Mutex::new(receipts.into_iter().map(row_for_receipt).collect()),
             recovery_writes_to_fail: AtomicUsize::new(0),
+            fail_reads: false,
         }
     }
 
@@ -289,10 +305,6 @@ impl BatchWal {
 
 #[async_trait]
 impl WalStore for BatchWal {
-    async fn manual_supply_busy(&self, _pool: Principal) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
     async fn pending_supply_share_change(&self, _pool: Principal) -> anyhow::Result<bool> {
         Ok(false)
     }
@@ -305,7 +317,7 @@ impl WalStore for BatchWal {
                 matches!(
                     meta.payload,
                     FinalizerMetaPayload::RecoverySweep(RecoverySweepState {
-                        status: RecoverySweepStatus::ReadyToSubmit,
+                        status: RecoverySweepStatus::ReadyToSubmit | RecoverySweepStatus::OperatorRequired,
                         ..
                     })
                 )
@@ -328,6 +340,7 @@ impl WalStore for BatchWal {
     }
 
     async fn get_result(&self, liq_id: &str) -> anyhow::Result<Option<LiqResultRecord>> {
+        anyhow::ensure!(!self.fail_reads, "injected journal read failure");
         Ok(self
             .rows
             .lock()
@@ -877,6 +890,146 @@ fn recovery_retry_stage(
 }
 
 #[tokio::test]
+async fn unexpected_tokens_for_an_old_trader_remain_releasable_for_verification() {
+    use crate::operator::{ReconcileAction, ReconcileRequest};
+    use crate::persistance::{FinalizerRetryReason, sqlite::SqliteWalStore};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let wal = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+    let mut previous = receipt();
+    previous.request.liquidation.collateral_share_receiver = Some(Principal::from_slice(&[8]));
+    let mut result = previous.liquidation_result.take().unwrap();
+    result.collateral_asset = AssetType::CkAsset(Principal::from_text(ICP_LEDGER_PRINCIPAL).unwrap());
+    result.collateral_tx.tx_id = Some("123".into());
+    let mut row = row_for_receipt(ExecutionReceipt::from_result(previous.request, result));
+    let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+    wrapper.recovery_preparation_failures = MAX_RECOVERY_PREPARATION_FAILURES - 1;
+    encode_meta(&mut row, &wrapper).unwrap();
+    wal.upsert_result(row).await.unwrap();
+    let trader = recovery_account().owner;
+    let venue = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+    let finalizer = Arc::new(
+        finalizer(vec![venue.clone()]).with_recovery_sweep(Arc::new(MockTransferActions::new()), recovery_account()),
+    );
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_update::<Nat>()
+        .once()
+        .return_once(|_, _, _| Ok(TOTAL_PAY.into()));
+    let stage = FinalizeStage::new(
+        wal.clone(),
+        finalizer.clone(),
+        Arc::new(SimpleProfitCalculator),
+        Arc::new(agent),
+        Principal::anonymous(),
+        0,
+        0,
+    )
+    .with_trader(trader);
+    assert!(stage.process(&()).await.unwrap().is_empty());
+    let parked = wal.get_result("7").await.unwrap().unwrap();
+    assert_eq!(parked.status, ResultStatus::OperatorRequired);
+    let saved = decode_receipt_wrapper(&parked).unwrap().unwrap();
+    assert_eq!(saved.last_retry_reason, Some(FinalizerRetryReason::RecoveryPreparation));
+    assert!(saved.meta_v2.is_none());
+    assert_eq!(venue.calls(), 0);
+    finalizer
+        .reconcile(
+            wal.as_ref(),
+            &ReconcileRequest {
+                liq_id: "7".into(),
+                leg_id: None,
+                action: ReconcileAction::Release,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        wal.get_result("7").await.unwrap().unwrap().status,
+        ResultStatus::Enqueued
+    );
+}
+
+#[tokio::test]
+async fn unexpected_tokens_require_the_exact_trader_credit_before_recovery() {
+    let trader = recovery_account().owner;
+    let pool = Principal::from_slice(&[9]);
+    let ledger = Principal::from_text(ICP_LEDGER_PRINCIPAL).unwrap();
+    let mut request = receipt().request;
+    let profile = Principal::from_slice(&[8]);
+    request.funding = crate::liquidation::funding_policy::SelectedFunding::Supply { profile };
+    request.liquidation.collateral_share_receiver = Some(profile);
+    request.liquidation.collateral_pool_id = pool;
+    request.liquidation.receiver_address = trader;
+    let mut result = receipt().liquidation_result.unwrap();
+    result.collateral_asset = AssetType::CkAsset(ledger);
+    result.collateral_tx.tx_id = Some("123".into());
+    let receipt = ExecutionReceipt::from_result(request, result);
+    for (from, to, amount, index, matches) in [
+        (pool, trader, TOTAL_PAY, 123, true),
+        (pool, trader, TOTAL_PAY - 1, 123, false),
+        (pool, trader, TOTAL_PAY, 122, false),
+        (pool, profile, TOTAL_PAY, 123, false),
+        (profile, trader, TOTAL_PAY, 123, false),
+    ] {
+        let wal = Arc::new(BatchWal::new([receipt.clone()]));
+        let mut history = MockLedgerHistoryBackend::new();
+        history
+            .expect_replicated_page()
+            .once()
+            .return_once(move |asset, account, before, limit| {
+                assert_eq!((asset, account, before, limit), (ledger, trader.into(), Some(124), 1));
+                let transfer = LedgerTransfer {
+                    index,
+                    from: LedgerParty::Account(from.into()),
+                    to: LedgerParty::Account(to.into()),
+                    amount: amount.into(),
+                    memo: None,
+                    timestamp_nanos: None,
+                };
+                Ok(vec![AccountEntry {
+                    index,
+                    transfer: Some((transfer, None)),
+                    created_at: None,
+                    timestamp_nanos: None,
+                    other: None,
+                }])
+            });
+        let mut transfers = MockTransferActions::new();
+        if matches {
+            transfers.expect_transfer().once().return_once(|_, _, amount| {
+                assert_eq!(amount, Nat::from(TOTAL_PAY - 10_000));
+                Ok("recovery-block".into())
+            });
+        }
+        let venue = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+        let finalizer = finalizer(vec![venue.clone()])
+            .with_payout_history(Arc::new(history))
+            .with_recovery_sweep(Arc::new(transfers), recovery_account());
+        let stage = FinalizeStage::new(
+            wal.clone(),
+            Arc::new(finalizer),
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(MockPipelineAgent::new()),
+            Principal::anonymous(),
+            5,
+            120,
+        );
+        let outcomes = stage.process(&()).await.unwrap();
+        if matches {
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(wal.status(7), ResultStatus::Succeeded);
+            assert!(stage.process(&()).await.unwrap().is_empty());
+        } else {
+            assert!(outcomes.is_empty());
+            assert_eq!(wal.status(7), ResultStatus::FailedRetryable);
+            assert!(decode_receipt_wrapper(&wal.row(7)).unwrap().unwrap().meta_v2.is_none());
+        }
+        assert_eq!(venue.previews(), 0);
+        assert_eq!(venue.calls(), 0);
+    }
+}
+
+#[tokio::test]
 async fn below_minimum_route_sweeps_exact_collateral_minus_fee_to_recovery() {
     let receipt = receipt();
     let wal = TestWal::with_receipt(&receipt);
@@ -1106,6 +1259,92 @@ mod cketh_bridge_minimum {
 }
 
 #[tokio::test]
+async fn sqlite_route_write_failures_retry_and_alert_without_submitting() {
+    use diesel::{Connection, SqliteConnection, connection::SimpleConnection};
+    for recovery in [false, true] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let wal = Arc::new(crate::persistance::sqlite::SqliteWalStore::new(path).unwrap());
+        let mut initial = row_for_receipt(receipt());
+        initial.error_count = MAX_FINALIZER_ERRORS;
+        initial.status = ResultStatus::FailedRetryable;
+        let mut wrapper = decode_receipt_wrapper(&initial).unwrap().unwrap();
+        wrapper.no_route_since = Some(crate::utils::now_ts() - 10);
+        wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::NoRoute);
+        encode_meta(&mut initial, &wrapper).unwrap();
+        wal.upsert_result(initial).await.unwrap();
+        let mut conn = SqliteConnection::establish(path).unwrap();
+        conn.batch_execute(
+            "CREATE TRIGGER reject_all BEFORE UPDATE ON liquidation_results
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;
+                 CREATE TRIGGER reject_plan BEFORE UPDATE ON liquidation_results
+                 WHEN json_extract(NEW.meta_json, '$.meta_v2') IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'route write unavailable'); END;",
+        )
+        .unwrap();
+        let adapter = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+        let (config, limit, alert) = if recovery {
+            (
+                below_mexc_minimum_config(),
+                MAX_RECOVERY_PREPARATION_FAILURES,
+                "recovery_preparation_exhausted",
+            )
+        } else {
+            (planner_config(), MAX_FINALIZER_ERRORS as u32, "route_admission")
+        };
+        let finalizer = MultiVenueFinalizer::new(vec![adapter.clone()], config)
+            .unwrap()
+            .with_recovery_sweep(Arc::new(MockTransferActions::new()), recovery_account());
+        let watchdog = Arc::new(RecordingWatchdog::default());
+        let mut agent = MockPipelineAgent::new();
+        agent.expect_call_update::<Nat>().returning(|_, method, _| {
+            assert_eq!(method, "icrc1_balance_of");
+            Ok(TOTAL_PAY.into())
+        });
+        let stage = FinalizeStage::new(
+            wal.clone(),
+            Arc::new(finalizer),
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(agent),
+            Principal::anonymous(),
+            0,
+            0,
+        )
+        .with_trader(Principal::anonymous())
+        .with_watchdog(watchdog.clone());
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        assert_eq!(
+            watchdog.alerts(),
+            vec![("7".into(), "route_journal_unavailable".into())]
+        );
+        watchdog.0.lock().unwrap().clear();
+        conn.batch_execute("DROP TRIGGER reject_all").unwrap();
+        for attempt in 1..=limit {
+            assert!(stage.process(&()).await.unwrap().is_empty());
+            let mut row = wal.get_result("7").await.unwrap().unwrap();
+            let meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+            assert!(meta.meta_v2.is_none());
+            assert_eq!(meta.no_route_since, wrapper.no_route_since);
+            assert_eq!(adapter.calls(), 0);
+            if attempt < limit {
+                assert_eq!(row.status, ResultStatus::FailedRetryable);
+                assert!(watchdog.alerts().is_empty());
+                if recovery {
+                    assert_eq!(meta.recovery_preparation_failures, attempt);
+                    row.updated_at = 0;
+                    wal.upsert_result(row).await.unwrap();
+                } else {
+                    assert_eq!(row.error_count, attempt as i32);
+                }
+            } else {
+                assert_eq!(row.status, ResultStatus::OperatorRequired);
+                assert_eq!(watchdog.alerts(), vec![("7".into(), alert.into())]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn recovery_preparation_failure_waits_across_restart_then_sweeps_once() {
     for expired in [false, true] {
         let wal = recovery_retry_wal(expired);
@@ -1259,13 +1498,100 @@ async fn recovery_preparation_exhausts_its_own_budget_and_alerts_without_transfe
 }
 
 #[tokio::test]
+async fn losing_capacity_during_a_quote_leaves_no_claim_and_a_saved_route_resumes_without_a_balance_read() {
+    use crate::liquidation::funding_policy::SelectedFunding;
+    for funding in [
+        SelectedFunding::Wallet,
+        SelectedFunding::Supply {
+            profile: Principal::management_canister(),
+        },
+    ] {
+        for mut receipt in [receipt(), held_receipt(None)] {
+            receipt.request.funding = funding;
+            receipt.request.liquidation.collateral_share_receiver =
+                receipt.liquidation_result.as_ref().unwrap().collateral_share_receiver;
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let wal = Arc::new(crate::persistance::sqlite::SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+            let mut row = row_for_receipt(receipt.clone());
+            if let Some(profile) = receipt.request.liquidation.collateral_share_receiver {
+                let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+                let mut holding = crate::persistance::ShareHolding::new(
+                    profile,
+                    receipt.request.liquidation.collateral_pool_id,
+                    TOTAL_PAY.into(),
+                    0,
+                );
+                holding.withdrawn = TOTAL_PAY.into();
+                holding.released_at = Some(1);
+                meta.share_holding = Some(holding);
+                encode_meta(&mut row, &meta).unwrap();
+            }
+            wal.upsert_result(row).await.unwrap();
+            let mexc = Arc::new(ScriptedAdapter::new(
+                MEXC_VENUE_ID,
+                None,
+                vec![VenueLegStatus::Running, VenueLegStatus::Completed],
+            ));
+            let mut agent = MockPipelineAgent::new();
+            for balance in [TOTAL_PAY, 0, TOTAL_PAY, TOTAL_PAY] {
+                agent
+                    .expect_call_update::<Nat>()
+                    .once()
+                    .return_once(move |_, method, _| {
+                        assert_eq!(method, "icrc1_balance_of");
+                        Ok(balance.into())
+                    });
+            }
+            let stage = FinalizeStage::new(
+                wal.clone(),
+                Arc::new(finalizer(vec![mexc.clone()])),
+                Arc::new(SimpleProfitCalculator),
+                Arc::new(agent),
+                Principal::anonymous(),
+                0,
+                0,
+            )
+            .with_trader(Principal::anonymous());
+            assert!(stage.process(&()).await.unwrap().is_empty());
+            assert!(mexc.previews() > 0);
+            assert_eq!(mexc.calls(), 0);
+            let row = wal.get_result("7").await.unwrap().unwrap();
+            let meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+            assert!(meta.meta_v2.is_none());
+            assert!(meta.shortfall_since.is_some());
+            assert_eq!(
+                (row.status, row.error_count, row.attempt),
+                (ResultStatus::Enqueued, 0, 0)
+            );
+            assert!(stage.process(&()).await.unwrap().is_empty());
+            let row = wal.get_result("7").await.unwrap().unwrap();
+            let meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+            assert!(meta.shortfall_since.is_none());
+            assert!(meta.meta_v2.is_some());
+            assert_eq!(mexc.calls(), 1);
+            let quotes = mexc.previews();
+            assert_eq!(stage.process(&()).await.unwrap().len(), 1);
+            assert_eq!(mexc.previews(), quotes);
+            assert_eq!(mexc.calls(), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
     for mut receipt in [receipt(), held_receipt(None)] {
         receipt.request.liquidation.collateral_share_receiver =
             receipt.liquidation_result.as_ref().unwrap().collateral_share_receiver;
-        let wal = Arc::new(BatchWal::new([receipt.clone()]));
-        wal.update_row(7, |row| {
-            let mut wrapper = decode_receipt_wrapper(row).unwrap().unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let wal = Arc::new(crate::persistance::sqlite::SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+        let mut row = row_for_receipt(receipt.clone());
+        let mut agent = MockPipelineAgent::new();
+        {
+            let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+            agent.expect_call_update::<Nat>().times(2).returning(|_, method, _| {
+                assert_eq!(method, "icrc1_balance_of");
+                Ok(TOTAL_PAY.into())
+            });
             if let Some(profile) = receipt.request.liquidation.collateral_share_receiver {
                 let mut holding = crate::persistance::ShareHolding::new(
                     profile,
@@ -1274,7 +1600,6 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
                     0,
                 );
                 holding.withdrawn = Nat::from(TOTAL_PAY);
-                holding.arrived = Nat::from(TOTAL_PAY);
                 holding.released_at = Some(crate::utils::now_ts() - 7_200);
                 wrapper.share_holding = Some(holding);
             }
@@ -1283,8 +1608,9 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
             row.error_count = MAX_FINALIZER_ERRORS;
             row.updated_at = crate::utils::now_ts();
             row.last_error = Some("Kraken unavailable".to_string());
-            encode_meta(row, &wrapper).unwrap();
-        });
+            encode_meta(&mut row, &wrapper).unwrap();
+        }
+        wal.upsert_result(row).await.unwrap();
         let mexc = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
         let destination = recovery_account();
         let expected_destination = ic_ledger_types::AccountIdentifier::new(
@@ -1301,7 +1627,10 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
                 assert_eq!(token.symbol(), "ICP");
                 assert_eq!(account, &ChainAccount::IcpLedger(expected_destination.clone()));
                 assert_eq!(amount, Nat::from(TOTAL_PAY - 10_000));
-                let wrapper = decode_receipt_wrapper(&observed_wal.row(7)).unwrap().unwrap();
+                let row = futures::executor::block_on(observed_wal.get_result("7"))
+                    .unwrap()
+                    .unwrap();
+                let wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
                 let FinalizerMetaPayload::RecoverySweep(state) = wrapper.meta_v2.unwrap().payload else {
                     panic!("the recovery transfer must be committed before submission");
                 };
@@ -1314,11 +1643,12 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
             wal.clone(),
             finalizer,
             Arc::new(SimpleProfitCalculator),
-            Arc::new(MockPipelineAgent::new()),
+            Arc::new(agent),
             Principal::anonymous(),
             5,
             120,
-        );
+        )
+        .with_trader(Principal::anonymous());
 
         let outcomes = stage.process(&()).await.expect("automatic recovery");
         assert_eq!(outcomes.len(), 1);
@@ -1326,7 +1656,10 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
         let note = outcomes[0].note().unwrap();
         assert!(note.contains("two hours") && note.contains("Kraken unavailable"));
         assert!(note.contains("timeout-recovery-block"));
-        assert_eq!(wal.status(7), ResultStatus::Succeeded);
+        assert_eq!(
+            wal.get_result("7").await.unwrap().unwrap().status,
+            ResultStatus::Succeeded
+        );
         assert_eq!(mexc.previews(), 0, "no more route searches at the deadline");
         assert_eq!(mexc.calls(), 0);
         assert!(stage.process(&()).await.unwrap().is_empty());
@@ -1494,6 +1827,13 @@ async fn ambiguous_recovery_transfer_error_parks_the_sweep() {
     assert!(!result.finalized);
     let state = committed_recovery_state(&wal);
     assert_eq!(state.status, RecoverySweepStatus::OperatorRequired);
+    let meta = wal.wrapper();
+    let ledger = crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset).unwrap();
+    assert_eq!(
+        crate::accounting::trader::debit(&meta, ledger),
+        Some(Nat::from(TOTAL_PAY))
+    );
+    assert!(finalizer.finalize(&wal, meta.receipt).await.unwrap().operator_required);
     assert!(
         state
             .last_error
@@ -1511,6 +1851,39 @@ async fn ambiguous_recovery_transfer_error_parks_the_sweep() {
         state.last_error
     );
     assert_eq!(watchdog.alerts().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_journal_reads_and_writes_at_retry_exhaustion_preserve_an_uncertain_sweep() {
+    for fail_reads in [false, true] {
+        let saved = TestWal::with_recovery_sweep(&receipt(), RecoverySweepStatus::ReadyToSubmit).wrapper();
+        let wal = Arc::new(BatchWal {
+            fail_reads,
+            ..BatchWal::new([receipt()])
+        });
+        wal.update_row(7, |row| {
+            row.error_count = MAX_FINALIZER_ERRORS - 1;
+            encode_meta(row, &saved).unwrap();
+        });
+        wal.recovery_writes_to_fail
+            .store(usize::from(!fail_reads), Ordering::SeqCst);
+        let stage = recovery_retry_stage(
+            wal.clone(),
+            Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, vec![])),
+            Arc::new(MockTransferActions::new()),
+            Arc::new(RecordingWatchdog::default()),
+        );
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        assert_eq!(wal.recovery_writes_to_fail.load(Ordering::SeqCst), 0);
+        assert_eq!(wal.status(7), ResultStatus::OperatorRequired);
+        let meta = decode_receipt_wrapper(&wal.row(7)).unwrap().unwrap();
+        let ledger =
+            crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset).unwrap();
+        assert_eq!(
+            crate::accounting::trader::debit(&meta, ledger),
+            Some(Nat::from(TOTAL_PAY))
+        );
+    }
 }
 
 /// A refusal the ledger decided is not ambiguous: nothing moved, and the
@@ -1537,7 +1910,17 @@ async fn rejected_recovery_transfer_is_parked_as_having_moved_nothing() {
 
     assert!(result.operator_required);
     let state = committed_recovery_state(&wal);
-    assert_eq!(state.status, RecoverySweepStatus::OperatorRequired);
+    assert_eq!(state.status, RecoverySweepStatus::Rejected);
+    let meta = wal.wrapper();
+    let ledger = crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset).unwrap();
+    assert_eq!(crate::accounting::trader::debit(&meta, ledger), Some(Nat::from(0u8)));
+    let mut invalid = meta.clone();
+    invalid.meta_v2.as_mut().unwrap().version += 1;
+    assert_eq!(
+        crate::accounting::trader::debit(&invalid, ledger),
+        Some(Nat::from(TOTAL_PAY))
+    );
+    assert!(finalizer.finalize(&wal, meta.receipt).await.unwrap().operator_required);
     assert!(state.txid.is_none());
     let reported = state.last_error.expect("refusal must be recorded");
     assert!(
@@ -2272,6 +2655,7 @@ async fn committed_legacy_state_is_rejected_without_being_upgraded() {
         venue_execution: None,
         meta_v2: None,
         share_holding: None,
+        shortfall_since: None,
         no_route_since: None,
         recovery_preparation_failures: 0,
         last_retry_reason: None,
@@ -2853,7 +3237,6 @@ mod share_row_reconcile {
             amount: Nat::from(40_000u64),
             shares_before: Nat::from(777u64),
             expiry_timestamp: Some(61),
-            after_index: 5,
             at: 1,
         }
     }
@@ -2870,21 +3253,36 @@ mod share_row_reconcile {
         (receipt, wal)
     }
 
-    /// A release would send a mismatch row to a swap that fails for good. The row stays parked for both kinds.
+    #[tokio::test]
+    async fn release_retries_a_parked_token_verification_without_confirming_the_payment() {
+        let mut fallback = share_request_receipt();
+        let mut result = fallback.liquidation_result.take().unwrap();
+        result.collateral_asset = AssetType::CkAsset(Principal::from_text(ICP_LEDGER_PRINCIPAL).unwrap());
+        result.collateral_tx.tx_id = Some("123".into());
+        let receipt = ExecutionReceipt::from_result(fallback.request, result);
+        let mut wrapper = LiqMetaWrapper::new(receipt.clone());
+        wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation);
+        let wal = parked(wrapper);
+        one_venue_finalizer()
+            .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
+            .await
+            .unwrap();
+        assert_eq!(status(&wal), ResultStatus::Enqueued);
+        assert!(wal.wrapper().meta_v2.is_none());
+    }
+
+    /// Refuses a release when a mismatch has no token recovery in progress.
     #[tokio::test]
     async fn a_release_of_a_payout_mismatch_row_is_refused_and_the_row_stays_parked() {
         use crate::liquidation::collateral_payout_utils::CollateralPayoutError;
 
         let credited = Principal::management_canister();
-        for (mismatch, expected) in [
-            (CollateralPayoutError::MissingShareProfile, "liquidator's main account"),
-            (
-                CollateralPayoutError::WrongProfile {
-                    requested: Principal::anonymous(),
-                    credited,
-                },
-                "does not mean that tokens arrived in the main account",
-            ),
+        for mismatch in [
+            CollateralPayoutError::MissingShareProfile,
+            CollateralPayoutError::WrongProfile {
+                requested: Principal::anonymous(),
+                credited,
+            },
         ] {
             let mut receipt = share_request_receipt();
             receipt.status = ExecutionStatus::CollateralPayoutMismatch(mismatch);
@@ -2901,7 +3299,10 @@ mod share_row_reconcile {
                 .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
                 .await
                 .expect_err("the release is refused");
-            assert!(error.contains(expected), "{error}");
+            assert!(
+                error.contains(&receipt.request.liquidation.receiver_address.to_text()),
+                "{error}"
+            );
             assert_eq!(status(&wal), ResultStatus::OperatorRequired);
         }
     }
@@ -2924,6 +3325,29 @@ mod share_row_reconcile {
             .expect("release");
         assert_eq!(status(&wal), ResultStatus::HeldAsShares);
         assert_eq!(wal.wrapper().share_holding.expect("share holding").next_try_at, 0);
+    }
+
+    #[tokio::test]
+    async fn release_restarts_only_an_unattributed_initial_share_lookup() {
+        for (withdrawn, shares, expected) in [(0u8, None, None), (1, None, Some(99)), (0, Some(50u8), Some(99))] {
+            let (receipt, wal) = parked_holding(None);
+            let mut wrapper = wal.wrapper();
+            let holding = wrapper.share_holding.as_mut().unwrap();
+            holding.share_event_cursor = Some(99);
+            holding.withdrawn = withdrawn.into();
+            holding.earmarked_shares = shares.map(Nat::from);
+            wal.replace_wrapper(&wrapper);
+            one_venue_finalizer()
+                .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
+                .await
+                .unwrap();
+            let holding = wal.wrapper().share_holding.unwrap();
+            assert_eq!(holding.share_event_cursor, expected);
+            assert_eq!(holding.held_since, 1);
+            assert_eq!(holding.withdrawn, withdrawn);
+            assert_eq!(holding.earmarked_shares, shares.map(Nat::from));
+            assert_eq!(status(&wal), ResultStatus::HeldAsShares);
+        }
     }
 
     /// A share row parked after failed recovery writes keeps an old deadline. The release must clear it,
@@ -2986,7 +3410,7 @@ mod share_row_reconcile {
     }
 
     #[tokio::test]
-    async fn the_answer_landed_counts_the_withdraw_and_waits_for_its_payout() {
+    async fn landed_without_evidence_keeps_the_withdrawal_parked() {
         let (receipt, wal) = parked_holding(Some(unknown_withdraw()));
         let answer = ReconcileAction::Answer(OperatorDecision::Landed {
             receipt: "withdraw_9".to_string(),
@@ -2994,37 +3418,11 @@ mod share_row_reconcile {
         one_venue_finalizer()
             .reconcile(&wal, &request(&receipt, answer))
             .await
-            .expect("landed");
+            .unwrap_err();
         let holding = wal.wrapper().share_holding.expect("share holding");
-        assert_eq!(status(&wal), ResultStatus::HeldAsShares);
-        assert_eq!(holding.withdrawn, Nat::from(40_000u64));
-        assert!(matches!(
-            holding.open,
-            Some(OpenWithdraw::Accepted { ref outflow_id, ref amount, after_index: 5, .. })
-                if outflow_id == "withdraw_9" && *amount == Nat::from(40_000u64)
-        ));
-    }
-
-    /// The amount already left the position. Thus a release waits for the payout, without a new withdraw.
-    #[tokio::test]
-    async fn a_release_of_a_late_payout_waits_for_it_again() {
-        let late = OpenWithdraw::Accepted {
-            outflow_id: "withdraw_3".to_string(),
-            amount: Nat::from(40_000u64),
-            after_index: 5,
-            at: 1,
-        };
-        let (receipt, wal) = parked_holding(Some(late));
-        one_venue_finalizer()
-            .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
-            .await
-            .expect("release");
-        let holding = wal.wrapper().share_holding.expect("share holding");
-        assert_eq!(status(&wal), ResultStatus::HeldAsShares);
-        assert!(matches!(
-            holding.open,
-            Some(OpenWithdraw::Accepted { ref outflow_id, at, .. }) if outflow_id == "withdraw_3" && at > 1
-        ));
+        assert_eq!(status(&wal), ResultStatus::OperatorRequired);
+        assert_eq!(holding.withdrawn, 0u8);
+        assert_eq!(holding.open, Some(unknown_withdraw()));
     }
 
     #[tokio::test]
@@ -3037,7 +3435,12 @@ mod share_row_reconcile {
             .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
             .await
             .expect("release");
-        assert!(report.contains("paid the collateral as tokens"), "{report}");
+        let receiver = receipt.request.liquidation.receiver_address;
+        assert!(
+            report.contains(&format!("requested token receiver {receiver}")),
+            "{report}"
+        );
+        assert!(report.contains("swaps spend collateral from Trader"), "{report}");
         assert_eq!(status(&wal), ResultStatus::Enqueued);
     }
 
@@ -3063,4 +3466,39 @@ mod share_row_reconcile {
             assert_eq!(status(&wal), ResultStatus::OperatorRequired);
         }
     }
+}
+
+#[tokio::test]
+async fn releasing_a_trader_shortfall_requeues_only_the_swap() {
+    use crate::operator::{ReconcileAction, ReconcileRequest};
+
+    let mut receipt = held_receipt(None);
+    receipt.request.liquidation.collateral_share_receiver = Some(Principal::management_canister());
+    let wal = BatchWal::new([receipt.clone()]);
+    wal.update_row(7, |row| {
+        let mut meta = decode_receipt_wrapper(row).unwrap().unwrap();
+        let mut holding = crate::persistance::ShareHolding::new(
+            Principal::management_canister(),
+            receipt.request.liquidation.collateral_pool_id,
+            TOTAL_PAY.into(),
+            0,
+        );
+        holding.withdrawn = TOTAL_PAY.into();
+        meta.shortfall_since = Some(1);
+        meta.share_holding = Some(holding);
+        row.status = ResultStatus::OperatorRequired;
+        encode_meta(row, &meta).unwrap();
+    });
+    let venue = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+    let request = ReconcileRequest {
+        liq_id: "7".into(),
+        leg_id: None,
+        action: ReconcileAction::Release,
+    };
+    finalizer(vec![venue]).reconcile(&wal, &request).await.unwrap();
+    let row = wal.row(7);
+    assert_eq!(row.status, ResultStatus::Enqueued);
+    let holding = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding.unwrap();
+    assert_eq!(holding.withdrawn, TOTAL_PAY);
+    assert_eq!(decode_receipt_wrapper(&row).unwrap().unwrap().shortfall_since, None);
 }

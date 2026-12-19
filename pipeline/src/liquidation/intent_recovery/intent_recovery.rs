@@ -1,13 +1,16 @@
 //! Finds the result of a liquidation call whose answer the bot did not get, and makes the missing row.
 //! The offer transfer on the debt ledger has the liquidation id as memo, so the ledger connects the journal entry to the canister result.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use candid::Principal;
+use futures::{FutureExt, StreamExt, stream};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::backend::ledger_history_backend::LedgerHistoryBackend;
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
+use tokio::time::timeout;
 use tracing::{info, warn};
 
 use crate::executors::executor::ExecutorRequest;
@@ -20,6 +23,8 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 
 #[path = "offer_matching.rs"]
 mod offer_matching;
+#[path = "wallet_ingress.rs"]
+mod wallet_ingress;
 #[path = "supply_ingress.rs"]
 mod supply_ingress;
 pub(crate) use supply_ingress::SupplyIntentDecision;
@@ -27,8 +32,27 @@ use offer_matching::{OfferQuery, OfferTransfer, choose_offer, confirms, offer_ca
 
 /// How many of the newest transactions of the liquidator one search reads.
 const OFFER_SCAN_DEPTH: u64 = 200;
+const RECOVERY_CONCURRENCY: usize = 8;
+const REQUEST_BUDGET: Duration = Duration::from_secs(25);
 /// The recovery leaves an older entry to an operator, who possibly moved its collateral by hand already.
 const MAX_ENTRY_AGE_SECS: i64 = 7 * 24 * 3_600;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Interruption {
+    #[error("timed out")]
+    Timeout,
+    #[error("panicked")]
+    Panic,
+}
+
+/// Bounds a single operation so its caller can continue from the journal after interruption.
+pub(crate) async fn bounded<T>(budget: Duration, work: impl Future<Output = T>) -> Result<T, Interruption> {
+    std::panic::AssertUnwindSafe(timeout(budget, work))
+        .catch_unwind()
+        .await
+        .map_err(|_| Interruption::Panic)?
+        .map_err(|_| Interruption::Timeout)
+}
 
 /// What one run of the recovery did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -39,6 +63,12 @@ pub struct RecoverySummary {
     pub failed: usize,
     /// Entries that stay open, for the next run or for an operator.
     pub open: usize,
+}
+
+/// Releases claims only for certified routing failures that precede execution.
+fn rejected_before_execution(status: &ic_agent::agent::RequestStatusResponse) -> bool {
+    use ic_agent::agent::{RejectCode, RequestStatusResponse};
+    matches!(status, RequestStatusResponse::Rejected(rejection) if rejection.reject_code == RejectCode::DestinationInvalid)
 }
 
 /// What the recovery did with one journal entry.
@@ -90,72 +120,121 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         self
     }
 
-    /// Tries to close wallet-funded journal entries with unknown outcomes using ledger evidence.
-    /// A failed search also leaves open each entry that can have the same offer transfer, except one that holds its id.
+    /// Checks independent offers concurrently and keeps competing transfers in one group.
     pub async fn resolve_ambiguous(&self) -> Result<RecoverySummary, String> {
-        let entries = self.store.list_ambiguous().await.map_err(|error| error.to_string())?;
-        let mut searched = Vec::with_capacity(entries.len());
-        let mut unsearched_requests = Vec::new();
-        let mut unresolved_supply = 0;
-        for entry in &entries {
+        let entries = bounded(REQUEST_BUDGET, self.store.list_ambiguous())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let mut indices = HashMap::new();
+        let mut groups = Vec::new();
+        let mut unreadable = false;
+        let mut summary = RecoverySummary::default();
+        for entry in entries {
             let request = match serde_json::from_str::<ExecutorRequest>(&entry.request_json) {
                 Ok(request) => request,
                 Err(error) => {
-                    warn!(
-                        intent_id = %entry.intent_id,
-                        "[recovery] entry stays open: the saved request cannot be read: {error}"
-                    );
-                    unsearched_requests.push(None);
+                    warn!(intent_id = %entry.intent_id, "[recovery] unreadable request: {error}");
+                    unreadable = true;
+                    summary.open += 1;
                     continue;
                 }
             };
-            // Supply recovery reads certified ingress status in its own loop.
             if matches!(request.funding, SelectedFunding::Supply { .. }) {
-                unresolved_supply += 1;
+                summary.open += 1;
                 continue;
             }
-            match self.search(entry, &request).await {
-                Ok(found) => searched.push(found),
+            let key = (
+                request.liquidation.debt_pool_id,
+                request.liquidation.debt_amount.clone(),
+            );
+            let index = indices.entry(key).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[*index].push((entry, request));
+        }
+
+        let mut results = stream::iter(groups)
+            .map(|group| self.recover_offers(group, unreadable))
+            .buffer_unordered(RECOVERY_CONCURRENCY);
+        while let Some(group) = results.next().await {
+            summary.recovered += group.recovered;
+            summary.failed += group.failed;
+            summary.open += group.open;
+        }
+        Ok(summary)
+    }
+
+    /// Requires every possible owner of a transfer to be checked before assigning it.
+    async fn recover_offers(
+        &self,
+        group: Vec<(LiquidationIntentRecord, ExecutorRequest)>,
+        mut incomplete: bool,
+    ) -> RecoverySummary {
+        let mut summary = RecoverySummary::default();
+        let mut searched = Vec::new();
+        for (entry, request) in &group {
+            match bounded(REQUEST_BUDGET, self.wallet_status(entry, request)).await {
+                Ok(Ok(Resolution::Recovered)) => {
+                    summary.recovered += 1;
+                    continue;
+                }
+                Ok(Ok(Resolution::Failed)) => {
+                    summary.failed += 1;
+                    continue;
+                }
+                Ok(Ok(Resolution::Open)) => {}
+                Ok(Err(error)) if error.is::<tokio::time::error::Elapsed>() => {
+                    incomplete = true;
+                    summary.open += 1;
+                    warn!(intent_id = %entry.intent_id, "wallet status check timed out");
+                    continue;
+                }
+                Ok(Err(error)) => warn!(intent_id = %entry.intent_id, "wallet status unavailable: {error}"),
                 Err(error) => {
-                    warn!(intent_id = %entry.intent_id, "[recovery] entry stays open: {error}");
-                    unsearched_requests.push(Some(request));
+                    incomplete = true;
+                    summary.open += 1;
+                    warn!(intent_id = %entry.intent_id, "wallet status check {error}");
+                    continue;
+                }
+            }
+            match bounded(REQUEST_BUDGET, self.search(entry, request)).await {
+                Ok(Ok(found)) => searched.push(found),
+                Ok(Err(error)) => {
+                    incomplete = true;
+                    summary.open += 1;
+                    warn!(intent_id = %entry.intent_id, "[recovery] {error}");
+                }
+                Err(error) => {
+                    incomplete = true;
+                    summary.open += 1;
+                    warn!(intent_id = %entry.intent_id, "[recovery] offer search {error}");
                 }
             }
         }
         let shared = shared_ids(searched.iter().map(|found| found.candidates.as_slice()));
-        let mut summary = RecoverySummary {
-            open: unsearched_requests.len() + unresolved_supply,
-            ..RecoverySummary::default()
-        };
         for found in searched {
-            let intent_id = found.entry.intent_id.clone();
-            // The id of an entry comes from the answer of its call, so an unsearched entry cannot have that transfer.
-            let holds_id = found.entry.liquidation_id.is_some();
-            let competing_unsearched = unsearched_requests.iter().any(|request| {
-                request.as_ref().is_none_or(|request| {
-                    request.liquidation.debt_pool_id == found.request.liquidation.debt_pool_id
-                        && request.liquidation.debt_amount == found.request.liquidation.debt_amount
-                })
-            });
-            if !holds_id && competing_unsearched {
+            if incomplete && found.entry.liquidation_id.is_none() {
                 summary.open += 1;
-                warn!(
-                    intent_id = %intent_id,
-                    "[recovery] entry stays open: a possible competing entry has no search result"
-                );
                 continue;
             }
-            match self.resolve(found, &shared).await {
-                Ok(Resolution::Recovered) => summary.recovered += 1,
-                Ok(Resolution::Failed) => summary.failed += 1,
-                Ok(Resolution::Open) => summary.open += 1,
+            let intent_id = &found.entry.intent_id;
+            match bounded(REQUEST_BUDGET, self.resolve(found, &shared)).await {
+                Ok(Ok(Resolution::Recovered)) => summary.recovered += 1,
+                Ok(Ok(Resolution::Failed)) => summary.failed += 1,
+                Ok(Ok(Resolution::Open)) => summary.open += 1,
+                Ok(Err(error)) => {
+                    summary.open += 1;
+                    warn!(%intent_id, "[recovery] entry stays open: {error}");
+                }
                 Err(error) => {
                     summary.open += 1;
-                    warn!(intent_id = %intent_id, "[recovery] entry stays open: {error}");
+                    warn!(%intent_id, "[recovery] result lookup {error}");
                 }
             }
         }
-        Ok(summary)
+        summary
     }
 
     /// Returns the entry with the ids that can be its offer.
@@ -260,6 +339,10 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
             }
         };
 
+        // Checks again because another request's certified reply may have claimed this ID during the search.
+        if self.is_held_elsewhere(id, entry).await? {
+            return Ok(Resolution::Open);
+        }
         // The lending canister must agree with the ledger before the bot saves anything.
         let result = get_liquidation(self.agent.as_ref(), &self.lending_canister, id).await?;
         confirms(&request, id, &result)

@@ -1,4 +1,4 @@
-//! Liquidation intents: saved before the executor call, decided after it.
+//! Tracks liquidation requests and wallet transfers in the same intent journal.
 use anyhow::Result;
 use async_trait::async_trait;
 use ic_agent::agent::signed::SignedUpdate;
@@ -14,6 +14,8 @@ pub enum LiquidationIntentStatus {
     Accepted = 1,
     Failed = 2,
     Ambiguous = 3,
+    WalletPending = 4,
+    WalletResolved = 5,
 }
 
 impl TryFrom<i32> for LiquidationIntentStatus {
@@ -25,6 +27,8 @@ impl TryFrom<i32> for LiquidationIntentStatus {
             1 => Ok(Self::Accepted),
             2 => Ok(Self::Failed),
             3 => Ok(Self::Ambiguous),
+            4 => Ok(Self::WalletPending),
+            5 => Ok(Self::WalletResolved),
             _ => anyhow::bail!("unknown liquidation intent status {value}"),
         }
     }
@@ -58,12 +62,10 @@ pub struct LiquidationIntentRecord {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait LiquidationIntentStore: Send + Sync + 'static {
-    /// Returns true while a manual supply operation owns this pool.
+    /// Checks allowance fees when a live Main balance is unavailable.
     async fn main_approval_allowed(&self, ledger: candid::Principal) -> Result<bool>;
-    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
-    async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool>;
-    /// Saves a consensus-backed position balance while the pool lock excludes new mutations.
-    async fn reconcile_supply_ceiling(&self, key: SupplyPositionKey, position: &SharePosition) -> Result<()>;
+    /// Captures settled debits and collateral before reading Lending.
+    async fn supply_checkpoint(&self, key: SupplyPositionKey) -> Result<super::supply_reservations::SupplyCheckpoint>;
 
     /// Saves a wallet intent unless it would replace an unresolved supply liquidation.
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()>;
@@ -81,8 +83,11 @@ pub trait LiquidationIntentStore: Send + Sync + 'static {
         request: &ExecutorRequest,
         update: &SignedUpdate,
         position: &SharePosition,
+        before: &super::supply_reservations::SupplyCheckpoint,
     ) -> Result<()>;
     /// Reads the original signed request and ingress request ID for reconciliation.
+    async fn wallet_ingress(&self, id: &str) -> Result<Option<SignedUpdate>>;
+    async fn supply_read_checkpoint(&self, intent_id: &str) -> Result<Option<(candid::Nat, i64)>>;
     async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>>;
     async fn mark_accepted(&self, intent_id: &str, liquidation_id: &str, receipt: &ExecutionReceipt) -> Result<()>;
     async fn mark_failed(

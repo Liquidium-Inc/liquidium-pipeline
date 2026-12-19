@@ -220,7 +220,7 @@ impl IcpswapFinalizer {
             if !step_paid || route.is_last_step() {
                 return self.progress_for(leg, state, advance_error).await;
             }
-            if !self.plan_next_step(route, (self.clock)()).await {
+            if !self.plan_next_step(route, (self.clock)(), checkpoint).await {
                 self.notify_route_parked(route).await;
                 return self.progress_for(leg, state, None).await;
             }

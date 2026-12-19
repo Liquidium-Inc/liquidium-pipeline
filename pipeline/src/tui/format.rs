@@ -1,5 +1,18 @@
 use liquidium_pipeline_core::tokens::asset_id::AssetId;
+use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
+
+use crate::accounting::wallet::Debit;
+
+pub(super) fn main_claim(token: &ChainToken, debit: Debit) -> String {
+    let amount = ChainTokenAmount::from_raw(token.clone(), debit.amount);
+    let display = if amount.value.0.bits() > 128 || token.decimals() > 38 {
+        format!("{}: {} native units", token.symbol(), amount.value.0)
+    } else {
+        amount.formatted()
+    };
+    format!(" · Main claimed {display} by {}", debit.id.id())
+}
 
 pub(super) fn format_balance_result(res: Option<&Result<(AssetId, ChainTokenAmount), String>>) -> String {
     match res {

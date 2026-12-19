@@ -21,6 +21,7 @@ use solana_sdk::{message::Message, pubkey::Pubkey, signature::Keypair, signer::S
 use solana_system_interface::instruction as system_instruction;
 
 use crate::config::{Config, ConfigTrait};
+use crate::persistance::main_transfers::SendSource;
 use crate::{context::PipelineContext, persistance::sqlite::SqliteWalStore};
 
 /// The least ETH kept for gas, whatever the gas price.
@@ -109,6 +110,7 @@ impl WithdrawSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WithdrawDestination {
     Main,
+    Resupply,
     Trader,
     Recovery,
     Bridge,
@@ -121,6 +123,7 @@ impl WithdrawDestination {
     pub(crate) fn parse(text: &str) -> Self {
         match text.trim().to_ascii_lowercase().as_str() {
             "main" => Self::Main,
+            "resupply" => Self::Resupply,
             "trader" => Self::Trader,
             "recovery" => Self::Recovery,
             "bridge" => Self::Bridge,
@@ -130,24 +133,26 @@ impl WithdrawDestination {
 }
 
 /// The account a withdrawal pays into. `typed` is read only for `Manual`.
-pub(crate) fn destination_account(
+pub(crate) async fn destination_account(
     ctx: &PipelineContext,
     token: &ChainToken,
     destination: WithdrawDestination,
     typed: &str,
 ) -> Result<ChainAccount, String> {
-    use WithdrawDestination::{Bridge, Main, Manual, Recovery, Trader};
+    use WithdrawDestination::{Bridge, Main, Manual, Recovery, Resupply, Trader};
     let config = &ctx.config;
     let is_evm = matches!(token, ChainToken::EvmNative { .. } | ChainToken::EvmErc20 { .. });
     match (token, destination) {
         (_, Manual) => parse_typed_destination(token, typed),
         (ChainToken::Icp { .. }, Main) => Ok(ChainAccount::Icp(config.liquidator_principal.into())),
+        (ChainToken::Icp { ledger, .. }, Resupply) => {
+            let owner = crate::liquidation::supply_service::resupply_destination(ctx, *ledger).await?;
+            Ok(ChainAccount::Icp(owner.into()))
+        }
         (ChainToken::Icp { .. }, Trader) => Ok(ChainAccount::Icp(config.trader_principal.into())),
         (ChainToken::Icp { .. }, Recovery) => Ok(ChainAccount::Icp(config.get_recovery_account())),
         (ChainToken::Icp { .. }, Bridge) => Ok(ChainAccount::Icp(config.bridge_ic_account())),
-        (_, Trader | Recovery) => {
-            Err("destination trader/recovery is ICP-only; use main, bridge or a typed address".to_string())
-        }
+        (_, Trader | Recovery | Resupply) => Err("Resupply, Trader and Recovery require an ICP token".to_string()),
         (_, Main) if is_evm => Ok(ChainAccount::Evm(ctx.evm_address.clone())),
         (_, Bridge) if is_evm => Ok(ChainAccount::Evm(config.bridge_evm_address.clone())),
         (_, Main) => Ok(ChainAccount::Solana(WithdrawSource::Main.solana_address(config))),
@@ -196,6 +201,16 @@ fn native_icp_account_id(ledger: Principal, typed: &str) -> Option<String> {
     (ledger == native_ledger && ic_ledger_types::AccountIdentifier::from_hex(&normalized).is_ok()).then_some(normalized)
 }
 
+/// Selects the journaled ICP signer and refuses Trader aliases that actually spend from Main.
+fn wallet_source(source: WithdrawSource, token: &ChainToken) -> Result<Option<SendSource>, String> {
+    match (source, token) {
+        (WithdrawSource::Trader, ChainToken::Icp { .. }) => Ok(Some(SendSource::Trader)),
+        (WithdrawSource::Trader, _) => Err("Trader is an ICP account. Select Main for EVM or Solana sends.".into()),
+        (WithdrawSource::Main, ChainToken::Icp { .. }) => Ok(Some(SendSource::Main)),
+        _ => Ok(None),
+    }
+}
+
 /// The amount a withdrawal sends: `text` exactly, or for "all" the balance
 /// less what the source must keep to pay for this send.
 pub(crate) async fn withdraw_amount(
@@ -206,6 +221,11 @@ pub(crate) async fn withdraw_amount(
     text: &str,
     destination: &ChainAccount,
 ) -> Result<ChainTokenAmount, String> {
+    if wallet_source(source, token)? == Some(SendSource::Trader) && Path::new(&ctx.config.db_path).exists() {
+        SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 5_000)
+            .and_then(|store| store.ensure_trader_idle())
+            .map_err(|error| error.to_string())?;
+    }
     let all = text.trim().eq_ignore_ascii_case("all");
     let exact = || ChainTokenAmount::from_decimal_str(token.clone(), text);
     let units = match token {
@@ -214,19 +234,23 @@ pub(crate) async fn withdraw_amount(
                 return exact();
             }
             let balance = balance_units(ctx, source, asset).await?;
-            let reserved = if source == WithdrawSource::Main && Path::new(&ctx.config.db_path).exists() {
+            let available = if source == WithdrawSource::Main && Path::new(&ctx.config.db_path).exists() {
                 let store = SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 5_000)
                     .map_err(|error| error.to_string())?;
-                let reserved = store
-                    .reserved_resupply_proceeds(*ledger, ctx.config.liquidator_principal, None)
-                    .map_err(|error| error.to_string())?;
-                to_units(&reserved, "reserved resupply proceeds")?
+                let funds = crate::accounting::wallet::WalletFunds::preview(
+                    &store,
+                    ctx.config.liquidator_principal,
+                    *ledger,
+                    balance.into(),
+                )
+                .map_err(|error| error.to_string())?;
+                to_units(&funds.available(), "available Main balance")?
             } else {
-                0
+                balance
             };
             balance_after(
-                balance,
-                reserved.saturating_add(to_units(fee, "ledger fee")?),
+                available,
+                to_units(fee, "ledger fee")?,
                 "the ledger fee and reserved proceeds",
             )?
         }
@@ -283,7 +307,7 @@ pub(crate) async fn withdraw_amount(
     Ok(ChainTokenAmount::from_raw(token.clone(), Nat::from(units)))
 }
 
-/// Uses the shared journal guard when a Main ICP send could spend resupply proceeds.
+/// Checks Trader activity and journals ICP wallet sends before submission.
 pub(crate) async fn send_withdrawal(
     ctx: &PipelineContext,
     source: WithdrawSource,
@@ -291,8 +315,8 @@ pub(crate) async fn send_withdrawal(
     to: ChainAccount,
     amount: ChainTokenAmount,
 ) -> Result<String, String> {
-    if source == WithdrawSource::Main && matches!(amount.token, ChainToken::Icp { .. }) {
-        return crate::outbound::main_wallet::withdraw(ctx, amount.token, to, amount.value).await;
+    if let Some(wallet) = wallet_source(source, &amount.token)? {
+        return crate::outbound::main_wallet::withdraw(ctx, wallet, amount.token, to, amount.value).await;
     }
     source
         .transfers(ctx)
@@ -409,6 +433,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_trader_icp_send_uses_the_trader_journal() {
+        let icp = icp_token(crate::utils::ICP_LEDGER_PRINCIPAL);
+        assert_eq!(
+            wallet_source(WithdrawSource::Trader, &icp),
+            Ok(Some(SendSource::Trader))
+        );
+        assert_eq!(wallet_source(WithdrawSource::Main, &icp), Ok(Some(SendSource::Main)));
+        assert_eq!(wallet_source(WithdrawSource::Recovery, &icp), Ok(None));
+        let evm = ChainToken::EvmNative {
+            chain: "eth".into(),
+            symbol: "ETH".into(),
+            decimals: 18,
+            fee: 0u8.into(),
+        };
+        assert!(wallet_source(WithdrawSource::Trader, &evm).is_err());
+        assert_eq!(wallet_source(WithdrawSource::Main, &evm), Ok(None));
+    }
+
+    #[test]
     fn all_keeps_back_what_the_send_costs() {
         assert_eq!(balance_after(100, 3, "the ledger fee"), Ok(97));
         for (balance, keep) in [(3, 3), (2, 3), (0, 0)] {
@@ -424,6 +467,8 @@ mod tests {
         assert_eq!(WithdrawSource::parse(" Liquidator "), Some(WithdrawSource::Main));
         assert_eq!(WithdrawSource::parse("r"), Some(WithdrawSource::Recovery));
         assert_eq!(WithdrawSource::parse("other"), None);
+        assert_eq!(WithdrawSource::parse("resupply"), None);
+        assert_eq!(WithdrawDestination::parse(" Resupply "), WithdrawDestination::Resupply);
         assert_eq!(WithdrawDestination::parse("BRIDGE"), WithdrawDestination::Bridge);
         assert_eq!(WithdrawDestination::parse("aaaaa-aa"), WithdrawDestination::Manual);
     }

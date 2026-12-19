@@ -4,7 +4,6 @@ use std::sync::Arc;
 use candid::Principal;
 use chrono::Local;
 use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use liquidium_pipeline_core::{
     tokens::{
         asset_id::AssetId,
@@ -46,13 +45,16 @@ pub(super) async fn fetch_balances_snapshot(
             .then(a.address.cmp(&b.address))
     });
 
-    let (main_results, trader_results, recovery_results, bridge_results) = tokio::join!(
+    let (main_results, resupply_results, trader_results, recovery_results, bridge_results) = tokio::join!(
         ctx.main_service.sync_assets(&asset_ids),
+        ctx.resupply_service.sync_assets(&asset_ids),
         ctx.trader_service.sync_assets(&asset_ids),
         ctx.recovery_service.sync_assets(&asset_ids),
         ctx.bridge_service.sync_assets(&asset_ids),
     );
 
+    let wallet =
+        crate::persistance::sqlite::SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 500).ok();
     let mut rows = Vec::with_capacity(asset_ids.len());
     for (idx, asset_id) in asset_ids.iter().enumerate() {
         let main_cell = format::format_balance_result(main_results.get(idx));
@@ -63,6 +65,19 @@ pub(super) async fn fetch_balances_snapshot(
         rows.push(BalanceRowData {
             asset: asset_id.clone(),
             main: main_cell,
+            funding: Principal::from_text(&asset_id.address).ok().map(|ledger| {
+                let mut details = format!("Resupply {}", format::format_balance_result(resupply_results.get(idx)));
+                if let Some(journal) = wallet
+                    .as_ref()
+                    .and_then(|store| store.main_obligations(ctx.config.liquidator_principal, ledger).ok())
+                    && let Some(token) = ctx.registry.get(asset_id)
+                {
+                    for debit in journal.debits {
+                        details.push_str(&format::main_claim(&token, debit));
+                    }
+                }
+                details
+            }),
             trader: trader_cell,
             recovery: recovery_cell,
             bridge: bridge_cell,
@@ -100,16 +115,18 @@ pub(super) async fn fetch_supplies_snapshot(
     let profile = account.profile;
     let positions = LendingSharePositions::new(
         ctx.agent.clone(),
-        Arc::new(IndexLedgerHistory::new(ctx.agent.clone())),
         ctx.config.lending_canister,
         ctx.config.liquidator_principal,
     );
+    let journal =
+        crate::persistance::sqlite::SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 500).ok();
     let pool_tokens = account.pools.iter().filter_map(|pool| {
         let AssetType::CkAsset(ledger) = &pool.asset_type else { return None; };
         let token = token_for_ledger(&ctx.registry, *ledger)?;
         Some((pool.clone(), *ledger, token))
     });
     let mut entries = futures::future::join_all(pool_tokens.map(|(pool, ledger, token)| {
+        let journal = journal.as_ref();
         let positions = &positions;
         let account = &account;
         let ctx = &ctx;
@@ -138,6 +155,14 @@ pub(super) async fn fetch_supplies_snapshot(
             let (native, deposit_address) = tokio::join!(native, deposit_address);
             let supplied = native.map(|raw| ChainTokenAmount::from_raw(token.clone(), raw));
             SupplyBalance {
+                claims: profile.and_then(|profile| {
+                    journal?
+                        .position_details(crate::liquidation::supply_reservations::SupplyPositionKey {
+                            profile,
+                            pool: pool.principal,
+                        })
+                        .ok()
+                }),
                 asset: token.asset_id(),
                 pool,
                 supplied,
@@ -159,13 +184,14 @@ struct ExecutionCsvRow {
     #[serde(default)]
     receive_symbol: Option<String>,
     expected_profit: i128,
-    realized_profit: i128,
+    realized_profit: Option<i128>,
     #[serde(default)]
     status: Option<crate::stages::export::ExportKind>,
 }
 
 pub(super) fn compute_profits_snapshot(export_path: &str, registry: &TokenRegistry) -> Result<ProfitsSnapshot, String> {
-    let mut totals: HashMap<String, (usize, i128, i128)> = HashMap::new();
+    use crate::stages::export::ExportKind;
+    let mut totals: HashMap<String, ProfitBySymbol> = HashMap::new();
 
     let mut rdr = match csv::ReaderBuilder::new().from_path(export_path) {
         Ok(r) => r,
@@ -192,28 +218,39 @@ pub(super) fn compute_profits_snapshot(export_path: &str, registry: &TokenRegist
         else {
             continue;
         };
-        let entry = totals.entry(sym).or_insert((0, 0, 0));
-        if row.status != Some(crate::stages::export::ExportKind::ResupplyFee) {
-            entry.0 += 1;
-        }
-        entry.1 += row.realized_profit;
-        entry.2 += row.expected_profit;
-    }
-
-    let mut rows: Vec<ProfitBySymbol> = totals
-        .into_iter()
-        .map(|(symbol, (count, realized, expected))| ProfitBySymbol {
+        let entry = totals.entry(sym.clone()).or_insert_with(|| ProfitBySymbol {
             decimals: registry
                 .tokens
                 .values()
-                .find(|t| t.symbol() == symbol)
+                .find(|t| t.symbol() == sym)
                 .map(|t| t.decimals()),
-            symbol,
-            count,
-            realized,
-            expected,
-        })
-        .collect();
+            symbol: sym,
+            count: 0,
+            realized: 0,
+            expected: 0,
+            estimated: 0,
+        });
+        if row.status != Some(ExportKind::ResupplyFee) {
+            entry.count += 1;
+        }
+        if row.status == Some(ExportKind::Estimated) {
+            entry.estimated = entry
+                .estimated
+                .checked_add(row.expected_profit)
+                .ok_or("estimated profit total overflow")?;
+            continue;
+        }
+        entry.realized = entry
+            .realized
+            .checked_add(row.realized_profit.ok_or("missing realized profit")?)
+            .ok_or("realized profit total overflow")?;
+        entry.expected = entry
+            .expected
+            .checked_add(row.expected_profit)
+            .ok_or("expected profit total overflow")?;
+    }
+
+    let mut rows: Vec<_> = totals.into_values().collect();
 
     rows.sort_by(|a, b| b.realized.cmp(&a.realized));
 

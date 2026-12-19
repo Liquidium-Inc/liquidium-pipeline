@@ -8,6 +8,34 @@ use crate::{
     stages::executor::{ExecutionReceipt, ExecutionStatus},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Profit {
+    Estimated(i128),
+    Realized(i128),
+}
+
+impl Profit {
+    pub fn amount(self) -> i128 {
+        match self {
+            Self::Estimated(value) | Self::Realized(value) => value,
+        }
+    }
+
+    pub fn realized(self) -> Option<i128> {
+        match self {
+            Self::Realized(value) => Some(value),
+            Self::Estimated(_) => None,
+        }
+    }
+
+    pub fn estimated(self) -> Option<i128> {
+        match self {
+            Self::Estimated(value) => Some(value),
+            Self::Realized(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiquidationOutcome {
     pub request: ExecutorRequest,
@@ -15,7 +43,7 @@ pub struct LiquidationOutcome {
     pub finalizer_result: FinalizerResult,
     pub status: ExecutionStatus,
     pub expected_profit: i128,
-    pub realized_profit: i128,
+    pub profit: Profit,
     pub round_trip_secs: Option<i64>,
 }
 impl LiquidationOutcome {
@@ -57,11 +85,13 @@ impl LiquidationOutcome {
             None => return format!("0 {}", self.request.collateral_asset.symbol()),
         };
 
-        let scaled = self.scale(
-            &lr.amounts.collateral_received,
-            self.request.collateral_asset.decimals(),
-        );
-        format!("{scaled} {}", self.request.collateral_asset.symbol())
+        let token = &self.request.collateral_asset;
+        if lr.collateral_share_receiver.is_some() {
+            let scaled = self.scale(&lr.amounts.share_payout_native(), token.decimals());
+            return format!("{scaled} {} in shares", token.symbol());
+        }
+        let scaled = self.scale(&lr.amounts.collateral_received, token.decimals());
+        format!("{scaled} {}", token.symbol())
     }
 
     pub fn formatted_swap_output(&self) -> String {
@@ -73,9 +103,18 @@ impl LiquidationOutcome {
         format!("{scaled} {}", self.request.debt_asset.symbol())
     }
 
-    pub fn formatted_realized_profit(&self) -> String {
-        let scaled = (self.realized_profit as f64) / 10f64.powi(self.request.debt_asset.decimals() as i32);
-        format!("{scaled} {}", self.request.debt_asset.symbol())
+    pub fn profit_delta(&self) -> i128 {
+        self.profit.amount().saturating_sub(self.expected_profit)
+    }
+
+    pub fn formatted_profit(&self) -> String {
+        let scaled = (self.profit.amount() as f64) / 10f64.powi(self.request.debt_asset.decimals() as i32);
+        let prefix = if matches!(self.profit, Profit::Estimated(_)) {
+            "Est. "
+        } else {
+            ""
+        };
+        format!("{prefix}{scaled} {}", self.request.debt_asset.symbol())
     }
 
     pub fn formatted_expected_profit(&self) -> String {
@@ -84,10 +123,10 @@ impl LiquidationOutcome {
     }
 
     pub fn formatted_profit_delta(&self) -> String {
-        let delta = self.realized_profit - self.expected_profit;
+        let delta = self.profit_delta();
         let decimals = self.request.debt_asset.decimals() as i32;
 
-        let abs_scaled = (delta.abs() as f64) / 10f64.powi(decimals);
+        let abs_scaled = (delta.unsigned_abs() as f64) / 10f64.powi(decimals);
         let prefix = if delta >= 0 { "+" } else { "-" };
 
         format!("{prefix}{:.3}", abs_scaled)

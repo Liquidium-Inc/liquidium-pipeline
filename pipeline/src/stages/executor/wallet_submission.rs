@@ -6,9 +6,7 @@ use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, Protocol
 use tracing::{debug, info, warn};
 
 use super::{
-    ExecutionReceipt, ExecutionStatus,
-    execution_error::ExecutionError,
-    execution_support::{affected_supply_pools, wallet_change_settled},
+    ExecutionReceipt, ExecutionStatus, execution_error::ExecutionError, execution_support::wallet_change_settled,
 };
 use crate::{
     executors::{basic::basic_executor::BasicExecutor, executor::ExecutorRequest},
@@ -16,10 +14,9 @@ use crate::{
         funding_policy::SelectedFunding,
         lending_queries::get_liquidation_inflow,
         share_profile_adapter::{ShareProfileError, liquidation_profile_error, verify_share_profile},
-        supply_lock,
     },
     persistance::{
-        LiquidationIntentConflict, LiquidationIntentStore, main_wallet::MainWalletHold,
+        LiquidationIntentConflict, LiquidationIntentStore, main_transfers::WalletHold,
         supply_reservations::SupplyJournalBlock,
     },
     watchdog::WatchdogEvent,
@@ -27,6 +24,7 @@ use crate::{
 
 /// Limits how long share requests wait for a profile recheck before deferring to a later batch.
 const SHARE_PROFILE_RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const WALLET_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const SHARE_PROFILE_STOPPED_MESSAGE: &str =
     "not submitted: share liquidations stopped after a profile error; repair the profile setup and restart";
 
@@ -41,23 +39,6 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         // Waits for the shared recheck if a wallet-funded share payout's profile was left unverified.
         if request.liquidation.collateral_share_receiver.is_some() {
             profile_recheck.await;
-        }
-        let pools = affected_supply_pools(&request);
-        let mut supply_guards = Vec::with_capacity(pools.len());
-        for &pool in &pools {
-            let guard = supply_lock::acquire(pool).await;
-            let manual_supply_busy = self
-                .intents
-                .manual_supply_busy(pool)
-                .await
-                .map_err(|source| ExecutionError::CheckManualSupply { pool, source })?;
-            if manual_supply_busy {
-                return Ok(Self::no_repayment_receipt(
-                    request,
-                    format!("pool {pool} has a manual supply operation in progress"),
-                ));
-            }
-            supply_guards.push(guard);
         }
         self.submit_wallet_liquidation(request, summary).await
     }
@@ -75,45 +56,103 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             return Ok(Self::no_repayment_receipt(request, reason));
         }
         let intent_id = uuid::Uuid::new_v4().to_string();
-        if let Err(source) = self.intents.create_submitting(&intent_id, &request).await {
+        let mut signed = None;
+        let admitted = if let Some((store, _)) = &self.wallet {
+            let ledger =
+                crate::liquidation::share_position_adapter::ledger_of(&request.debt_asset).map_err(|reason| {
+                    ExecutionError::SaveWalletIntent {
+                        intent_id: intent_id.clone(),
+                        source: anyhow::anyhow!(reason),
+                    }
+                })?;
+            let reads = async {
+                let fee = self
+                    .agent
+                    .call_update::<candid::Nat>(&ledger, "icrc1_fee", Encode!()?)
+                    .await
+                    .map_err(WalletHold::Unavailable)?;
+                let funds =
+                    crate::liquidation::funding_policy::read_main(store, &self.agent, self.account_id.owner, ledger)
+                        .await?;
+                Ok::<_, anyhow::Error>((fee, funds))
+            };
+            let (fee, funds) = match tokio::time::timeout(WALLET_READ_TIMEOUT, reads).await {
+                Ok(Ok(pair)) => pair,
+                Err(_) => {
+                    return Ok(Self::no_repayment_receipt(
+                        request,
+                        "wallet ledger read timed out".into(),
+                    ));
+                }
+                Ok(Err(source)) if matches!(source.downcast_ref::<WalletHold>(), Some(WalletHold::Unavailable(_))) => {
+                    return Ok(Self::no_repayment_receipt(request, source.to_string()));
+                }
+                Ok(Err(source)) => return Err(ExecutionError::SaveWalletIntent { intent_id, source }),
+            };
+            let update = self
+                .agent
+                .agent()
+                .update(&self.lending_canister, "liquidate_with_slippage")
+                .with_arg(args.clone())
+                .sign()
+                .map_err(|source| ExecutionError::SaveWalletIntent {
+                    intent_id: intent_id.clone(),
+                    source: source.into(),
+                })?;
+            let result = store.admit_wallet(&intent_id, &request, &update, &fee, &funds);
+            signed = Some(update);
+            result
+        } else {
+            self.intents.create_submitting(&intent_id, &request).await
+        };
+        if let Err(source) = admitted {
             if let Some(conflict) = source.downcast_ref::<LiquidationIntentConflict>() {
                 return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
             }
             if let Some(conflict) = source.downcast_ref::<SupplyJournalBlock>() {
                 return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
             }
-            if let Some(conflict) = source.downcast_ref::<MainWalletHold>() {
+            if let Some(conflict) = source.downcast_ref::<WalletHold>() {
                 return Ok(Self::no_repayment_receipt(request, conflict.to_string()));
             }
             return Err(ExecutionError::SaveWalletIntent { intent_id, source });
         }
-        // Closes the saved intent if another request stopped share submissions during the journal write.
-        if request.liquidation.collateral_share_receiver.is_some() && self.share_submissions_stopped() {
-            let receipt = Self::no_repayment_receipt(request, SHARE_PROFILE_STOPPED_MESSAGE.to_string());
-            return self
-                .save_failed(&intent_id, None, receipt, SHARE_PROFILE_STOPPED_MESSAGE)
-                .await;
-        }
-
-        let reply = self
-            .agent
-            .call_update::<Result<LiquidationResult, ProtocolError>>(
-                &self.lending_canister,
-                "liquidate_with_slippage",
-                args,
-            )
-            .await;
-        match reply {
-            // No answer: the call may have run on chain.
-            Err(error) => self.on_unanswered_call(&intent_id, request, error, summary).await,
-            // The canister refused the call before it moved funds.
-            Ok(Err(refusal)) => self.on_refused_call(&intent_id, request, refusal, summary).await,
-            // The canister ran the call and returned its result.
-            Ok(Ok(liquidation)) => {
-                self.on_liquidation_result(&intent_id, request, liquidation, summary)
-                    .await
+        self.await_submission(&intent_id, async {
+            // Closes the saved intent if another request stopped share submissions during the journal write.
+            if request.liquidation.collateral_share_receiver.is_some() && self.share_submissions_stopped() {
+                let receipt = Self::no_repayment_receipt(request, SHARE_PROFILE_STOPPED_MESSAGE.to_string());
+                return self
+                    .save_failed(&intent_id, None, receipt, SHARE_PROFILE_STOPPED_MESSAGE)
+                    .await;
             }
-        }
+
+            let reply = if let Some(update) = signed {
+                self.agent.call_signed_update(&update).await.and_then(|bytes| {
+                    candid::decode_one::<Result<LiquidationResult, ProtocolError>>(&bytes)
+                        .map_err(|error| error.to_string())
+                })
+            } else {
+                self.agent
+                    .call_update::<Result<LiquidationResult, ProtocolError>>(
+                        &self.lending_canister,
+                        "liquidate_with_slippage",
+                        args,
+                    )
+                    .await
+            };
+            match reply {
+                // No answer: the call may have run on chain.
+                Err(error) => self.on_unanswered_call(&intent_id, request, error, summary).await,
+                // The canister refused the call before it moved funds.
+                Ok(Err(refusal)) => self.on_refused_call(&intent_id, request, refusal, summary).await,
+                // The canister ran the call and returned its result.
+                Ok(Ok(liquidation)) => {
+                    self.on_liquidation_result(&intent_id, request, liquidation, summary)
+                        .await
+                }
+            }
+        })
+        .await
     }
 
     /// Returns why a share request is not submitted now, or `None` when the request can go on.

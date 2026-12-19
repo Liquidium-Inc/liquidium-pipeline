@@ -8,3 +8,4 @@ pub mod settlement_watcher;
 #[path = "share_withdraw/share_withdraw_watcher.rs"]
 pub mod share_withdraw_watcher;
 pub mod simple_strategy;
+mod swap_selection;
