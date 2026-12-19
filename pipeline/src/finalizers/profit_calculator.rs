@@ -8,7 +8,9 @@ use liquidium_pipeline_core::types::protocol_types::LiquidationResult;
 use log::warn;
 use num_traits::ToPrimitive;
 
-use crate::{executors::executor::ExecutorRequest, swappers::model::SwapExecution};
+use crate::{
+    executors::executor::ExecutorRequest, liquidation::funding_policy::SelectedFunding, swappers::model::SwapExecution,
+};
 
 pub trait ProfitCalculator: Send + Sync {
     fn expected(&self, req: &ExecutorRequest, liq: Option<&LiquidationResult>) -> i128;
@@ -25,15 +27,16 @@ impl ProfitCalculator for SimpleProfitCalculator {
     }
 
     fn realized(&self, req: &ExecutorRequest, liq: &LiquidationResult, swap: Option<&SwapExecution>) -> i128 {
-        let mut fee_total = req.debt_asset.fee();
-        if req.debt_approval_needed {
-            fee_total += req.debt_asset.fee();
-        }
-        // Adds the loss on the change, which is the smaller amount of the change and the fee.
-        // Example: the pool keeps all of a 0.001 ckUSDC change when the fee is 0.01 ckUSDC.
-        if req.liquidation.debt_amount > liq.amounts.debt_repaid {
-            let change = req.liquidation.debt_amount.clone() - liq.amounts.debt_repaid.clone();
-            fee_total += change.min(req.debt_asset.fee());
+        let mut fee_total = Nat::from(0u8);
+        if req.funding == SelectedFunding::Wallet {
+            let fee = req.debt_asset.fee();
+            fee_total += fee.clone();
+            if req.debt_approval_needed {
+                fee_total += fee.clone();
+            }
+            // Adds the loss on change when the pool keeps up to one fee from the refund.
+            let change = crate::utils::nat_saturating_sub(&req.liquidation.debt_amount, &liq.amounts.debt_repaid);
+            fee_total += change.min(fee);
         }
 
         let receive_amount = match swap {
@@ -96,6 +99,7 @@ mod tests {
 
     fn request(debt_asset: ChainToken, collateral_asset: ChainToken) -> ExecutorRequest {
         ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),
@@ -119,6 +123,7 @@ mod tests {
 
     fn liquidation(collateral_received: u64, debt_repaid: u64) -> LiquidationResult {
         LiquidationResult {
+            supply_funding: None,
             id: 1,
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(collateral_received),

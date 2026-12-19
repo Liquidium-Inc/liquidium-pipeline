@@ -124,20 +124,17 @@ where
             state.withdraw.withdraw_address = direct_destination;
         }
 
-        if state
-            .withdraw
-            .withdraw_txid
-            .as_ref()
-            .is_some_and(|tx| !tx.trim().is_empty())
-        {
-            state.step = CexStep::Completed;
+        if matches!(state.step, CexStep::Completed) {
             return Ok(());
         }
-
         if let Some(withdraw_id) = state.withdraw.withdraw_id.clone() {
             return Ok(self
                 .poll_direct_withdraw(state, planned_asset, &withdraw_id, amount)
                 .await?);
+        }
+
+        if state.withdraw.withdraw_txid.is_some() {
+            return Err("missing withdrawal ID for a saved transaction; verify its net amount".into());
         }
 
         let Some(accepted) = self
@@ -147,13 +144,10 @@ where
             return Ok(());
         };
         state.withdraw.withdraw_id = Some(accepted.id);
-        state.withdraw.withdraw_txid = accepted.txid.clone();
-        state.step = if accepted.txid.as_ref().is_some_and(|tx| !tx.trim().is_empty()) {
-            CexStep::Completed
-        } else {
-            state.withdraw.withdraw_accepted_at_ts = Some(now_ts());
-            CexStep::WithdrawPending
-        };
+        // Keeps an immediate transaction ID as evidence while the exchange confirms its fee.
+        state.withdraw.withdraw_txid = accepted.txid.filter(|tx| !tx.trim().is_empty());
+        state.withdraw.withdraw_accepted_at_ts = Some(now_ts());
+        state.step = CexStep::WithdrawPending;
         Ok(())
     }
 
@@ -169,7 +163,12 @@ where
             snapshot.status, state.liq_id
         );
         // A transaction id means a send went out, so a new request could pay twice.
-        if let Some(txid) = snapshot.txid.as_deref().filter(|tx| !tx.trim().is_empty()) {
+        if let Some(txid) = snapshot
+            .txid
+            .as_deref()
+            .filter(|tx| !tx.trim().is_empty())
+            .or(state.withdraw.withdraw_txid.as_deref())
+        {
             return Err(format!(
                 "{ended} with txid={txid}; the send may still land, so no new request"
             ));
@@ -210,27 +209,30 @@ where
             .backend
             .get_withdraw_status_snapshot_by_id(planned_asset, withdraw_id)
             .await?;
-        match snapshot.status {
-            WithdrawStatus::Failed | WithdrawStatus::Canceled => {
+        if let Some(txid) = snapshot.txid.as_ref().filter(|tx| !tx.trim().is_empty()) {
+            if state.withdraw.withdraw_txid.as_ref().is_some_and(|saved| saved != txid) {
+                return Err("exchange returned conflicting withdrawal transaction IDs".into());
+            }
+            state.withdraw.withdraw_txid = Some(txid.clone());
+        }
+        match (snapshot.status, snapshot.transaction_fee) {
+            (WithdrawStatus::Failed | WithdrawStatus::Canceled, _) => {
                 Self::resubmit_failed_withdrawal(state, withdraw_id, &snapshot)?;
             }
-            WithdrawStatus::Completed if snapshot.txid.as_ref().is_some_and(|tx| !tx.trim().is_empty()) => {
-                if let Some(fee) = snapshot.transaction_fee {
-                    let net = net_of_withdraw_fee(amount, fee)
-                        .map_err(|error| format!("invalid completed withdrawal fee: {error}"))?;
-                    state.withdraw.size_out = Some(ChainTokenAmount::from_formatted(
-                        state.withdraw.withdraw_asset.clone(),
-                        net,
-                    ));
-                }
-                state.withdraw.withdraw_txid = snapshot.txid;
+            (WithdrawStatus::Completed, Some(fee)) if state.withdraw.withdraw_txid.is_some() => {
+                let net = net_of_withdraw_fee(amount, fee)
+                    .map_err(|error| format!("invalid completed withdrawal fee: {error}"))?;
+                state.withdraw.size_out = Some(ChainTokenAmount::from_formatted(
+                    state.withdraw.withdraw_asset.clone(),
+                    net,
+                ));
                 state.step = CexStep::Completed;
             }
             _ => {
                 let waited = waited_secs(&mut state.withdraw.withdraw_accepted_at_ts);
                 if waited > WITHDRAW_DELIVERY_TIMEOUT_SECS {
                     return Err(format!(
-                        "cex withdraw not delivered after {waited}s for liq_id {} withdraw_id={withdraw_id} status={:?}",
+                        "cex withdrawal not delivered or fee unconfirmed after {waited}s for liq_id {} withdraw_id={withdraw_id} status={:?}",
                         state.liq_id, snapshot.status
                     ));
                 }

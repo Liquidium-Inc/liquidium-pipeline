@@ -181,6 +181,8 @@ pub struct LiqResultRecord {
 pub trait WalStore: Send + Sync {
     /// Returns true while a manual supply operation owns this pool.
     async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
+    /// Returns true while an unresolved supply-funded liquidation can change the pool's shares.
+    async fn pending_supply_share_change(&self, pool: candid::Principal) -> Result<bool>;
 
     async fn upsert_result(&self, row: LiqResultRecord) -> Result<()>;
     async fn get_result(&self, liq_id: &str) -> Result<Option<LiqResultRecord>>;
@@ -203,6 +205,11 @@ pub trait WalStore: Send + Sync {
     }
     async fn get_pending(&self, limit: usize) -> Result<Vec<LiqResultRecord>>;
     async fn update_status(&self, liq_id: &str, next: ResultStatus, bump_attempt: bool) -> Result<()>;
+    /// Commits the successful liquidation and its earmarked proceeds together.
+    async fn finish_with_resupply(&self, liq_id: &str, proceeds: super::resupply::DebtProceeds) -> Result<()> {
+        let _ = (liq_id, proceeds);
+        anyhow::bail!("automatic resupply is unavailable in this store")
+    }
     async fn update_failure(
         &self,
         liq_id: &str,

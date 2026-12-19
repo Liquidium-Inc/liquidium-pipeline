@@ -1,7 +1,7 @@
 //! Resolves the existing lending profile of the liquidator's default ICP account.
 use candid::{Encode, Principal};
 use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
+use liquidium_pipeline_connectors::{lending::get_wallet_profile, pipeline_agent::PipelineAgent};
 use liquidium_pipeline_core::types::protocol_types::{
     IcpCallerAuth, InitializeAccountRequest, LendingSignature, ProtocolError, SignedInitializeAccountRequest,
 };
@@ -31,17 +31,7 @@ pub async fn get_share_profile<A: PipelineAgent>(
     lending_canister: &Principal,
     caller: Principal,
 ) -> Result<Option<Principal>, ShareProfileError> {
-    let address = Account {
-        owner: caller,
-        subaccount: None,
-    }
-    .to_string();
-    agent
-        .call_query(
-            lending_canister,
-            "get_wallet_profile",
-            Encode!(&address).map_err(|error| ShareProfileError::Call(error.to_string()))?,
-        )
+    get_wallet_profile(agent, lending_canister, Account::from(caller))
         .await
         .map_err(ShareProfileError::Call)
 }

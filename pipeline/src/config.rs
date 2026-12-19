@@ -13,7 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::Arc;
 
-fn expand_tilde(p: &str) -> std::path::PathBuf {
+use crate::liquidation::funding_policy::FundingConfig;
+
+pub(crate) fn expand_tilde(p: &str) -> std::path::PathBuf {
     if let Some(stripped) = p.strip_prefix("~/")
         && let Ok(home) = std::env::var("HOME")
     {
@@ -114,6 +116,8 @@ pub struct Config {
     pub share_payout_enabled: bool,
     /// The pool must hold the expected seized collateral plus this margin to pay tokens.
     pub share_payout_liquidity_margin_bps: u32,
+    /// Configures the ordered funding policy used by the supply liquidation planner.
+    pub liquidation_funding: FundingConfig,
     /// Rift venues that may route an order, and venues that never may.
     pub rift_venue_allowlist: Vec<String>,
     pub rift_venue_blocklist: Vec<String>,
@@ -158,6 +162,7 @@ pub trait ConfigTrait: Send + Sync {
     fn get_max_allowed_dex_slippage(&self) -> u32;
     fn get_max_allowed_cex_slippage_bps(&self) -> u32;
     fn get_bad_debt_collateral_slippage_bps(&self) -> u32;
+    fn get_liquidation_funding(&self) -> FundingConfig;
     fn get_cex_min_exec_usd(&self) -> f64;
     fn get_cex_slice_target_ratio(&self) -> f64;
     fn get_cex_buy_truncation_trigger_ratio(&self) -> f64;
@@ -211,6 +216,10 @@ impl ConfigTrait for Config {
 
     fn get_bad_debt_collateral_slippage_bps(&self) -> u32 {
         self.bad_debt_collateral_slippage_bps
+    }
+
+    fn get_liquidation_funding(&self) -> FundingConfig {
+        self.liquidation_funding.clone()
     }
 
     fn get_cex_min_exec_usd(&self) -> f64 {
@@ -394,6 +403,7 @@ impl Config {
         let rift_max_order_usd = parse_rift_max_order_usd_from_env()?;
         let share_payout_enabled = parse_share_payout_enabled_from_env()?;
         let share_payout_liquidity_margin_bps = parse_share_payout_margin_bps_from_env()?;
+        let liquidation_funding = FundingConfig::from_env().map_err(|error| error.to_string())?;
         let rift_venue_allowlist = parse_name_list_from_env("RIFT_VENUE_ALLOWLIST");
         let rift_venue_blocklist = parse_name_list_from_env("RIFT_VENUE_BLOCKLIST");
         let rift_api_key = env::var("RIFT_API_KEY")
@@ -486,6 +496,7 @@ impl Config {
             rift_max_order_usd,
             share_payout_enabled,
             share_payout_liquidity_margin_bps,
+            liquidation_funding,
             rift_venue_allowlist,
             rift_venue_blocklist,
             icpswap_factory_canister,
@@ -794,7 +805,7 @@ fn parse_rift_max_order_usd_from_env() -> Result<f64, String> {
 const DEFAULT_SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS: u32 = 500;
 
 /// Returns the share payout switch: on when unset, and a startup error for anything but `true` or `false`.
-fn parse_share_payout_enabled_from_env() -> Result<bool, String> {
+pub(crate) fn parse_share_payout_enabled_from_env() -> Result<bool, String> {
     let Ok(raw) = env::var("SHARE_PAYOUT_ENABLED") else {
         return Ok(true);
     };
@@ -806,7 +817,7 @@ fn parse_share_payout_enabled_from_env() -> Result<bool, String> {
 }
 
 /// Returns the liquidity margin of the share payout: the default when unset, and a startup error for a value that is not 0 to 10000.
-fn parse_share_payout_margin_bps_from_env() -> Result<u32, String> {
+pub(crate) fn parse_share_payout_margin_bps_from_env() -> Result<u32, String> {
     let Ok(raw) = env::var("SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS") else {
         return Ok(DEFAULT_SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS);
     };

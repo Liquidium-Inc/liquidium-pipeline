@@ -81,6 +81,21 @@ enum Commands {
     // Shows wallet token balances
     Balance,
 
+    /// Quotes one liquidation using read-only canister calls and the local reservation journal.
+    LiquidationDryRun {
+        #[arg(long)]
+        borrower: candid::Principal,
+        #[arg(long)]
+        debt_pool: candid::Principal,
+        #[arg(long)]
+        collateral_pool: candid::Principal,
+        #[arg(long)]
+        repayment_native: candid::Nat,
+        /// Uses this principal for eligibility and wallet-balance checks.
+        #[arg(long)]
+        caller: Option<candid::Principal>,
+    },
+
     // Withdraws funds. Without flags, starts the interactive wizard.
     // With flags, performs a non-interactive withdrawal.
     Withdraw {
@@ -260,6 +275,20 @@ enum Commands {
         action: SupplyHoldingAction,
     },
 
+    /// Reconciles a saved Main wallet withdrawal against ledger evidence.
+    MainWithdrawalReconcile {
+        id: String,
+        #[command(subcommand)]
+        action: MainWithdrawalAction,
+    },
+
+    /// Reconciles an expired supply-funded liquidation ingress.
+    SupplyIntentReconcile {
+        id: String,
+        #[command(subcommand)]
+        action: SupplyIntentAction,
+    },
+
     // Account management commands
     Account {
         #[command(subcommand)]
@@ -291,12 +320,47 @@ enum SupplyHoldingAction {
 }
 
 #[derive(Subcommand)]
+enum MainWithdrawalAction {
+    /// Records the ledger block matching the saved transfer.
+    Landed { block: u64 },
+    /// Records verified absence after the ledger transfer expires.
+    Absent {
+        #[arg(long)]
+        evidence: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SupplyIntentAction {
+    /// Records the Lending event matching the saved ingress.
+    Landed { event: u128 },
+    /// Records verified absence after the signed ingress expires.
+    Absent {
+        #[arg(long)]
+        evidence: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum AccountCommands {
     // Shows the wallet principal
     Show,
 
     // Generates a new identity or account key (implementation specific)
     New,
+}
+
+fn report_operator_resolution(result: anyhow::Result<()>, id: &str) -> ExitCode {
+    match result {
+        Ok(()) => {
+            println!("Reconciled {id}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Reconciliation failed for {id}: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Process entrypoint.
@@ -326,7 +390,7 @@ async fn main() -> ExitCode {
     // Telemetry writes to stdout by default; in TUI mode it will corrupt the terminal.
     // The TUI sets up its own in-app log sink instead.
     let _telemetry_guard = match &cli.command {
-        Commands::Tui { .. } => None,
+        Commands::Tui { .. } | Commands::LiquidationDryRun { .. } => None,
         Commands::Run {
             log_file, no_log_file, ..
         } => {
@@ -373,6 +437,23 @@ async fn main() -> ExitCode {
     };
 
     match cli.command {
+        Commands::LiquidationDryRun {
+            borrower,
+            debt_pool,
+            collateral_pool,
+            repayment_native,
+            caller,
+        } => {
+            match commands::liquidation_dry_run::run(borrower, debt_pool, collateral_pool, repayment_native, caller)
+                .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Liquidation dry run: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Run { sock_path, .. } => {
             let sock_path = sock_path.unwrap_or_else(control_plane::default_sock_path);
             run_liquidation_loop(sock_path).await
@@ -621,6 +702,46 @@ async fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Commands::MainWithdrawalReconcile { id, action } => {
+            use persistance::main_wallet::MainWithdrawalResolution;
+
+            let resolution = match action {
+                MainWithdrawalAction::Landed { block } => MainWithdrawalResolution::Landed { block },
+                MainWithdrawalAction::Absent { evidence } => MainWithdrawalResolution::Absent { evidence },
+            };
+            let result = async {
+                let ctx = context::init_context_best_effort().await.map_err(anyhow::Error::msg)?;
+                outbound::main_wallet::reconcile(&ctx, &id, resolution).await
+            }
+            .await;
+            report_operator_resolution(result, &id)
+        }
+        Commands::SupplyIntentReconcile { id, action } => {
+            use liquidation::intent_recovery::{IntentRecovery, SupplyIntentDecision};
+            use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
+            use std::sync::Arc;
+
+            let decision = match action {
+                SupplyIntentAction::Landed { event } => SupplyIntentDecision::Landed { event },
+                SupplyIntentAction::Absent { evidence } => SupplyIntentDecision::Absent { evidence },
+            };
+            let result = async {
+                let ctx = context::init_context_best_effort().await.map_err(anyhow::Error::msg)?;
+                let wal = Arc::new(persistance::sqlite::SqliteWalStore::new(&ctx.config.db_path)?);
+                let history = Arc::new(IndexLedgerHistory::new(ctx.agent.clone()));
+                IntentRecovery::new(
+                    ctx.agent.clone(),
+                    wal,
+                    history,
+                    ctx.config.lending_canister,
+                    ctx.config.liquidator_principal,
+                )
+                .reconcile_supply_intent(&id, decision)
+                .await
+            }
+            .await;
+            report_operator_resolution(result, &id)
         }
         Commands::SupplyReconcile { id, sock_path, action } => {
             let command = match action {

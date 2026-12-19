@@ -9,7 +9,7 @@ use liquidium_pipeline_core::types::protocol_types::{
 };
 
 use crate::executors::executor::ExecutorRequest;
-use crate::liquidation::share_position_adapter::{MockSharePositions, SharePosition, WithdrawAccepted};
+use crate::liquidation::share_position_adapter::{MockSharePositions, SharePosition, WithdrawAccepted, ledger_of};
 use crate::persistance::sqlite::SqliteWalStore;
 use crate::stages::executor::{ExecutionReceipt, ExecutionStatus};
 use crate::swappers::model::SwapRequest;
@@ -46,6 +46,7 @@ fn held_record(id: &str, seized: u64, created_at: i64, with_swap: bool) -> LiqRe
     let debt = token("ckUSDC", 10_000);
     let receipt = ExecutionReceipt {
         request: ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),
@@ -73,6 +74,7 @@ fn held_record(id: &str, seized: u64, created_at: i64, with_swap: bool) -> LiqRe
             min_collateral_amount: Nat::from(0u8),
         },
         liquidation_result: Some(LiquidationResult {
+            supply_funding: None,
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(seized),
                 debt_repaid: Nat::from(50_000_000u64),
@@ -179,6 +181,8 @@ const SHARES: u64 = 777;
 
 fn position(native: u64, shares: u64) -> SharePosition {
     SharePosition {
+        ledger: ledger_of(&token("ckBTC", 10)).unwrap(),
+        lending_index: None,
         native: Nat::from(native),
         shares: Nat::from(shares),
     }
@@ -191,8 +195,12 @@ fn liquid_pool(liquidity: u64, deposited: u64) -> MockSharePositions {
         .expect_available_liquidity()
         .returning(move |_| Ok(Nat::from(liquidity)));
     positions
-        .expect_position()
-        .returning(move |_, _| Ok(position(deposited, SHARES)));
+        .expect_confirmed_position()
+        .returning(move |_, _, ledger| {
+            let position = position(deposited, SHARES);
+            assert_eq!(ledger, position.ledger);
+            Ok(position)
+        });
     positions.expect_newest_index().returning(|_, _| Ok(500));
     positions
 }

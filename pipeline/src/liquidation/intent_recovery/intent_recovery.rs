@@ -11,6 +11,7 @@ use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use tracing::{info, warn};
 
 use crate::executors::executor::ExecutorRequest;
+use crate::liquidation::funding_policy::SelectedFunding;
 use crate::liquidation::lending_queries::get_liquidation;
 use crate::persistance::{LiquidationIntentRecord, LiquidationIntentStore, WalStore};
 use crate::stages::executor::{ExecutionReceipt, ExecutionStatus};
@@ -19,6 +20,9 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 
 #[path = "offer_matching.rs"]
 mod offer_matching;
+#[path = "supply_ingress.rs"]
+mod supply_ingress;
+pub(crate) use supply_ingress::SupplyIntentDecision;
 use offer_matching::{OfferQuery, OfferTransfer, choose_offer, confirms, offer_candidates, shared_ids};
 
 /// How many of the newest transactions of the liquidator one search reads.
@@ -86,12 +90,13 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         self
     }
 
-    /// Tries to close each journal entry with an unknown outcome, and leaves open each entry that it cannot prove.
+    /// Tries to close wallet-funded journal entries with unknown outcomes using ledger evidence.
     /// A failed search also leaves open each entry that can have the same offer transfer, except one that holds its id.
     pub async fn resolve_ambiguous(&self) -> Result<RecoverySummary, String> {
         let entries = self.store.list_ambiguous().await.map_err(|error| error.to_string())?;
         let mut searched = Vec::with_capacity(entries.len());
         let mut unsearched_requests = Vec::new();
+        let mut unresolved_supply = 0;
         for entry in &entries {
             let request = match serde_json::from_str::<ExecutorRequest>(&entry.request_json) {
                 Ok(request) => request,
@@ -104,6 +109,11 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                     continue;
                 }
             };
+            // Supply recovery reads certified ingress status in its own loop.
+            if matches!(request.funding, SelectedFunding::Supply { .. }) {
+                unresolved_supply += 1;
+                continue;
+            }
             match self.search(entry, &request).await {
                 Ok(found) => searched.push(found),
                 Err(error) => {
@@ -114,7 +124,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         }
         let shared = shared_ids(searched.iter().map(|found| found.candidates.as_slice()));
         let mut summary = RecoverySummary {
-            open: unsearched_requests.len(),
+            open: unsearched_requests.len() + unresolved_supply,
             ..RecoverySummary::default()
         };
         for found in searched {

@@ -6,7 +6,10 @@ use crate::{
 };
 use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,9 +29,12 @@ mod state;
 mod withdraw;
 
 pub use state::{SupplyAction, SupplyCommand, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet};
+#[cfg(test)]
+pub(crate) use deposit::send_deposit_funding;
 
 const OPERATION_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const TICK_BUDGET: Duration = Duration::from_secs(60);
+const RESUPPLY_START_BUDGET: Duration = Duration::from_secs(10);
 const OPERATION_REVIEW_SECS: i64 = 3_600;
 const CLOCK_MARGIN_SECS: i64 = 120;
 const LEDGER_WINDOW_SECS: i64 = 86_400;
@@ -46,6 +52,7 @@ pub struct SupplyOperations {
     wal: Arc<SqliteWalStore>,
     positions: LendingSharePositions<ic_agent::Agent>,
     history: Arc<IndexLedgerHistory<ic_agent::Agent>>,
+    resupply_cursor: AtomicI64,
 }
 
 impl SupplyOperations {
@@ -62,6 +69,7 @@ impl SupplyOperations {
             wal,
             positions,
             history,
+            resupply_cursor: AtomicI64::new(0),
         })
     }
 
@@ -88,6 +96,10 @@ impl SupplyOperations {
     /// Advances pending operations within one execution-worker cycle.
     pub async fn tick(&self) -> anyhow::Result<()> {
         let started = Instant::now();
+        if let Err(error) = crate::outbound::main_wallet::recover(&self.ctx, &self.wal).await {
+            tracing::warn!(%error, "Main withdrawal recovery failed");
+        }
+        self.start_queued_resupplies().await?;
         for saved in self.wal.active_supply_operations()? {
             if !saved.can_advance() {
                 continue;
@@ -98,6 +110,37 @@ impl SupplyOperations {
                 break;
             }
             self.step(saved, remaining.min(OPERATION_STEP_TIMEOUT)).await?;
+        }
+        Ok(())
+    }
+
+    /// Visits queued refills in bounded pages so busy pools leave time for other supply work.
+    async fn start_queued_resupplies(&self) -> anyhow::Result<()> {
+        let started = Instant::now();
+        let page = self
+            .wal
+            .queued_resupply_after(self.resupply_cursor.load(Ordering::Relaxed))?;
+        if page.is_empty() {
+            self.resupply_cursor.store(0, Ordering::Relaxed);
+        }
+        for (cursor, deposit) in page {
+            let remaining = RESUPPLY_START_BUDGET.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            self.resupply_cursor.store(cursor, Ordering::Relaxed);
+            let pool = deposit.proceeds.pool;
+            let Ok(_guard) =
+                tokio::time::timeout(remaining.min(Duration::from_secs(1)), supply_lock::acquire(pool)).await
+            else {
+                continue;
+            };
+            if deposit.proceeds.owner == self.ctx.config.liquidator_principal
+                && !self.wal.liquidation_supply_busy(pool, true)?
+            {
+                self.wal
+                    .start_resupply(deposit, self.ctx.config.lending_canister, &self.ctx.config.ic_url)?;
+            }
         }
         Ok(())
     }
@@ -124,6 +167,10 @@ impl SupplyOperations {
             operation = reload_timed_out_operation(&self.wal, &saved.request.id)?;
         }
         if let Err(error) = self.wal.save_supply_operation(&operation) {
+            if error.is::<crate::persistance::main_wallet::MainWalletHold>() {
+                tracing::debug!(operation_id = %saved.request.id, %error, "Deferring supply funding");
+                return Ok(());
+            }
             let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() else {
                 return Err(error);
             };

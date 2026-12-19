@@ -29,6 +29,20 @@ use proptest::prelude::*;
 pub(in crate::finalizers::cex) mod support;
 use support::*;
 
+fn confirm_saved_withdrawal(backend: &mut MockCexBackend, expected: &'static str) {
+    backend
+        .expect_get_withdraw_status_snapshot_by_id()
+        .times(1)
+        .returning(move |_, id| {
+            assert_eq!(id, expected);
+            Ok(WithdrawStatusSnapshot {
+                status: WithdrawStatus::Completed,
+                txid: None,
+                transaction_fee: Some(0.01),
+            })
+        });
+}
+
 mod bridged_deposit;
 mod bridged_withdraw;
 mod cksol_return;

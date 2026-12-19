@@ -38,6 +38,7 @@ const SUPPLY_OPERATIONS_TIMEOUT: Duration = Duration::from_secs(90);
 const INTENT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pause between two tries to recover interrupted liquidation calls. The first try runs at start.
 const INTENT_RECOVERY_INTERVAL: Duration = Duration::from_secs(3_600);
+const SUPPLY_INGRESS_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const FINALIZER_STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 const EXPORT_STAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const LIQUIDATION_NOTIFY_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -141,7 +142,22 @@ async fn run_execution_worker(
             sleep(INTENT_RECOVERY_INTERVAL).await;
         }
     });
+    // Checks ingress independently of venue settlement because replicas can discard the reply.
+    tokio::spawn(poll_interrupted_supply_liquidations(intent_recovery.clone()));
     let mut next_intent_recovery = Instant::now();
+    let fees = exporter.clone();
+    tokio::spawn(async move {
+        loop {
+            let fees = fees.clone();
+            let wal = wal.clone();
+            match tokio::task::spawn_blocking(move || fees.export_refill_fees(&wal)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!("Refill fee export failed: {error:#}"),
+                Err(error) => warn!("Refill fee export task failed: {error}"),
+            }
+            sleep(Duration::from_secs(60)).await;
+        }
+    });
     loop {
         // A recovered row is ready before the steps below run, so they take it in the same cycle.
         if Instant::now() >= next_intent_recovery {
@@ -166,6 +182,22 @@ async fn run_execution_worker(
         }
 
         sleep(EXECUTION_WORKER_POLL_INTERVAL).await;
+    }
+}
+
+async fn poll_interrupted_supply_liquidations(recovery: Arc<RuntimeIntentRecovery>) {
+    loop {
+        match recovery.resolve_ambiguous_supply().await {
+            Ok(summary) if summary.recovered + summary.failed != 0 => info!(
+                recovered = summary.recovered,
+                failed = summary.failed,
+                open = summary.open,
+                "Interrupted supply liquidations checked"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!("Recovery of interrupted supply liquidations failed: {error:#}"),
+        }
+        sleep(SUPPLY_INGRESS_RECOVERY_INTERVAL).await;
     }
 }
 
@@ -459,6 +491,7 @@ mod tests {
             fee: Nat::from(10_000u64),
         };
         ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),
@@ -496,6 +529,7 @@ mod tests {
         ExecutionReceipt {
             request: request(with_swap),
             liquidation_result: Some(LiquidationResult {
+                supply_funding: None,
                 amounts: LiquidationAmounts {
                     collateral_received: Nat::from(100_000u64),
                     debt_repaid: Nat::from(90_000u64),

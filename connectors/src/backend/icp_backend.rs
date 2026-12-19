@@ -13,6 +13,8 @@ use num_traits::ToPrimitive;
 use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
 
+pub const NATIVE_ICP_FEE_E8S: u64 = 10_000;
+
 /// Why an `icrc1_transfer` submission failed, keeping the two `created_at_time`
 /// verdicts separable from every other failure.
 ///
@@ -138,13 +140,23 @@ pub trait IcpBackend: Send + Sync {
     async fn icrc2_approve(&self, ledger: Principal, args: ApproveArgs) -> Result<Nat, String>;
 }
 
+type SaveIngress =
+    dyn Fn(&ic_agent::agent::signed::SignedUpdate) -> Result<Option<ic_agent::RequestId>, String> + Send + Sync;
+
 pub struct IcpBackendImpl<A: PipelineAgent> {
+    journal: Option<Arc<SaveIngress>>,
     pub agent: Arc<A>,
 }
 
 impl<A: PipelineAgent> IcpBackendImpl<A> {
     pub fn new(agent: Arc<A>) -> Self {
-        Self { agent }
+        Self { agent, journal: None }
+    }
+
+    /// Saves the request ID before sending a journaled transfer.
+    pub fn with_ingress(mut self, journal: Arc<SaveIngress>) -> Self {
+        self.journal = Some(journal);
+        self
     }
 
     async fn query<R>(&self, ledger: Principal, method: &str, arg: impl CandidType) -> Result<R, String>
@@ -160,7 +172,31 @@ impl<A: PipelineAgent> IcpBackendImpl<A> {
         R: CandidType + DeserializeOwned + 'static,
     {
         let arg_blob = Encode!(&arg).map_err(|e| format!("encode args: {e}"))?;
-        self.agent.call_update::<R>(&ledger, method, arg_blob).await
+        let Some(journal) = &self.journal else {
+            return self.agent.call_update::<R>(&ledger, method, arg_blob).await;
+        };
+        let update = self
+            .agent
+            .agent()
+            .update(&ledger, method)
+            .with_arg(arg_blob)
+            .sign()
+            .map_err(|error| error.to_string())?;
+        if let Some(previous) = journal(&update)? {
+            use ic_agent::agent::RequestStatusResponse;
+            match self.agent.read_ingress_status(ledger, &previous).await {
+                Ok(RequestStatusResponse::Replied(reply)) => {
+                    return candid::decode_one(&reply.arg).map_err(|error| error.to_string());
+                }
+                Ok(RequestStatusResponse::Processing | RequestStatusResponse::Received) => {
+                    return Err("original transfer is processing".into());
+                }
+                Err(error) => return Err(error.to_string()),
+                Ok(_) => {}
+            }
+        }
+        let bytes = self.agent.call_signed_update(&update).await?;
+        candid::decode_one(&bytes).map_err(|error| error.to_string())
     }
 }
 
@@ -243,7 +279,9 @@ impl<A: PipelineAgent> IcpBackend for IcpBackendImpl<A> {
         // return is a refusal that moved no funds.
         let to = hex::decode(to_account_id_hex).map_err(|e| TransferFailure::Rejected(e.to_string()))?;
 
-        let fee = Tokens { e8s: 10_000 }; // default ICP fee
+        let fee = Tokens {
+            e8s: NATIVE_ICP_FEE_E8S,
+        };
 
         let e8s = amount_e8s
             .0
@@ -310,6 +348,50 @@ impl<A: PipelineAgent> IcpBackend for IcpBackendImpl<A> {
 mod tests {
     use super::*;
     use crate::pipeline_agent::MockPipelineAgent;
+
+    #[tokio::test]
+    async fn failed_status_read_keeps_the_first_transfer_until_its_reply_arrives() {
+        use ic_agent::agent::{ReplyResponse, RequestStatusResponse};
+        use ic_agent::{Agent, AgentError, RequestId};
+
+        let ledger = Principal::from_slice(&[1]);
+        let original = RequestId::new(&[7; 32]);
+        let signer = Agent::builder().with_url("http://127.0.0.1:4943").build().unwrap();
+        let mut agent = MockPipelineAgent::new();
+        agent.expect_agent().times(2).returning(move || signer.clone());
+        agent.expect_call_signed_update().never();
+        agent
+            .expect_read_ingress_status()
+            .once()
+            .return_once(move |target, id| {
+                assert_eq!((target, *id), (ledger, original));
+                Err(AgentError::TimeoutWaitingForResponse())
+            });
+        agent
+            .expect_read_ingress_status()
+            .once()
+            .return_once(move |target, id| {
+                assert_eq!((target, *id), (ledger, original));
+                let reply: Result<Nat, TransferError> = Ok(77u64.into());
+                Ok(RequestStatusResponse::Replied(ReplyResponse {
+                    arg: Encode!(&reply).unwrap(),
+                }))
+            });
+        let backend = IcpBackendImpl::new(Arc::new(agent)).with_ingress(Arc::new(move |_| Ok(Some(original))));
+        let args = TransferArg {
+            from_subaccount: None,
+            to: Principal::anonymous().into(),
+            amount: 100u64.into(),
+            fee: None,
+            memo: None,
+            created_at_time: Some(123),
+        };
+        assert!(matches!(
+            backend.icrc1_transfer_with_args(ledger, args.clone()).await,
+            Err(IcrcTransferError::Other(_))
+        ));
+        assert_eq!(backend.icrc1_transfer_with_args(ledger, args).await, Ok(77u64.into()));
+    }
 
     #[tokio::test]
     async fn deduplicated_transfer_returns_the_original_block_index() {

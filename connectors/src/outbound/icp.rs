@@ -1,6 +1,7 @@
 //! ICP ledgers deduplicate a transfer with the same arguments and
 //! `created_at_time` for 24 hours, so a resend returns the first block.
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use candid::{Nat, Principal};
@@ -18,75 +19,65 @@ use crate::backend::icp_backend::IcpBackend;
 
 pub const NAME: &str = "icp";
 
+#[derive(Clone, Copy)]
+enum Attempt {
+    First,
+    Replay,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-struct IcpSend {
-    ledger: Principal,
-    to: ChainAccount,
-    amount: Nat,
-    created_at_time_nanos: u64,
+pub struct IcpSend {
+    pub ledger: Principal,
+    pub to: ChainAccount,
+    pub amount: Nat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee: Option<Nat>,
+    pub created_at_time_nanos: u64,
+}
+
+impl IcpSend {
+    /// Identifies records whose settlement resubmits the saved transfer.
+    pub fn is_icp(prepared: &PreparedSend) -> bool {
+        prepared.sender == NAME
+    }
+
+    /// Returns the exact ledger transfer saved for replay or reconciliation.
+    pub fn from_prepared(prepared: &PreparedSend) -> Result<Self, String> {
+        if !Self::is_icp(prepared) {
+            return Err("saved transfer has a different sender".into());
+        }
+        decode_payload(&prepared.payload)
+    }
 }
 
 /// Sends ICP ledger transfers from one account.
 pub struct IcpSender<B: IcpBackend> {
     backend: Arc<B>,
     account: Account,
+    retry_delays_ms: &'static [u64],
 }
 
 impl<B: IcpBackend> IcpSender<B> {
     pub fn new(backend: Arc<B>, account: Account) -> Self {
-        Self { backend, account }
-    }
-
-    /// One call serves as submit and as settle: the ledger applies the first
-    /// copy and answers every later copy with that block.
-    async fn send(&self, prepared: &PreparedSend) -> SendOutcome {
-        let send: IcpSend = match decode_payload(&prepared.payload) {
-            Ok(send) => send,
-            // An unreadable record proves nothing about the chain.
-            Err(reason) => return SendOutcome::Open { reason },
-        };
-        let result = match &send.to {
-            ChainAccount::IcpLedger(account_id_hex) => self
-                .backend
-                .icp_transfer(
-                    send.ledger,
-                    self.account.subaccount,
-                    account_id_hex,
-                    send.amount,
-                    Some(send.created_at_time_nanos),
-                )
-                .await
-                .map(Nat::from),
-            ChainAccount::Icp(to) => self
-                .backend
-                .icrc1_transfer_with_args(
-                    send.ledger,
-                    TransferArg {
-                        from_subaccount: self.account.subaccount,
-                        to: *to,
-                        amount: send.amount,
-                        fee: None,
-                        memo: None,
-                        created_at_time: Some(send.created_at_time_nanos),
-                    },
-                )
-                .await
-                .map_err(TransferFailure::from),
-            other => Err(TransferFailure::Rejected(format!("ICP sender cannot reach {other:?}"))),
-        };
-        match result {
-            Ok(block) => SendOutcome::Landed {
-                receipt: block.to_string(),
-            },
-            Err(TransferFailure::Rejected(reason)) => SendOutcome::NeverLanded { reason },
-            Err(TransferFailure::Ambiguous(reason)) => SendOutcome::Open { reason },
+        Self {
+            backend,
+            account,
+            retry_delays_ms: &[500, 1000],
         }
     }
-}
 
-#[async_trait]
-impl<B: IcpBackend + Send + Sync> OutboundSender for IcpSender<B> {
-    async fn prepare(&self, intent: &OutboundIntent) -> Result<PreparedSend, String> {
+    /// Returns control after one attempt when the caller must revalidate the destination before retrying.
+    pub fn single_attempt(mut self) -> Self {
+        self.retry_delays_ms = &[];
+        self
+    }
+
+    /// Pins the fee for an ICRC withdrawal that must fit a reserved wallet balance.
+    pub fn prepare_with_fee(&self, intent: &OutboundIntent, fee: Nat) -> Result<PreparedSend, String> {
+        Self::prepare_send(intent, Some(fee))
+    }
+
+    fn prepare_send(intent: &OutboundIntent, fee: Option<Nat>) -> Result<PreparedSend, String> {
         let ChainToken::Icp { ledger, .. } = &intent.token else {
             return Err(format!("ICP sender cannot send {}", intent.token.symbol()));
         };
@@ -101,18 +92,90 @@ impl<B: IcpBackend + Send + Sync> OutboundSender for IcpSender<B> {
                 ledger: *ledger,
                 to: intent.to.clone(),
                 amount: intent.amount_native.clone(),
+                fee,
                 created_at_time_nanos,
             })?,
             replay_safe: true,
         })
     }
 
+    /// Reuses the saved transfer for every attempt because the first reply may have been lost.
+    async fn send(&self, prepared: &PreparedSend, mut attempt: Attempt) -> SendOutcome {
+        let send = match IcpSend::from_prepared(prepared) {
+            Ok(send) => send,
+            Err(reason) => return SendOutcome::Open { reason },
+        };
+        let mut delays = self.retry_delays_ms.iter().copied();
+        loop {
+            let reason = match tokio::time::timeout(Duration::from_secs(5), self.transfer(&send)).await {
+                Ok(Ok(block)) => {
+                    return SendOutcome::Landed {
+                        receipt: block.to_string(),
+                    };
+                }
+                Ok(Err(TransferFailure::Rejected(reason))) if matches!(attempt, Attempt::First) => {
+                    return SendOutcome::NeverLanded { reason };
+                }
+                Ok(Err(TransferFailure::Rejected(reason) | TransferFailure::Ambiguous(reason))) => reason,
+                Err(_) => "ledger transfer timed out".into(),
+            };
+            let Some(delay) = delays.next() else {
+                return SendOutcome::Open { reason };
+            };
+            attempt = Attempt::Replay;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let age = Duration::from_nanos(now_nanos().saturating_sub(send.created_at_time_nanos));
+            if age >= Duration::from_secs(self.open_window_secs(prepared) as u64) {
+                return SendOutcome::Open { reason };
+            }
+        }
+    }
+
+    async fn transfer(&self, send: &IcpSend) -> Result<Nat, TransferFailure> {
+        match &send.to {
+            ChainAccount::IcpLedger(account_id_hex) => self
+                .backend
+                .icp_transfer(
+                    send.ledger,
+                    self.account.subaccount,
+                    account_id_hex,
+                    send.amount.clone(),
+                    Some(send.created_at_time_nanos),
+                )
+                .await
+                .map(Nat::from),
+            ChainAccount::Icp(to) => self
+                .backend
+                .icrc1_transfer_with_args(
+                    send.ledger,
+                    TransferArg {
+                        from_subaccount: self.account.subaccount,
+                        to: *to,
+                        amount: send.amount.clone(),
+                        fee: send.fee.clone(),
+                        memo: None,
+                        created_at_time: Some(send.created_at_time_nanos),
+                    },
+                )
+                .await
+                .map_err(TransferFailure::from),
+            other => Err(TransferFailure::Rejected(format!("ICP sender cannot reach {other:?}"))),
+        }
+    }
+}
+
+#[async_trait]
+impl<B: IcpBackend + Send + Sync> OutboundSender for IcpSender<B> {
+    async fn prepare(&self, intent: &OutboundIntent) -> Result<PreparedSend, String> {
+        Self::prepare_send(intent, None)
+    }
+
     async fn submit(&self, prepared: &PreparedSend) -> SendOutcome {
-        self.send(prepared).await
+        self.send(prepared, Attempt::First).await
     }
 
     async fn settle(&self, prepared: &PreparedSend) -> SendOutcome {
-        self.send(prepared).await
+        self.send(prepared, Attempt::Replay).await
     }
 
     /// Open means the replica gave no answer. The ledger window is 24 hours,
@@ -183,6 +246,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_icrc_withdrawal_replays_the_pinned_fee() {
+        let mut backend = MockIcpBackend::new();
+        backend.expect_icrc1_transfer_with_args().times(2).returning(|_, args| {
+            assert_eq!(args.fee, Some(Nat::from(30u8)));
+            Ok(Nat::from(9u8))
+        });
+        let sender = sender(backend);
+        let prepared = sender.prepare_with_fee(&intent(account()), 30u8.into()).unwrap();
+        assert_eq!(sender.submit(&prepared).await, SendOutcome::Landed { receipt: "9".into() });
+        assert_eq!(sender.settle(&prepared).await, SendOutcome::Landed { receipt: "9".into() });
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_and_replay_refusal_keep_the_saved_transfer_until_duplicate_confirmation() {
+        let mut backend = MockIcpBackend::new();
+        let mut previous = None;
+        let mut results = [
+            Err(IcrcTransferError::Other("lost reply".into())),
+            Err(IcrcTransferError::Rejected("temporary refusal".into())),
+            Ok(Nat::from(77u8)),
+        ]
+        .into_iter();
+        backend
+            .expect_icrc1_transfer_with_args()
+            .times(3)
+            .returning(move |ledger, args| {
+                assert_eq!(ledger, Principal::from_slice(&[1]));
+                assert_eq!(args, *previous.get_or_insert_with(|| args.clone()));
+                results.next().unwrap()
+            });
+        let sender = sender(backend);
+        let prepared = sender.prepare_with_fee(&intent(account()), 30u8.into()).unwrap();
+        assert_eq!(
+            sender.submit(&prepared).await,
+            SendOutcome::Landed { receipt: "77".into() }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_cannot_start_after_the_original_review_deadline() {
+        let mut backend = MockIcpBackend::new();
+        backend
+            .expect_icrc1_transfer_with_args()
+            .once()
+            .return_once(|_, _| Err(IcrcTransferError::Other("lost reply".into())));
+        let sender = sender(backend);
+        let mut prepared = sender.prepare(&intent(account())).await.unwrap();
+        let mut send = IcpSend::from_prepared(&prepared).unwrap();
+        send.created_at_time_nanos = now_nanos() - 3_599_900_000_000;
+        prepared.payload = encode_payload(&send).unwrap();
+        prepared.identity = send.created_at_time_nanos.to_string();
+        assert!(matches!(sender.settle(&prepared).await, SendOutcome::Open { .. }));
+    }
+
+    #[tokio::test]
+    async fn guarded_deposits_return_for_revalidation_before_any_retry() {
+        let mut backend = MockIcpBackend::new();
+        backend
+            .expect_icrc1_transfer_with_args()
+            .once()
+            .return_once(|_, _| Err(IcrcTransferError::Other("lost reply".into())));
+        let sender = sender(backend).single_attempt();
+        let prepared = sender.prepare(&intent(account())).await.unwrap();
+        assert!(matches!(sender.submit(&prepared).await, SendOutcome::Open { .. }));
+    }
+
+    #[tokio::test]
+    async fn native_replay_refusals_never_clear_the_original_send() {
+        let mut backend = MockIcpBackend::new();
+        backend
+            .expect_icp_transfer()
+            .times(3)
+            .returning(|_, _, _, _, _| Err(TransferFailure::Rejected("insufficient funds".into())));
+        let sender = sender(backend);
+        let prepared = sender
+            .prepare(&intent(ChainAccount::IcpLedger("00".into())))
+            .await
+            .unwrap();
+        assert!(matches!(sender.settle(&prepared).await, SendOutcome::Open { .. }));
+        assert_eq!(sender.open_window_secs(&prepared), 3600);
+    }
+
+    #[tokio::test]
     async fn ledger_answers_map_to_outcomes() {
         for (answer, expected) in [
             (Err(IcrcTransferError::Other("replica timed out".into())), "open"),
@@ -193,7 +339,7 @@ mod tests {
             let mut backend = MockIcpBackend::new();
             backend
                 .expect_icrc1_transfer_with_args()
-                .return_once(move |_, _| answer);
+                .returning(move |_, _| answer.clone());
             let sender = sender(backend);
             let prepared = sender.prepare(&intent(account())).await.unwrap();
 

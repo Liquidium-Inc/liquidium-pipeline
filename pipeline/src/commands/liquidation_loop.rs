@@ -40,8 +40,8 @@ use crate::{
     operator::OperatorDesk,
     liquidation::collateral_service::CollateralService,
     liquidation::intent_recovery::IntentRecovery,
-    liquidation::share_payout_policy::LiquidityPayoutPolicy,
-    liquidation::share_position_adapter::{LendingSharePositions, SharePositions},
+    liquidation::payout_policy::LiquidityPayoutPolicy,
+    liquidation::{funding_policy::{FundingSource, LiveSupplyEligibility}, share_position_adapter::{LendingSharePositions, SharePositions}},
     stages::share_withdraw_watcher::ShareWithdrawWatcher,
     persistance::{
         FinalizerMetaPayload, LiquidationIntentStore, MultiVenueExecutionOutcome, ResultStatus, VenueLegStatus,
@@ -222,6 +222,7 @@ async fn init(
     String,
 > {
     let config = ctx.config.clone();
+    tracing::debug!(funding_policy = ?config.get_liquidation_funding(), "Loaded liquidation funding planning settings");
     let agent = ctx.agent.clone();
     let registry = ctx.registry.clone();
     let db = Arc::new(SqliteWalStore::new(&config.db_path).map_err(|e| format!("could not connect to db: {e:#}"))?);
@@ -257,13 +258,20 @@ async fn init(
         config.lending_canister,
         db.clone(),
         ctx.approval_state.clone(),
+        config.get_liquidation_funding(),
     )
     .with_watchdog(slack_watchdog.clone());
 
-    executor
-        .init(&tokens)
-        .await
-        .map_err(|e| format!("executor token init failed: {e}"))?;
+    if config
+        .get_liquidation_funding()
+        .preference()
+        .contains(&FundingSource::Wallet)
+    {
+        executor
+            .init(&tokens)
+            .await
+            .map_err(|e| format!("executor token init failed: {e}"))?;
+    }
     let executor = Arc::new(executor);
 
     // One bridge for every exchange venue: they share its accounts, so they
@@ -375,6 +383,16 @@ async fn init(
         .filter_map(|venue_id| CexVenueProfile::for_venue(venue_id))
         .flat_map(|profile| profile.direct_assets().iter().map(|symbol| symbol.to_string()))
         .collect();
+    let positions = share_positions(&ctx);
+    let funding = config.get_liquidation_funding();
+    let supply_eligibility = Arc::new(LiveSupplyEligibility {
+        agent: agent.clone(),
+        positions: positions.clone(),
+        reservations: db.clone(),
+        lending: config.lending_canister,
+        caller: config.liquidator_principal,
+        expected_profile: funding.expected_profile,
+    });
     let strategy = SimpleLiquidationStrategy::new(
         config.clone(),
         registry.clone(),
@@ -383,7 +401,12 @@ async fn init(
         ctx.approval_state.clone(),
     )
     .with_watchdog(wd)
-    .with_venue_native_symbols(venue_native_symbols);
+    .with_venue_native_symbols(venue_native_symbols)
+    .with_funding(
+        funding,
+        supply_eligibility,
+        LiquidityPayoutPolicy::new(positions.clone(), config.share_payout_liquidity_margin_bps),
+    );
     // The switch decides only new liquidations. The bot withdraws rows that already hold shares, also when the switch is off.
     let strategy = if config.share_payout_enabled {
         let caller = agent.get_principal().map_err(|error| error.to_string())?;
@@ -397,7 +420,7 @@ async fn init(
         info!(%profile, %caller, "Share payout profile ready; collateral shares credit this lending position without a token transfer");
         strategy.with_share_payout(
             profile,
-            LiquidityPayoutPolicy::new(share_positions(&ctx), config.share_payout_liquidity_margin_bps),
+            LiquidityPayoutPolicy::new(positions, config.share_payout_liquidity_margin_bps),
         )
     } else {
         strategy
@@ -843,6 +866,7 @@ mod tests {
         };
         let receipt = ExecutionReceipt {
             request: ExecutorRequest {
+                funding: Default::default(),
                 liquidation: LiquidationRequest {
                     borrower: Principal::from_slice(&[6]),
                     debt_pool_id: Principal::from_slice(&[7]),

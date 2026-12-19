@@ -764,6 +764,7 @@ mod tests {
     };
 
     use crate::config::Config;
+    use crate::liquidation::funding_policy::FundingConfig;
     use candid::{Nat, Principal};
     use ic_agent::identity::AnonymousIdentity;
     use std::collections::HashMap;
@@ -943,6 +944,7 @@ mod tests {
         let env_proxy = Principal::from_text("rwlgt-iiaaa-aaaaa-aaaaa-cai").expect("principal");
         let cli_proxy = Principal::from_text("aaaaa-aa").expect("principal");
         let config = Arc::new(Config {
+            liquidation_funding: FundingConfig::parse(None, None, None, None).unwrap(),
             icpswap_mnemonic: Arc::from(
                 "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
             ),
