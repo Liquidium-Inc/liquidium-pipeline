@@ -51,22 +51,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             WithdrawStep::ParkShortPosition => return self.park_short_position(entry, &position.native).await,
             WithdrawStep::Withdraw(amount) => amount,
         };
-        if let Some(held) = &entry.holding.earmarked_shares {
-            let index = position.normalized_lending_index().ok_or("missing lending index")?;
-            let bound = crate::liquidation::supply_reservations::native_to_shares_ceil(&amount, &index);
-            if bound > *held {
-                return self
-                    .park(entry, "withdraw", "withdrawal exceeds this holding's shares".into())
-                    .await;
-            }
-            entry.holding.withdrawal_bound = Some(bound);
-        }
         let intent = self.save_intent(entry, amount, position.shares, now).await?;
         self.call_withdraw(entry, intent).await
     }
 
     /// Returns the next step of the row by the withdraw rules, and the position that the rules used.
-    async fn next_step(&self, entry: &HeldRow) -> Result<(WithdrawStep, SharePosition), String> {
+    async fn next_step(&self, entry: &mut HeldRow) -> Result<(WithdrawStep, SharePosition), String> {
         let pool = entry.holding.pool;
         let ledger = ledger_of(&entry.wrapper.receipt.request.collateral_asset)?;
         let liquidity = self.positions.available_liquidity(pool).await?;
@@ -74,9 +64,31 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             .positions
             .confirmed_position(entry.holding.profile, pool, ledger)
             .await?;
+        let min_withdraw = Self::min_withdraw(entry);
+        let mut remaining = entry.holding.remaining();
+        if remaining > min_withdraw
+            && let Some(held) = &entry.holding.earmarked_shares
+        {
+            let available = if *held == 0u8 {
+                Nat::from(0u8)
+            } else if let Some(index) = position.normalized_lending_index() {
+                let value = held.clone() * index.clone() / liquidium_pipeline_core::ray_math::RAY;
+                entry.holding.withdrawal_index = Some(index);
+                value
+            } else if position.native <= min_withdraw {
+                return Ok((WithdrawStep::ParkShortPosition, position));
+            } else {
+                return Err("missing lending index".into());
+            };
+            if available <= min_withdraw {
+                // Drops only the rounding difference before reporting the remaining supplied dust.
+                entry.holding.written_off += remaining.clone() - available.clone();
+            }
+            remaining = remaining.min(available);
+        }
         let step = next_withdraw(&WithdrawInputs {
-            remaining: entry.holding.remaining(),
-            min_withdraw: Self::min_withdraw(entry),
+            remaining,
+            min_withdraw,
             liquidity,
             position_value: position.native.clone(),
         });

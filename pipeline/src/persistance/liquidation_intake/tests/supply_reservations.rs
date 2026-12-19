@@ -522,7 +522,7 @@ async fn accepted_collateral_reserves_only_its_receipt_bound_until_the_exact_cre
     assert_eq!(free(130), 5u8);
 
     let holding = meta.share_holding.as_mut().unwrap();
-    holding.withdrawal_bound = Some(25u8.into());
+    holding.withdrawal_index = Some(Nat::from(liquidium_pipeline_core::ray_math::RAY) * 6u8 / 5u8);
     holding.accept_debit(&30u8.into());
     crate::wal::encode_meta(&mut row, &meta).unwrap();
     store.upsert_result(row).await.unwrap();

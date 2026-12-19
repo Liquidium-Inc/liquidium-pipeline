@@ -190,6 +190,10 @@ fn position(native: u64, shares: u64) -> SharePosition {
 
 /// A pool that can pay, with a position of `deposited` and a destination whose newest transaction is 500.
 fn liquid_pool(liquidity: u64, deposited: u64) -> MockSharePositions {
+    indexed_pool(liquidity, deposited, None)
+}
+
+fn indexed_pool(liquidity: u64, deposited: u64, index: Option<Nat>) -> MockSharePositions {
     let mut positions = MockSharePositions::new();
     positions
         .expect_available_liquidity()
@@ -197,7 +201,8 @@ fn liquid_pool(liquidity: u64, deposited: u64) -> MockSharePositions {
     positions
         .expect_confirmed_position()
         .returning(move |_, _, ledger| {
-            let position = position(deposited, SHARES);
+            let mut position = position(deposited, SHARES);
+            position.lending_index = index.clone();
             assert_eq!(ledger, position.ledger);
             Ok(position)
         });

@@ -16,7 +16,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             entry.holding.written_off += rest;
             entry.holding.last_note = Some(note);
             entry.holding.released_at = Some(now_ts());
-            return self.persist_holding(entry, ResultStatus::Succeeded, None, None).await;
+            let status = if entry.holding.unresolved_payouts.is_empty() {
+                ResultStatus::Succeeded
+            } else {
+                ResultStatus::FailedPermanent
+            };
+            return self.persist_holding(entry, status, None, None).await;
         }
         let now = now_ts();
         entry.holding.released_at = Some(now);

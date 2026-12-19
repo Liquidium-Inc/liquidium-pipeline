@@ -66,8 +66,9 @@ pub struct ShareHolding {
     pub earmarked_shares: Option<Nat>,
     #[serde(default)]
     pub(crate) withdrawal_ingress: Option<ic_agent::RequestId>,
+    /// Saves the pre-signing index to bound the shares burned by the accepted amount.
     #[serde(default)]
-    pub withdrawal_bound: Option<Nat>,
+    pub(crate) withdrawal_index: Option<Nat>,
     #[serde(default)]
     pub share_event_cursor: Option<u128>,
     #[serde(default)]
@@ -78,17 +79,17 @@ impl ShareHolding {
     /// Retires only the accepted slice of this holding.
     pub(crate) fn accept_debit(&mut self, amount: &Nat) {
         self.withdrawn += amount.clone();
-        if let Some(held) = &self.earmarked_shares {
-            self.earmarked_shares = match self.withdrawal_bound.take() {
-                Some(bound) => Some(nat_saturating_sub(held, &bound)),
-                None => None,
-            };
+        if let Some(index) = self.withdrawal_index.take().filter(|index| *index != 0u8)
+            && let Some(held) = &mut self.earmarked_shares
+        {
+            let burned = crate::liquidation::supply_reservations::native_to_shares_ceil(amount, &index);
+            *held = nat_saturating_sub(held, &burned);
         }
     }
 
     /// Protects legacy withdrawals that could still consume shares outside an earmark.
     pub(crate) fn needs_pool_guard(&self) -> bool {
-        self.debit_pending() && (self.earmarked_shares.is_none() || self.withdrawal_bound.is_none())
+        self.debit_pending() && (self.earmarked_shares.is_none() || self.withdrawal_index.is_none())
     }
 
     /// Returns true while a withdrawal could still debit the position.
@@ -111,7 +112,7 @@ impl ShareHolding {
             written_off: Nat::from(0u8),
             earmarked_shares: None,
             withdrawal_ingress: None,
-            withdrawal_bound: None,
+            withdrawal_index: None,
             share_event_cursor: None,
             unresolved_payouts: Vec::new(),
         }

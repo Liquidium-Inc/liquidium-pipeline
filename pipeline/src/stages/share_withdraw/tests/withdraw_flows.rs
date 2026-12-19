@@ -634,3 +634,91 @@ async fn a_duplicate_signed_attempt_rolls_back_the_holding_update() {
     assert!(fixture.wal.save_holding(&row, &next, Some(attempt)).await.is_err());
     assert_eq!(fixture.row("7").await.0.meta_json, row.meta_json);
 }
+
+#[tokio::test]
+async fn capped_partial_withdrawals_use_only_the_remaining_earmark_after_restart() {
+    let index = Nat::from(liquidium_pipeline_core::ray_math::RAY) * 3u8 / 2u8;
+    let mut row = held_record("7", 600, 1, true);
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    meta.share_holding.as_mut().unwrap().earmarked_shares = Some(400u16.into());
+    encode_meta(&mut row, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![row]).await;
+    for (liquidity, ask, accepted, shares, id) in [
+        (300, 300, 200, 266u64, "first"),
+        (200, 200, 200, 132, "second"),
+        (900, 198, 198, 0, "last"),
+    ] {
+        let mut positions = indexed_pool(liquidity, 1_000, Some(index.clone()));
+        accept(&mut positions, ask, accepted, id);
+        fixture.tick(positions).await;
+        assert_eq!(fixture.holding("7").await.earmarked_shares, Some(shares.into()));
+        fixture.tick(payout(Some(accepted - 10))).await;
+    }
+    let holding = fixture.holding("7").await;
+    assert_eq!(holding.withdrawn, 598u64);
+    assert_eq!(holding.arrived, 568u64);
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
+}
+
+#[tokio::test]
+async fn a_sub_threshold_earmark_returns_to_supply_without_spending_other_shares() {
+    let mut row = held_record("7", 110, 1, true);
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    meta.share_holding.as_mut().unwrap().earmarked_shares = Some(60u8.into());
+    encode_meta(&mut row, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![row]).await;
+    let index = Nat::from(liquidium_pipeline_core::ray_math::RAY) * 3u8 / 2u8;
+    fixture.tick(indexed_pool(1_000, 1_000, Some(index))).await;
+    let holding = fixture.holding("7").await;
+    assert_eq!(holding.written_off, 110u8);
+    assert!(holding.last_note.unwrap().contains("0.0000009"));
+    assert_eq!(holding.withdrawn, 0u8);
+    assert_eq!(holding.arrived, 0u8);
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::Succeeded);
+}
+
+#[test]
+fn capped_recovery_retires_only_the_accepted_shares_at_the_saved_index() {
+    let mut holding = ShareHolding::new(liquidator(), pool(), 100u8.into(), 1);
+    holding.earmarked_shares = Some(100u8.into());
+    holding.withdrawal_index = Some(liquidium_pipeline_core::ray_math::RAY.into());
+    let mut restored: ShareHolding = serde_json::from_slice(&serde_json::to_vec(&holding).unwrap()).unwrap();
+    restored.accept_debit(&90u8.into());
+    assert_eq!(restored.remaining(), 10u8);
+    assert_eq!(restored.earmarked_shares, Some(10u8.into()));
+}
+
+#[tokio::test]
+async fn a_missing_position_parks_only_a_nonempty_earmark() {
+    for (held, status) in [(0u8, ResultStatus::Succeeded), (120, ResultStatus::OperatorRequired)] {
+        let mut row = held_record("7", 120, 1, true);
+        let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+        meta.share_holding.as_mut().unwrap().earmarked_shares = Some(held.into());
+        encode_meta(&mut row, &meta).unwrap();
+        let fixture = Fixture::with_rows(vec![row]).await;
+        fixture.tick(liquid_pool(1_000, 0)).await;
+        assert_eq!(fixture.row("7").await.0.status, status);
+        assert_eq!(fixture.holding("7").await.withdrawn, 0u8);
+    }
+}
+
+#[tokio::test]
+async fn dust_after_an_unpaid_closed_withdrawal_does_not_count_as_success() {
+    let mut row = held_record("7", 300, 1, true);
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    let holding = meta.share_holding.as_mut().unwrap();
+    holding.withdrawn = 199u8.into();
+    holding.earmarked_shares = Some(67u8.into());
+    holding.unresolved_payouts.push(crate::persistance::ClosedPayout {
+        outflow_id: "missing".into(),
+        amount: 199u8.into(),
+        after_index: 5,
+        reason: "unpaid".into(),
+    });
+    encode_meta(&mut row, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![row]).await;
+    let index = Nat::from(liquidium_pipeline_core::ray_math::RAY) * 3u8 / 2u8;
+    fixture.tick(indexed_pool(1_000, 1_000, Some(index))).await;
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::FailedPermanent);
+    assert_eq!(fixture.holding("7").await.arrived, 0u8);
+}
