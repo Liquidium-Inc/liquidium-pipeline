@@ -174,21 +174,29 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
 
     /// Checks that the account index covers the ledger tip observed after a balance read.
     async fn ensure_synced(&self, ledger: Principal) -> Result<Principal, String> {
-        #[derive(CandidType)]
-        struct Range {
-            start: Nat,
-            length: Nat,
-        }
         let index = self.replicated_index(ledger).await?;
-        let ranges = vec![Range {
-            start: Nat::default(),
-            length: Nat::default(),
-        }];
-        let args = Encode!(&ranges).map_err(|error| error.to_string())?;
-        let tip: LedgerTip = self.agent.call_update(&ledger, "icrc3_get_blocks", args).await?;
-        let args = Encode!().map_err(|error| error.to_string())?;
-        let status: IndexStatus = self.agent.call_update(&index, "status", args).await?;
-        if status.num_blocks_synced < tip.log_length {
+        let status_args = Encode!().map_err(|error| error.to_string())?;
+        let caught_up = if is_icp_ledger(ledger) {
+            let args = Encode!(&IcpBlockRange { start: 0, length: 0 }).map_err(|error| error.to_string())?;
+            let tip: IcpLedgerTip = self.agent.call_update(&ledger, "query_blocks", args).await?;
+            let status: IcpIndexStatus = self.agent.call_update(&index, "status", status_args).await?;
+            status.num_blocks_synced >= tip.chain_length
+        } else {
+            #[derive(CandidType)]
+            struct Range {
+                start: Nat,
+                length: Nat,
+            }
+            let ranges = vec![Range {
+                start: Nat::default(),
+                length: Nat::default(),
+            }];
+            let args = Encode!(&ranges).map_err(|error| error.to_string())?;
+            let tip: LedgerTip = self.agent.call_update(&ledger, "icrc3_get_blocks", args).await?;
+            let status: IndexStatus = self.agent.call_update(&index, "status", status_args).await?;
+            status.num_blocks_synced >= tip.log_length
+        };
+        if !caught_up {
             return Err(format!("index has not caught up with ledger {ledger}"));
         }
         Ok(index)
@@ -215,6 +223,22 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             .map_err(|error| format!("ICP index did not list {account}: {}", error.message))?
             .transactions)
     }
+}
+
+#[derive(CandidType)]
+struct IcpBlockRange {
+    start: u64,
+    length: u64,
+}
+
+#[derive(CandidType, Deserialize)]
+struct IcpLedgerTip {
+    chain_length: u64,
+}
+
+#[derive(CandidType, Deserialize)]
+struct IcpIndexStatus {
+    num_blocks_synced: u64,
 }
 
 #[derive(CandidType, Deserialize)]

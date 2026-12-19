@@ -1,5 +1,6 @@
 use super::*;
 use crate::pipeline_agent::MockPipelineAgent;
+use candid::Decode;
 
 fn ledger() -> Principal {
     Principal::from_text(ICP_LEDGER).unwrap()
@@ -23,24 +24,49 @@ fn transfer(id: u64, timestamp_nanos: u64) -> IcpIndexedTransaction {
 }
 
 fn history(synced: u64, pages: Vec<Vec<IcpIndexedTransaction>>) -> IndexLedgerHistory<MockPipelineAgent> {
+    #[derive(CandidType, Deserialize)]
+    struct Range {
+        start: u64,
+        length: u64,
+    }
+    #[derive(CandidType)]
+    struct Blocks {
+        chain_length: u64,
+        first_block_index: u64,
+    }
+    #[derive(CandidType)]
+    struct Status {
+        num_blocks_synced: u64,
+    }
+
     let mut agent = MockPipelineAgent::new();
     agent
-        .expect_call_update::<LedgerTip>()
+        .expect_call_update::<IcpLedgerTip>()
         .once()
-        .return_once(|_, method, _| {
-            assert_eq!(method, "icrc3_get_blocks");
-            Ok(LedgerTip {
-                log_length: 10u8.into(),
+        .return_once(|canister, method, args| {
+            assert_eq!(canister, &ledger());
+            assert_eq!(method, "query_blocks");
+            let range = Decode!(&args, Range).unwrap();
+            assert_eq!((range.start, range.length), (0, 0));
+            let bytes = Encode!(&Blocks {
+                chain_length: 10,
+                first_block_index: 0,
             })
+            .unwrap();
+            Ok(Decode!(&bytes, IcpLedgerTip).unwrap())
         });
     agent
-        .expect_call_update::<IndexStatus>()
+        .expect_call_update::<IcpIndexStatus>()
         .once()
-        .return_once(move |_, method, _| {
+        .return_once(move |canister, method, args| {
+            assert_eq!(canister.to_text(), ICP_INDEX);
             assert_eq!(method, "status");
-            Ok(IndexStatus {
-                num_blocks_synced: synced.into(),
+            assert_eq!(args, Encode!().unwrap());
+            let bytes = Encode!(&Status {
+                num_blocks_synced: synced
             })
+            .unwrap();
+            Ok(Decode!(&bytes, IcpIndexStatus).unwrap())
         });
     for transactions in pages {
         agent
