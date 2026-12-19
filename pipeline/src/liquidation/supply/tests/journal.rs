@@ -515,11 +515,26 @@ fn fresh_positions_reflect_external_deposits_and_withdrawals_while_a_claim_is_pe
     withdrawal.park("no reply");
     wal.save_supply_operation(&withdrawal).unwrap();
     assert_eq!(free(60), 30u8);
+    let stale = withdrawal.clone();
+    let later = ic_agent::RequestId::new(&[8; 32]);
+    wal.track_withdrawal(later, key.profile, key.pool, withdrawal.owner, 110)
+        .unwrap();
+    let attribution = || {
+        wal.withdrawal_attribution(&later, key, withdrawal.owner, 90, "later")
+            .unwrap()
+    };
+    assert_eq!(attribution(), WithdrawalAttribution::Uncertain);
     withdrawal.phase = SupplyPhase::Rejected {
         reason: "refused".into(),
     };
     wal.save_supply_operation(&withdrawal).unwrap();
     assert_eq!(free(60), 60u8);
+    assert_eq!(attribution(), WithdrawalAttribution::Unique);
+    assert!(wal.save_supply_operation(&stale).is_err());
+    assert!(
+        !wal.matches_withdrawal(&withdrawal.withdrawal_ingress.unwrap(), key, withdrawal.owner, 100)
+            .unwrap()
+    );
 }
 
 #[test]

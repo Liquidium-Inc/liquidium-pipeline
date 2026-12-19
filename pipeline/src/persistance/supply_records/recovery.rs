@@ -20,17 +20,34 @@ pub(in crate::persistance) fn record_holding(
     let Some(id) = after.withdrawal_ingress else {
         return Ok(());
     };
-    let Some(latest) = after.withdrawals.last() else {
-        return Ok(());
-    };
     let before = holding(prior).ok_or_else(|| anyhow::anyhow!("missing prior holding"))?;
-    if before.withdrawals.len() < after.withdrawals.len() {
-        anyhow::ensure!(
-            before.withdrawal_ingress == Some(id) && before.debit_pending(),
-            "changed withdrawal during acceptance"
-        );
+    if before.debit_pending() && !after.debit_pending() {
+        anyhow::ensure!(before.withdrawal_ingress == Some(id), "changed signed withdrawal");
+        if after.withdrawals == before.withdrawals {
+            return record_absence(conn, id);
+        }
+        let Some((latest, earlier)) = after.withdrawals.split_last() else {
+            anyhow::bail!("missing accepted withdrawal");
+        };
+        anyhow::ensure!(earlier == before.withdrawals, "changed earlier withdrawals");
         schedule(conn, id, latest)?;
+    } else {
+        anyhow::ensure!(
+            after.withdrawals == before.withdrawals,
+            "withdrawal has no pending request"
+        );
     }
+    Ok(())
+}
+
+/// Excludes a rejected or confirmed absent request from future outflow matches.
+pub(super) fn record_absence(conn: &mut SqliteConnection, id: ic_agent::RequestId) -> Result<()> {
+    let changed = diesel::sql_query(
+        "UPDATE withdrawal_attempts SET absent = 1 WHERE request_id = ? AND outflow_id IS NULL AND absent = 0",
+    )
+    .bind::<Text, _>(id.to_string())
+    .execute(conn)?;
+    anyhow::ensure!(changed == 1, "withdrawal is no longer pending");
     Ok(())
 }
 
@@ -68,7 +85,7 @@ fn schedule(conn: &mut SqliteConnection, id: ic_agent::RequestId, slice: &Accept
     let first = AcceptedWithdrawal::uses_subaccount(slice.ledger).then(|| slice.accepted_at.saturating_add(60));
     let changed = diesel::sql_query(
         "UPDATE withdrawal_attempts SET outflow_id = ?, accepted_at = ?, check_after = ?
-        WHERE request_id = ? AND pool = ? AND destination = ? AND outflow_id IS NULL",
+        WHERE request_id = ? AND pool = ? AND destination = ? AND outflow_id IS NULL AND absent = 0",
     )
     .bind::<Text, _>(&slice.outflow_id)
     .bind::<BigInt, _>(slice.accepted_at)

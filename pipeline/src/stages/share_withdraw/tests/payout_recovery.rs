@@ -129,3 +129,46 @@ async fn native_icp_needs_no_sweep_and_a_late_restart_skips_missed_checks() {
     assert!(fixture.wal.due_checks(i64::MAX).unwrap().is_empty());
     assert_eq!(alerts.0.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn a_refused_watcher_debit_cannot_claim_a_later_manual_outflow() {
+    use crate::liquidation::supply_reservations::SupplyPositionKey;
+    use crate::persistance::supply_records::WithdrawalAttribution;
+    let key = SupplyPositionKey {
+        profile: liquidator(),
+        pool: pool(),
+    };
+    let first = ic_agent::RequestId::new(&[1; 32]);
+    let second = ic_agent::RequestId::new(&[2; 32]);
+    let mut row = held_record("7", SEIZED, 1, false);
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    let holding = meta.share_holding.as_mut().unwrap();
+    holding.withdrawal_ingress = Some(first);
+    holding.open = Some(OpenWithdraw::Submitting {
+        amount: SEIZED.into(),
+        shares_before: SHARES.into(),
+        expiry_timestamp: Some(999),
+        at: 939,
+    });
+    encode_meta(&mut row, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![row.clone()]).await;
+    for id in [first, second] {
+        fixture
+            .wal
+            .track_withdrawal(id, key.profile, key.pool, liquidator(), 999)
+            .unwrap();
+    }
+    let attribution = || {
+        fixture
+            .wal
+            .withdrawal_attribution(&second, key, liquidator(), 980, "second")
+            .unwrap()
+    };
+    assert_eq!(attribution(), WithdrawalAttribution::Uncertain);
+    let mut refused = row.clone();
+    meta.share_holding.as_mut().unwrap().open = None;
+    encode_meta(&mut refused, &meta).unwrap();
+    fixture.wal.save_holding(&row, &refused, None).await.unwrap();
+    assert_eq!(attribution(), WithdrawalAttribution::Unique);
+    assert!(fixture.wal.due_checks(i64::MAX).unwrap().is_empty());
+}

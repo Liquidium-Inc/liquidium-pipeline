@@ -185,6 +185,7 @@ impl WithdrawalAttempt<'_> {
             if *target != pool
                 || details.outflow_type != OutflowType::Withdraw
                 || details.receiver != AccountType::Native(self.destination)
+                || receipt.is_some_and(|id| id != details.id)
             {
                 continue;
             }
@@ -197,7 +198,7 @@ impl WithdrawalAttempt<'_> {
                 WithdrawalAttribution::Unique => {}
             }
             let matches_request = match receipt {
-                Some(id) => details.id == id && details.amount != 0u8 && details.amount <= *self.amount,
+                Some(_) => details.amount != 0u8 && details.amount <= *self.amount,
                 None => details.amount == *self.amount,
             };
             if !matches_request || matched.is_some() {

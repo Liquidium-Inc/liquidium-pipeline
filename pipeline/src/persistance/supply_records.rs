@@ -49,6 +49,7 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
              CREATE TABLE IF NOT EXISTS withdrawal_attempts(
                 request_id TEXT PRIMARY KEY NOT NULL, profile TEXT NOT NULL, pool TEXT NOT NULL,
                 destination TEXT NOT NULL, expiry BIGINT NOT NULL,
+                absent INTEGER NOT NULL DEFAULT 0,
                 outflow_id TEXT, accepted_at BIGINT, check_after BIGINT, check_failed INTEGER NOT NULL DEFAULT 0
              );
              CREATE UNIQUE INDEX IF NOT EXISTS idx_withdrawal_outflow ON withdrawal_attempts(pool, outflow_id)
@@ -137,7 +138,7 @@ impl SqliteWalStore {
     ) -> Result<bool> {
         let row = diesel::sql_query(
             "SELECT COUNT(*) AS count FROM withdrawal_attempts
-            WHERE request_id = ? AND profile = ? AND pool = ? AND destination = ? AND expiry = ?",
+            WHERE request_id = ? AND profile = ? AND pool = ? AND destination = ? AND expiry = ? AND absent = 0",
         )
         .bind::<Text, _>(id.to_string())
         .bind::<Text, _>(key.profile.to_text())
@@ -167,7 +168,7 @@ impl SqliteWalStore {
         let at = i64::try_from(at)?;
         let attempts = diesel::sql_query(
             "SELECT request_id, outflow_id FROM withdrawal_attempts
-             WHERE profile = ? AND pool = ? AND destination = ? AND expiry BETWEEN ? AND ?",
+             WHERE absent = 0 AND profile = ? AND pool = ? AND destination = ? AND expiry BETWEEN ? AND ?",
         )
         .bind::<Text, _>(key.profile.to_text())
         .bind::<Text, _>(key.pool.to_text())
@@ -330,6 +331,17 @@ impl SqliteWalStore {
                     "cannot replace an accepted withdrawal"
                 );
                 return Ok(());
+            }
+            if saved.request.action == SupplyAction::Withdraw && matches!(saved.phase, SupplyPhase::Rejected { .. }) {
+                anyhow::ensure!(matches!(operation.phase, SupplyPhase::Rejected { .. }), "cannot reopen a rejected withdrawal");
+                return Ok(());
+            }
+            if matches!(saved.effective_phase(), SupplyPhase::Withdrawing { .. })
+                && matches!(operation.phase, SupplyPhase::Rejected { .. })
+                && let Some(id) = saved.withdrawal_ingress
+            {
+                anyhow::ensure!(operation.withdrawal_ingress == Some(id), "withdrawal request changed");
+                recovery::record_absence(conn, id)?;
             }
             if let SupplyPhase::Accepted { withdrawal } = &operation.phase {
                 recovery::record_manual(conn, &saved, operation, withdrawal)?;

@@ -413,7 +413,8 @@ async fn operator_landed_finishes_only_with_the_verified_capped_outflow() {
     };
     let mut events = quiet_history();
     events.push(outflow(1, 900, "801", 90));
-    events.push(outflow(2, 960, "capped", 90));
+    events.push(outflow(2, 920, "web-ui-withdrawal", 15));
+    events.push(outflow(3, 960, "capped", 90));
     let mut op = operation(SupplyPhase::Withdrawing {
         profile: key().profile,
         shares_before: None,
