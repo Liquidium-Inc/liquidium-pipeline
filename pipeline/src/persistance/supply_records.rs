@@ -20,6 +20,8 @@ use diesel::{
 
 #[path = "supply_records/payout.rs"]
 mod payout;
+#[path = "supply_records/recovery.rs"]
+pub(crate) mod recovery;
 pub(crate) use payout::SupplyPayoutConflict;
 
 const RECENT_HISTORY_LIMIT: i32 = 20;
@@ -51,8 +53,11 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
              ) WHERE {SETTLED_DEPOSIT};
              CREATE TABLE IF NOT EXISTS withdrawal_attempts(
                 request_id TEXT PRIMARY KEY NOT NULL, profile TEXT NOT NULL, pool TEXT NOT NULL,
-                destination TEXT NOT NULL, expiry BIGINT NOT NULL
+                destination TEXT NOT NULL, expiry BIGINT NOT NULL,
+                outflow_id TEXT, accepted_at BIGINT, check_after BIGINT, check_failed INTEGER NOT NULL DEFAULT 0
              );
+             CREATE INDEX IF NOT EXISTS idx_withdrawal_checks ON withdrawal_attempts(check_after)
+                WHERE check_after IS NOT NULL;
              CREATE TABLE IF NOT EXISTS payout_members (
                 network TEXT NOT NULL, ledger TEXT NOT NULL, block TEXT NOT NULL,
                 pool TEXT NOT NULL, outflow TEXT NOT NULL, input TEXT NOT NULL,
@@ -101,7 +106,7 @@ pub(super) fn record_attempt(
     destination: Principal,
     expiry: u64,
 ) -> Result<()> {
-    diesel::sql_query("INSERT INTO withdrawal_attempts VALUES (?,?,?,?,?)")
+    diesel::sql_query("INSERT INTO withdrawal_attempts(request_id,profile,pool,destination,expiry) VALUES (?,?,?,?,?)")
         .bind::<Text, _>(id.to_string())
         .bind::<Text, _>(profile.to_text())
         .bind::<Text, _>(pool.to_text())

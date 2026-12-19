@@ -68,6 +68,16 @@ pub struct SupplyOperations {
 }
 
 impl SupplyOperations {
+    pub(crate) async fn recover_payouts(&self, watchdog: &dyn crate::watchdog::Watchdog) -> anyhow::Result<()> {
+        crate::stages::share_withdraw_watcher::payout_recovery::tick(
+            self.wal.as_ref(),
+            self.ctx.agent.as_ref(),
+            watchdog,
+            crate::utils::now_ts(),
+        )
+        .await
+    }
+
     pub fn new(ctx: Arc<PipelineContext>, wal: Arc<SqliteWalStore>) -> Arc<Self> {
         let history = Arc::new(IndexLedgerHistory::new(ctx.agent.clone()));
         let positions = LendingSharePositions::new(

@@ -28,8 +28,10 @@ pub async fn list_supply_pools<A: PipelineAgent>(
         .await
 }
 
-/// Sweeps an already funded pool subaccount without sending another deposit.
-pub async fn check_deposit<A: PipelineAgent>(agent: &A, pool: Principal, subaccount: &[u8]) -> Result<(), String> {
+pub use check_subaccount as check_deposit;
+
+/// Asks the pool to process a subaccount without assuming a transfer occurred.
+pub async fn check_subaccount<A: PipelineAgent>(agent: &A, pool: Principal, subaccount: &[u8]) -> Result<(), String> {
     use liquidium_pipeline_core::types::protocol_types::LendingPoolError;
     agent
         .call_update::<Result<(), LendingPoolError>>(
@@ -38,7 +40,7 @@ pub async fn check_deposit<A: PipelineAgent>(agent: &A, pool: Principal, subacco
             Encode!(&subaccount).map_err(|e| e.to_string())?,
         )
         .await?
-        .map_err(|error| format!("pool credit check refused: {error:?}"))
+        .map_err(|error| format!("pool subaccount check refused: {error:?}"))
 }
 
 /// Returns the profile's deposit subaccount only when the pool supplies all 32 bytes.

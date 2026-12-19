@@ -271,6 +271,7 @@ impl WalStore for SqliteWalStore {
                 ))
                 .execute(conn)?;
             anyhow::ensure!(changed == 1, "holding changed during recovery");
+            crate::persistance::supply_records::recovery::record_holding(conn, prior, next)?;
             if let Some(attempt) = attempt {
                 crate::persistance::supply_records::record_attempt(
                     conn,

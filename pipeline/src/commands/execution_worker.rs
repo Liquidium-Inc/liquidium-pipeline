@@ -132,6 +132,13 @@ async fn run_execution_worker(
         }
     }
 
+    let payout_recovery = supply_operations.clone();
+    let alerts = slack_watchdog.clone().unwrap_or_else(crate::watchdog::noop_watchdog);
+    tokio::spawn(poll_stage("payout recovery", SUPPLY_OPERATIONS_TIMEOUT, move || {
+        let service = payout_recovery.clone();
+        let alerts = alerts.clone();
+        async move { service.recover_payouts(alerts.as_ref()).await }
+    }));
     let supply_recovery = supply_operations.clone();
     tokio::spawn(async move {
         let mut cursor = 0;

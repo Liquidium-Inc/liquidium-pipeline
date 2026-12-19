@@ -21,6 +21,8 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 mod notices;
 #[path = "payout_check.rs"]
 mod payout_check;
+#[path = "payout_recovery.rs"]
+pub(crate) mod payout_recovery;
 #[path = "row_updates.rs"]
 mod row_updates;
 #[path = "share_withdraw_utils.rs"]

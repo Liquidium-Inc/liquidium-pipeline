@@ -1,0 +1,103 @@
+//! Schedules pool checks on the signed requests independently of finalizer writes.
+use super::*;
+use crate::{
+    persistance::{AcceptedWithdrawal, LiqResultRecord},
+    wal::decode_receipt_wrapper,
+};
+
+pub(in crate::persistance) fn record_holding(
+    conn: &mut SqliteConnection,
+    prior: &LiqResultRecord,
+    next: &LiqResultRecord,
+) -> Result<()> {
+    let holding = |row| {
+        decode_receipt_wrapper(row)
+            .ok()
+            .flatten()
+            .and_then(|meta| meta.share_holding)
+    };
+    let Some(after) = holding(next) else { return Ok(()) };
+    let Some(id) = after.withdrawal_ingress else {
+        return Ok(());
+    };
+    let Some(latest) = after.withdrawals.last() else {
+        return Ok(());
+    };
+    let before = holding(prior).ok_or_else(|| anyhow::anyhow!("missing prior holding"))?;
+    if before.withdrawals.len() < after.withdrawals.len() {
+        anyhow::ensure!(
+            before.withdrawal_ingress == Some(id) && before.debit_pending(),
+            "changed withdrawal during acceptance"
+        );
+        schedule(conn, id, latest)?;
+    }
+    Ok(())
+}
+
+pub(super) fn schedule(conn: &mut SqliteConnection, id: ic_agent::RequestId, slice: &AcceptedWithdrawal) -> Result<()> {
+    let first = AcceptedWithdrawal::uses_subaccount(slice.ledger).then(|| slice.accepted_at.saturating_add(60));
+    let changed = diesel::sql_query(
+        "UPDATE withdrawal_attempts SET outflow_id = ?, accepted_at = ?, check_after = ?
+        WHERE request_id = ? AND pool = ? AND destination = ? AND outflow_id IS NULL",
+    )
+    .bind::<Text, _>(&slice.outflow_id)
+    .bind::<BigInt, _>(slice.accepted_at)
+    .bind::<Nullable<BigInt>, _>(first)
+    .bind::<Text, _>(id.to_string())
+    .bind::<Text, _>(slice.pool.to_text())
+    .bind::<Text, _>(slice.destination.to_text())
+    .execute(conn)?;
+    anyhow::ensure!(changed == 1, "accepted withdrawal differs from the signed attempt");
+    Ok(())
+}
+
+#[derive(QueryableByName)]
+pub(crate) struct DueCheck {
+    #[diesel(sql_type = Text)]
+    pub request_id: String,
+    #[diesel(sql_type = Text)]
+    pub outflow_id: String,
+    #[diesel(sql_type = Text)]
+    pub pool: String,
+    #[diesel(sql_type = Text)]
+    pub destination: String,
+    #[diesel(sql_type = BigInt)]
+    pub accepted_at: i64,
+    #[diesel(sql_type = BigInt)]
+    pub check_after: i64,
+}
+
+pub(crate) enum CheckResult {
+    Done,
+    Retry(i64),
+    Failed,
+}
+
+impl SqliteWalStore {
+    pub(crate) fn due_checks(&self, now: i64) -> Result<Vec<DueCheck>> {
+        Ok(diesel::sql_query(
+            "SELECT request_id, outflow_id, pool, destination, accepted_at, check_after
+            FROM withdrawal_attempts WHERE check_after <= ? ORDER BY check_after, request_id LIMIT 32",
+        )
+        .bind::<BigInt, _>(now)
+        .load(&mut self.get_conn()?)?)
+    }
+
+    pub(crate) fn finish_check(&self, check: &DueCheck, result: &CheckResult) -> Result<bool> {
+        self.ensure_writable()?;
+        let next = match result {
+            CheckResult::Retry(at) => Some(*at),
+            _ => None,
+        };
+        Ok(diesel::sql_query(
+            "UPDATE withdrawal_attempts SET check_after = ?, check_failed = ?
+            WHERE request_id = ? AND check_after = ?",
+        )
+        .bind::<Nullable<BigInt>, _>(next)
+        .bind::<Bool, _>(matches!(result, CheckResult::Failed))
+        .bind::<Text, _>(&check.request_id)
+        .bind::<BigInt, _>(check.check_after)
+        .execute(&mut self.get_conn()?)?
+            == 1)
+    }
+}
