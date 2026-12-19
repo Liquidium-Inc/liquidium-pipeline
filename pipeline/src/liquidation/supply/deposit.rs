@@ -434,7 +434,10 @@ impl SupplyOperations {
         subaccount: Vec<u8>,
     ) -> Result<(), String> {
         let pool = operation.request.pool;
-        if operation.deposit_sweep.is_none() && !matches!(operation.phase, SupplyPhase::NeedsReview { .. }) {
+        if operation.deposit_sweep.is_none()
+            && operation.sweep_scan.before.is_none()
+            && !matches!(operation.phase, SupplyPhase::NeedsReview { .. })
+        {
             // Retries the pool sweep without sending another funding transfer.
             let reply = check_deposit(self.ctx.agent.as_ref(), pool, &subaccount).await;
             operation.note = Some(match reply {

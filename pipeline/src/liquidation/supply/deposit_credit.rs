@@ -5,7 +5,7 @@ use candid::{
 };
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::{
-    backend::ledger_history_backend::{LedgerHistoryBackend, LedgerTransfer},
+    backend::ledger_history_backend::{AccountEntry, LedgerHistoryBackend},
     pipeline_agent::PipelineAgent,
 };
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
@@ -18,7 +18,6 @@ use crate::{
 
 const LEDGER_HISTORY_PAGE_SIZE: u64 = 100;
 const EVENT_PAGE_SIZE: u64 = 1_000;
-const EVENT_PAGES_PER_STEP: usize = 4;
 
 pub(super) struct LendingEvent {
     pub(super) id: u128,
@@ -162,23 +161,73 @@ fn decode_liquidation_scope(event: &IDLValue) -> Option<(u128, HoldingScope)> {
     Some((u128::try_from(&id.0).ok()?, scope))
 }
 
-/// Finds the first spend of the funded subaccount when it swept into the pool's treasury.
-pub(super) fn deposit_sweep(transfers: &[LedgerTransfer], account: Account, funding: u64) -> Option<u64> {
-    if !transfers
-        .iter()
-        .any(|entry| entry.index == funding && is_ledger_account(&entry.to, account))
-    {
-        return None;
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+pub(super) struct SweepScan {
+    pub(super) before: Option<u64>,
+    candidate: Option<u64>,
+}
+
+impl SupplyOperation {
+    /// Keeps the earliest debit seen while walking backwards to the original funding block.
+    pub(super) fn scan_deposit_page(
+        &mut self,
+        entries: &[AccountEntry],
+        account: Account,
+        funding: u64,
+    ) -> Result<(), String> {
+        let mut scan = self.sweep_scan;
+        // Requires the previous boundary again in case a replacement index is behind.
+        let entries = match (scan.before, entries.split_first()) {
+            (None, _) => entries,
+            (Some(before), Some((first, rest))) if first.index == before => rest,
+            _ => return Err("missing deposit history boundary".into()),
+        };
+        for entry in entries {
+            if scan.before.is_some_and(|before| entry.index >= before) {
+                return Err("deposit history did not move backwards".into());
+            }
+            let transfer = entry.transfer.as_ref().map(|(transfer, _)| transfer);
+            if entry.index <= funding {
+                if entry.index == funding && transfer.is_some_and(|tx| is_ledger_account(&tx.to, account)) {
+                    self.deposit_sweep = scan.candidate;
+                }
+                self.sweep_scan = SweepScan::default();
+                return Ok(());
+            }
+            scan.before = Some(entry.index);
+            if let Some(tx) = transfer {
+                if is_ledger_account(&tx.from, account) {
+                    scan.candidate = is_default_account(&tx.to, account.owner).then_some(entry.index);
+                }
+            } else if entry.debit_only() || entry.other.is_none() {
+                scan.candidate = None;
+            }
+        }
+        self.sweep_scan = if entries.is_empty() { SweepScan::default() } else { scan };
+        Ok(())
     }
-    let first_spend = transfers
-        .iter()
-        .filter(|entry| entry.index > funding && is_ledger_account(&entry.from, account))
-        .min_by_key(|entry| entry.index)?;
-    is_default_account(&first_spend.to, account.owner).then_some(first_spend.index)
+
+    /// Advances the cursor only through a replicated event page.
+    pub(super) fn match_credit(
+        &mut self,
+        events: &[LendingEvent],
+        profile: Principal,
+        sweep: u64,
+    ) -> Result<Option<(DepositOutcome, u128)>, String> {
+        let sweep = sweep.to_string();
+        for event in events {
+            if let Some(outcome) = event.deposit_outcome(self.request.pool, profile, &sweep) {
+                return Ok(Some((outcome, event.id)));
+            }
+            self.credit_event_cursor = Some(event.id.checked_add(1).ok_or("Lending event id overflow")?);
+        }
+        Ok(None)
+    }
 }
 
 impl SupplyOperations {
-    pub(super) async fn lending_event_page(
+    /// Uses a query only to estimate where to begin looking for evidence.
+    pub(super) async fn event_hints(
         &self,
         lending: Principal,
         start: u128,
@@ -189,19 +238,40 @@ impl SupplyOperations {
         decode_event_page(&bytes)
     }
 
+    pub(super) async fn lending_event_page(
+        &self,
+        lending: Principal,
+        start: u128,
+        limit: u64,
+    ) -> Result<Vec<LendingEvent>, String> {
+        let arg = Encode!(&candid::Nat::from(start), &limit).map_err(|error| error.to_string())?;
+        let bytes = self.ctx.agent.call_update_raw(&lending, "list_events", arg).await?;
+        decode_event_page(&bytes)
+    }
+
     /// Finds the first event near the operation's start in the sparse, ordered Lending log.
-    async fn first_credit_event(&self, operation: &SupplyOperation) -> Result<u128, String> {
-        let earliest = operation.created_at.saturating_sub(super::OPERATION_REVIEW_SECS).max(0) as u64;
-        let before = |start| async move {
-            let page = self.lending_event_page(operation.lending_canister, start, 1).await?;
-            Ok::<_, String>(page.first().and_then(|event| {
-                event
-                    .timestamp
-                    .filter(|timestamp| *timestamp < earliest)
-                    .map(|_| event.id)
-            }))
+    pub(super) async fn first_verified_event(&self, lending: Principal, earliest: u64) -> Result<u128, String> {
+        let start = first_event_at_or_after(|offset| async move {
+            let page = self.event_hints(lending, offset, 1).await?;
+            Ok(page
+                .first()
+                .and_then(|event| event.timestamp.filter(|at| *at < earliest).map(|_| event.id)))
+        })
+        .await?;
+        let Some(previous) = start.checked_sub(1) else {
+            return Ok(0);
         };
-        first_event_at_or_after(before).await
+        let page = self.lending_event_page(lending, previous, 1).await?;
+        Ok(
+            if page
+                .first()
+                .is_some_and(|event| event.id == previous && event.timestamp.is_some_and(|at| at < earliest))
+            {
+                start
+            } else {
+                0
+            },
+        )
     }
 
     /// Matches the funded subaccount's sweep to Lending's confirmation or rejection.
@@ -216,42 +286,34 @@ impl SupplyOperations {
             return Err("missing supply deposit ledger".into());
         };
         let pool = operation.request.pool;
-        if operation.deposit_sweep.is_none() {
+        let Some(sweep) = operation.deposit_sweep else {
             let funding = super::ledger_block(funding_receipt).map_err(|error| error.to_string())?;
             let account = Account {
                 owner: pool,
                 subaccount: Some(subaccount.try_into().map_err(|_| "invalid deposit subaccount")?),
             };
-            let transfers = self
+            let page = self
                 .history
-                .recent_transfers(*ledger, account, LEDGER_HISTORY_PAGE_SIZE)
+                .replicated_page(
+                    *ledger,
+                    account,
+                    operation.sweep_scan.before.map(|id| id.saturating_add(1)),
+                    LEDGER_HISTORY_PAGE_SIZE,
+                )
                 .await?;
-            operation.deposit_sweep = deposit_sweep(&transfers, account, funding);
-        }
-        let Some(sweep) = operation.deposit_sweep else {
+            operation.scan_deposit_page(&page, account, funding)?;
             return Ok(None);
         };
-        let sweep = sweep.to_string();
-        let Some(mut cursor) = operation.credit_event_cursor else {
-            operation.credit_event_cursor = Some(self.first_credit_event(operation).await?);
+        let Some(cursor) = operation.credit_event_cursor else {
+            let earliest = operation.created_at.saturating_sub(super::OPERATION_REVIEW_SECS).max(0) as u64;
+            operation.credit_event_cursor =
+                Some(self.first_verified_event(operation.lending_canister, earliest).await?);
             return Ok(None);
         };
-        for _ in 0..EVENT_PAGES_PER_STEP {
-            let events = self
-                .lending_event_page(operation.lending_canister, cursor, EVENT_PAGE_SIZE)
-                .await?;
-            for event in &events {
-                if let Some(outcome) = event.deposit_outcome(pool, profile, &sweep) {
-                    return Ok(Some((outcome, event.id)));
-                }
-                cursor = event.id.checked_add(1).ok_or("Lending event id overflow")?;
-            }
-            operation.credit_event_cursor = Some(cursor);
-            if events.is_empty() {
-                break;
-            }
-        }
-        Ok(None)
+        let events = self
+            .lending_event_page(operation.lending_canister, cursor, EVENT_PAGE_SIZE)
+            .await?;
+        operation.match_credit(&events, profile, sweep)
     }
 }
 

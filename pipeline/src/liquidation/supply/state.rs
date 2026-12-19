@@ -187,10 +187,12 @@ pub struct SupplyOperation {
     /// Restores existing deposits as replays because their first send may have run.
     #[serde(default)]
     pub(super) funding_attempt: LedgerTransferAttempt,
-    #[serde(default)]
+    #[serde(default, rename = "verified_credit_event_cursor")]
     pub(super) credit_event_cursor: Option<u128>,
-    #[serde(default)]
+    #[serde(default, rename = "verified_deposit_sweep")]
     pub(super) deposit_sweep: Option<u64>,
+    #[serde(default)]
+    pub(super) sweep_scan: super::deposit_credit::SweepScan,
 }
 
 impl SupplyOperation {
@@ -213,6 +215,7 @@ impl SupplyOperation {
             wallet_funds: None,
             credit_event_cursor: None,
             deposit_sweep: None,
+            sweep_scan: Default::default(),
             funding_attempt: LedgerTransferAttempt::First,
         }
     }

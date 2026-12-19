@@ -17,15 +17,7 @@ impl SupplyOperations {
     ) -> Result<(), String> {
         let lending = self.ctx.config.lending_canister;
         let Some(cursor) = holding.share_event_cursor else {
-            holding.share_event_cursor = Some(
-                first_event_at_or_after(|start| async move {
-                    let page = self.lending_event_page(lending, start, 1).await?;
-                    Ok(page
-                        .first()
-                        .and_then(|event| event.timestamp.filter(|at| *at < timestamp).map(|_| event.id)))
-                })
-                .await?,
-            );
+            holding.share_event_cursor = Some(self.first_verified_event(lending, timestamp).await?);
             return Ok(());
         };
         let page = self.lending_event_page(lending, cursor, EVENT_PAGE_SIZE).await?;
@@ -68,7 +60,7 @@ impl SupplyOperations {
             return Err("Lending returned a different liquidation ID".into());
         }
         let mut cursor = first_event_at_or_after(|start| async move {
-            let page = self.lending_event_page(lending, start, 1).await?;
+            let page = self.event_hints(lending, start, 1).await?;
             Ok(page.first().and_then(|event| {
                 event
                     .timestamp
@@ -78,12 +70,17 @@ impl SupplyOperations {
         })
         .await?;
         for _ in 0..EVENT_PAGES_PER_LOOKUP {
-            let page = self.lending_event_page(lending, cursor, EVENT_PAGE_SIZE).await?;
+            let page = self.event_hints(lending, cursor, EVENT_PAGE_SIZE).await?;
             for event in &page {
-                if let Some((event_id, scope)) = event.liquidation_scope
+                if let Some((event_id, _)) = event.liquidation_scope
                     && event_id == id
                 {
-                    return Ok(Some(scope));
+                    let verified = self.lending_event_page(lending, event.id, 1).await?;
+                    return Ok(verified
+                        .first()
+                        .and_then(|record| record.liquidation_scope)
+                        .filter(|(verified_id, _)| *verified_id == id)
+                        .map(|(_, scope)| scope));
                 }
             }
             let Some(last) = page.last() else { break };
