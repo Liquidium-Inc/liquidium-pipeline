@@ -1,0 +1,194 @@
+//! Advances saved manual supply operations from the execution worker.
+use super::{share_position_adapter::LendingSharePositions, supply_lock};
+use crate::{
+    context::PipelineContext,
+    persistance::{sqlite::SqliteWalStore, supply_records::SupplyPayoutConflict},
+};
+use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[path = "supply/commands.rs"]
+mod commands;
+#[path = "supply/deposit.rs"]
+mod deposit;
+#[path = "supply/deposit_credit.rs"]
+mod deposit_credit;
+#[path = "supply/holding_recovery.rs"]
+mod holding_recovery;
+#[path = "supply/prepare.rs"]
+mod prepare;
+#[path = "supply/state.rs"]
+mod state;
+#[path = "supply/withdraw.rs"]
+mod withdraw;
+
+pub use state::{SupplyAction, SupplyCommand, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet};
+
+const OPERATION_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+const TICK_BUDGET: Duration = Duration::from_secs(60);
+const OPERATION_REVIEW_SECS: i64 = 3_600;
+const CLOCK_MARGIN_SECS: i64 = 120;
+const LEDGER_WINDOW_SECS: i64 = 86_400;
+
+fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {
+    receipt
+        .trim()
+        .replace('_', "")
+        .parse()
+        .map_err(|_| SupplyError::Invalid("expected a ledger block index".into()))
+}
+
+pub struct SupplyOperations {
+    ctx: Arc<PipelineContext>,
+    wal: Arc<SqliteWalStore>,
+    positions: LendingSharePositions<ic_agent::Agent>,
+    history: Arc<IndexLedgerHistory<ic_agent::Agent>>,
+}
+
+impl SupplyOperations {
+    pub fn new(ctx: Arc<PipelineContext>, wal: Arc<SqliteWalStore>) -> Arc<Self> {
+        let history = Arc::new(IndexLedgerHistory::new(ctx.agent.clone()));
+        let positions = LendingSharePositions::new(
+            ctx.agent.clone(),
+            history.clone(),
+            ctx.config.lending_canister,
+            ctx.config.liquidator_principal,
+        );
+        Arc::new(Self {
+            ctx,
+            wal,
+            positions,
+            history,
+        })
+    }
+
+    pub(crate) fn history(&self, tracked_ids: &[String]) -> Result<Vec<SupplyOperation>, SupplyError> {
+        self.wal
+            .supply_history(tracked_ids)
+            .map_err(|error| SupplyError::Storage(error.to_string()))
+    }
+
+    /// Runs a command under the standalone database lease and steps a recheck once.
+    pub async fn command_locally(&self, command: SupplyCommand) -> Result<SupplyOperation, SupplyError> {
+        let recheck = matches!(command, SupplyCommand::Recheck { .. });
+        let operation = self.command(command).await?;
+        if recheck && operation.can_advance() {
+            let id = operation.request.id.clone();
+            self.step(operation, OPERATION_STEP_TIMEOUT)
+                .await
+                .map_err(|error| SupplyError::Storage(error.to_string()))?;
+            return self.command(SupplyCommand::Status { id }).await;
+        }
+        Ok(operation)
+    }
+
+    /// Advances pending operations within one execution-worker cycle.
+    pub async fn tick(&self) -> anyhow::Result<()> {
+        let started = Instant::now();
+        for saved in self.wal.active_supply_operations()? {
+            if !saved.can_advance() {
+                continue;
+            }
+            // Includes time spent waiting for the pool lock in this cycle's budget.
+            let remaining = TICK_BUDGET.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            self.step(saved, remaining.min(OPERATION_STEP_TIMEOUT)).await?;
+        }
+        Ok(())
+    }
+
+    /// Advances and saves one operation while holding its pool lock.
+    async fn step(&self, saved: SupplyOperation, budget: Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let Ok(_guard) = tokio::time::timeout_at(deadline, supply_lock::acquire(saved.request.pool)).await else {
+            tracing::warn!(operation_id = %saved.request.id, "Timed out waiting for manual supply pool lock");
+            return Ok(());
+        };
+        // Reloads under the lock before choosing a phase or moving funds.
+        let Some(mut operation) = self.wal.supply_operation(&saved.request.id)? else {
+            return Ok(());
+        };
+        if !operation.can_advance() {
+            return Ok(());
+        }
+        if tokio::time::timeout_at(deadline, self.advance_operation(&mut operation))
+            .await
+            .is_err()
+        {
+            tracing::warn!(operation_id = %saved.request.id, "Manual supply step timed out");
+            operation = reload_timed_out_operation(&self.wal, &saved.request.id)?;
+        }
+        if let Err(error) = self.wal.save_supply_operation(&operation) {
+            let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() else {
+                return Err(error);
+            };
+            let mut pending = self
+                .wal
+                .supply_operation(&saved.request.id)?
+                .ok_or_else(|| anyhow::anyhow!("supply operation is missing from the journal"))?;
+            pending.park(conflict.to_string());
+            self.wal.save_supply_operation(&pending)?;
+            operation = pending;
+        }
+        if operation.status() != saved.status() {
+            tracing::info!(
+                operation_id = %operation.request.id,
+                pool = %operation.request.pool,
+                status = operation.status(),
+                "Manual supply operation changed status"
+            );
+        }
+        Ok(())
+    }
+
+    /// Stops on configuration changes and parks unresolved failures after the review deadline.
+    async fn advance_operation(&self, operation: &mut SupplyOperation) {
+        if operation.owner != self.ctx.config.liquidator_principal
+            || operation.lending_canister != self.ctx.config.lending_canister
+            || operation.ic_url != self.ctx.config.ic_url
+        {
+            operation.park("identity or network changed; restore the original configuration before rechecking");
+            return;
+        }
+        let Err(error) = self.advance_phase(operation).await else {
+            return;
+        };
+        operation.note = Some(error);
+        if operation.review_due() && !matches!(operation.phase, SupplyPhase::NeedsReview { .. }) {
+            operation.park("operation remains unresolved after one hour; inspect its receipts and recheck");
+        }
+    }
+
+    /// Runs only the handler for the operation's saved phase.
+    async fn advance_phase(&self, operation: &mut SupplyOperation) -> Result<(), String> {
+        match operation.phase {
+            SupplyPhase::Queued => self.prepare(operation).await,
+            SupplyPhase::Funding { .. } | SupplyPhase::Crediting { .. } => self.step_deposit(operation).await,
+            SupplyPhase::Withdrawing { .. } | SupplyPhase::AwaitingPayout { .. } => {
+                self.step_withdrawal(operation).await
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Reloads the durable phase after a timed-out call may have moved funds.
+fn reload_timed_out_operation(wal: &SqliteWalStore, id: &str) -> anyhow::Result<SupplyOperation> {
+    let mut operation = wal
+        .supply_operation(id)?
+        .ok_or_else(|| anyhow::anyhow!("supply operation is missing from the journal"))?;
+    operation.note = Some("operation step timed out".into());
+    if operation.review_due() {
+        operation.park("operation timed out after the review deadline; inspect its receipts");
+    }
+    Ok(operation)
+}
+
+#[cfg(test)]
+#[path = "supply/tests/mod.rs"]
+mod tests;

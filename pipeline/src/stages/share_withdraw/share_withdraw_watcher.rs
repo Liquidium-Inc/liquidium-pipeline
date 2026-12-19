@@ -38,8 +38,6 @@ const PARKED_ROWS_PER_TICK: usize = 2_000;
 const TICK_BUDGET: Duration = Duration::from_secs(60);
 /// The step sends no withdraw below this many ledger fees. The pool cannot pay an amount that is not more than its fee.
 const MIN_WITHDRAW_FEES: u32 = 10;
-/// The pool takes at most this many ledger fees out of a payout (two transfers, and one spare).
-const MAX_PAYOUT_FEES: u32 = 3;
 /// The wait before the next try, for example after the pool had no liquidity.
 const RETRY_SECS: i64 = 60;
 /// The wait after the canister refused a withdraw for a reason that can pass, for example a frozen pool.
@@ -48,9 +46,6 @@ const REFUSED_RETRY_SECS: i64 = 300;
 const PAYOUT_PARK_SECS: i64 = 3_600;
 /// The bot clock and the canister clock can differ by this much.
 const CLOCK_MARGIN_SECS: i64 = 120;
-/// The last row takes the whole position only when the position is at most this much above the row amount.
-/// A larger surplus is not interest, because it belongs to other rows, for example parked rows.
-const MAX_INTEREST_BPS: u32 = 500;
 /// The pause between two logs of the held totals.
 const TOTALS_LOG_SECS: i64 = 60;
 
@@ -75,10 +70,6 @@ struct HeldRow {
 
 /// The pools of one tick: the rows with shares left in each pool, and the pools with an open withdraw.
 struct PoolSlots {
-    /// Held rows and parked rows both count, because a parked row still owns its shares.
-    rows_by_pool: HashMap<Principal, usize>,
-    /// A full page of held or parked rows can hide more rows of a pool. Then no row counts as the last one.
-    page_is_full: bool,
     /// Each pool has at most one open withdraw, because a two-step payout has no id to tell two payouts apart.
     busy: HashSet<Principal>,
 }
@@ -86,15 +77,6 @@ struct PoolSlots {
 /// The share state of the rows that wait for an operator.
 struct ParkedHoldings {
     holdings: Vec<ShareHolding>,
-    /// True when the page is full, so more parked rows can exist.
-    page_is_full: bool,
-}
-
-impl PoolSlots {
-    /// True when the pages show every row, and no other held or parked row of `pool` has shares left.
-    fn only_row(&self, pool: Principal) -> bool {
-        !self.page_is_full && self.rows_by_pool.get(&pool).copied().unwrap_or(0) <= 1
-    }
 }
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
@@ -161,15 +143,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
 
     /// Returns the pool slots of this tick, from the held rows and the parked rows.
     async fn pool_slots(&self, held: &[HeldRow]) -> Result<PoolSlots, String> {
-        let mut rows_by_pool: HashMap<Principal, usize> = HashMap::new();
-        for entry in held.iter().filter(|entry| entry.holding.remaining() != 0u8) {
-            *rows_by_pool.entry(entry.holding.pool).or_insert(0) += 1;
-        }
         let parked = self.parked_holdings().await?;
-        // A parked row with shares left is not the interest of another row, so it counts as a row of its pool.
-        for holding in parked.holdings.iter().filter(|holding| holding.remaining() != 0u8) {
-            *rows_by_pool.entry(holding.pool).or_insert(0) += 1;
-        }
         // A parked row with an open withdraw keeps its pool busy, because its payout can still arrive.
         let mut busy: HashSet<Principal> = parked
             .holdings
@@ -183,8 +157,6 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 .map(|entry| entry.holding.pool),
         );
         Ok(PoolSlots {
-            rows_by_pool,
-            page_is_full: held.len() >= HELD_ROWS_PER_TICK || parked.page_is_full,
             busy,
         })
     }
@@ -193,6 +165,10 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// A row without an open withdraw starts one only when no other row of its pool has one.
     async fn step(&self, entry: &mut HeldRow, pools: &mut PoolSlots) -> Result<(), String> {
         let pool = entry.holding.pool;
+        let _supply_guard = crate::liquidation::supply_lock::acquire(pool).await;
+        if self.wal.manual_supply_busy(pool).await.map_err(|e| e.to_string())? {
+            return Ok(());
+        }
         match entry.holding.open.clone() {
             Some(OpenWithdraw::Accepted {
                 outflow_id,
@@ -211,7 +187,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             }
             None if pools.busy.contains(&pool) => Ok(()),
             None => {
-                let started = self.start_withdraw(entry, pools.only_row(pool)).await;
+                let started = self.start_withdraw(entry).await;
                 // Only a row whose withdraw started takes the pool.
                 // A row that waits leaves the pool to the next row.
                 if entry.holding.open.is_some() {
@@ -238,7 +214,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             .filter_map(|row| decode_receipt_wrapper(row).ok().flatten())
             .filter_map(|wrapper| wrapper.share_holding)
             .collect();
-        Ok(ParkedHoldings { holdings, page_is_full })
+        Ok(ParkedHoldings { holdings })
     }
 }
 

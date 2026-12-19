@@ -334,3 +334,65 @@ async fn canister_rejection_marks_a_definite_failure_without_handoff() {
         .expect("definite rejection remains observable");
     assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
 }
+
+#[tokio::test]
+async fn a_parked_manual_withdrawal_does_not_stop_a_share_payout() {
+    use crate::liquidation::supply_service::{SupplyAction, SupplyPhase, SupplyRequest};
+    use crate::persistance::sqlite::SqliteWalStore;
+
+    let mut request = icp_request();
+    let profile = p("2vxsx-fae");
+    let pool = request.liquidation.collateral_pool_id;
+    request.liquidation.collateral_share_receiver = Some(profile);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let store = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+    let mut withdrawal = store
+        .insert_supply_operation(
+            SupplyRequest {
+                id: uuid::Uuid::new_v4().to_string(),
+                pool,
+                action: SupplyAction::Withdraw,
+                amount: "100".into(),
+            },
+            profile,
+            lending_canister(),
+            "http://localhost:8000".into(),
+        )
+        .unwrap();
+    withdrawal.phase = SupplyPhase::NeedsReview {
+        reason: "withdrawal outcome unknown".into(),
+        previous: Box::new(SupplyPhase::Withdrawing {
+            profile,
+            amount: Nat::from(100u64),
+            expiry: 1,
+            after_index: 42,
+        }),
+    };
+    store.save_supply_operation(&withdrawal).unwrap();
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_update::<Result<LiquidationResult, ProtocolError>>()
+        .times(1)
+        .returning(move |_, _, _| {
+            let mut result = make_liquidation_result(123);
+            result.collateral_share_receiver = Some(profile);
+            result.amounts.collateral_received_as_shares_native = Some(Nat::from(100u64));
+            Ok(Ok(result))
+        });
+    let executor = BasicExecutor::new(
+        Arc::new(agent),
+        Account {
+            owner: profile,
+            subaccount: None,
+        },
+        lending_canister(),
+        store.clone(),
+        Arc::new(ApprovalState::new()),
+    );
+    let receipts = executor.process(&vec![request]).await.unwrap();
+    assert!(matches!(receipts[0].status, ExecutionStatus::Success));
+    assert!(matches!(
+        store.supply_operation(&withdrawal.request.id).unwrap().unwrap().phase,
+        SupplyPhase::NeedsReview { .. }
+    ));
+}

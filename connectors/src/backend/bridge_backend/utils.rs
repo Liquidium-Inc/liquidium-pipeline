@@ -55,9 +55,19 @@ pub async fn account_transactions<A: PipelineAgent + ?Sized>(
     account: &Account,
     max_results: u64,
 ) -> Result<Vec<(u64, Transaction)>, String> {
+    account_transactions_page(agent, index, account, None, max_results).await
+}
+
+pub(crate) async fn account_transactions_page<A: PipelineAgent + ?Sized>(
+    agent: &A,
+    index: Principal,
+    account: &Account,
+    before: Option<u64>,
+    max_results: u64,
+) -> Result<Vec<(u64, Transaction)>, String> {
     let request = AccountTransactionsArgs {
         account: *account,
-        start: None,
+        start: before.map(Nat::from),
         max_results: Nat::from(max_results),
     };
     let arg = Encode!(&request).map_err(|error| error.to_string())?;

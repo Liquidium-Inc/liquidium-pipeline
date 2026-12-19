@@ -11,6 +11,7 @@ use std::{
 use tracing::instrument;
 use tracing::{info, warn};
 
+use crate::liquidation::supply_service::SupplyOperations;
 use crate::{
     commands::execution_worker::spawn_execution_worker,
     commands::liquidation_loop_helpers::{
@@ -216,6 +217,7 @@ async fn init(
         Arc<FinalizeStage<MultiVenueFinalizer, SqliteWalStore, SimpleProfitCalculator, Agent>>,
         Arc<SqliteWalStore>,
         Arc<dyn crate::operator::OperatorConsole>,
+        Arc<SupplyOperations>,
     ),
     String,
 > {
@@ -326,11 +328,12 @@ async fn init(
         .with_recovery_sweep(ctx.trader_transfers.actions(), config.get_recovery_account()),
     );
 
+    let supply_operations = SupplyOperations::new(ctx.clone(), db.clone());
     // Operator actions on parked rows reach the WAL through the control socket.
     let operator: Arc<dyn crate::operator::OperatorConsole> = Arc::new(OperatorDesk::new(
         db.clone() as Arc<dyn WalStore>,
         multi_venue_finalizer.clone(),
-    ));
+    ).with_supply(supply_operations.clone()));
 
     // Profit calculator for expected/realized PnL
     let profit_calc = Arc::new(SimpleProfitCalculator); //todo implement real profit calculator
@@ -404,7 +407,7 @@ async fn init(
         path: config.export_path.clone(),
     });
 
-    Ok((finder, strategy, executor, exporter, finalizer, db, operator))
+    Ok((finder, strategy, executor, exporter, finalizer, db, operator, supply_operations))
 }
 
 fn bridge_low_balance_service(ctx: &PipelineContext) -> Arc<BalanceService> {
@@ -518,13 +521,14 @@ pub async fn run_liquidation_loop(sock_path: PathBuf) -> ExitCode {
     );
 
     // Initialize components using shared pipeline context
-    let (finder, strategy, executor, exporter, finalizer, wal, operator) = match init(ctx.clone()).await {
+    let stages = match init(ctx.clone()).await {
         Ok(stages) => stages,
         Err(err) => {
             tracing::error!("Failed to initialize pipeline stages: {}", err);
             return ExitCode::FAILURE;
         }
     };
+    let (finder, strategy, executor, exporter, finalizer, wal, operator, supply_operations) = stages;
 
     let settlement = Arc::new(SettlementWatcher::new(
         wal.clone(),
@@ -648,6 +652,7 @@ pub async fn run_liquidation_loop(sock_path: PathBuf) -> ExitCode {
         wal,
         settlement,
         share_withdrawals,
+        supply_operations,
         intent_recovery,
         exporter,
         config.enabled_swap_venues.clone(),

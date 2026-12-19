@@ -120,29 +120,68 @@ fn cycle<T: Copy + PartialEq>(options: &[T], current: T, step: isize) -> T {
     options[(index as isize + step).rem_euclid(options.len() as isize) as usize]
 }
 
-fn destination_options(app: &App) -> &'static [WithdrawDestination] {
+fn pool_options(app: &App) -> Vec<candid::Principal> {
+    let Some(asset) = app.withdraw_assets.get(app.withdraw.asset_idx) else {
+        return Vec::new();
+    };
+    app.supplies
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .positions
+                .iter()
+                .filter(|position| position.asset == *asset && !position.pool.frozen)
+                .map(|position| position.pool.principal)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn source_options(app: &App) -> Vec<WithdrawSource> {
+    let mut options = WITHDRAW_SOURCES.to_vec();
+    options.extend(pool_options(app).into_iter().map(WithdrawSource::Supplied));
+    options
+}
+
+pub(super) fn destination_options(app: &App) -> Vec<WithdrawDestination> {
+    if matches!(app.withdraw.source, WithdrawSource::Supplied(_)) {
+        return vec![WithdrawDestination::Main];
+    }
     let icp = app
         .withdraw_assets
         .get(app.withdraw.asset_idx)
         .is_none_or(|asset| asset.chain.eq_ignore_ascii_case("icp"));
-    if icp { &ICP_DESTINATIONS } else { &OTHER_DESTINATIONS }
+    let mut options = if icp {
+        ICP_DESTINATIONS.to_vec()
+    } else {
+        OTHER_DESTINATIONS.to_vec()
+    };
+    options.extend(pool_options(app).into_iter().map(WithdrawDestination::Supplied));
+    options
 }
 
-/// Moves the value of the selected withdraw field one option left or right.
-fn step_withdraw_choice(app: &mut App, step: isize) {
+/// Cycles wallet and supplied-pool choices while keeping pool withdrawals fixed to Main.
+pub(super) fn step_withdraw_choice(app: &mut App, step: isize) {
+    if app.withdraw.in_flight {
+        return;
+    }
     match app.withdraw.field {
-        WithdrawField::Source => app.withdraw.source = cycle(&WITHDRAW_SOURCES, app.withdraw.source, step),
+        WithdrawField::Source => app.withdraw.source = cycle(&source_options(app), app.withdraw.source, step),
         WithdrawField::Destination => {
-            app.withdraw.destination = cycle(destination_options(app), app.withdraw.destination, step);
+            app.withdraw.destination = cycle(&destination_options(app), app.withdraw.destination, step)
         }
         WithdrawField::Asset if !app.withdraw_assets.is_empty() => {
             let count = app.withdraw_assets.len() as isize;
             app.withdraw.asset_idx = (app.withdraw.asset_idx as isize + step).rem_euclid(count) as usize;
-            if !destination_options(app).contains(&app.withdraw.destination) {
-                app.withdraw.destination = WithdrawDestination::Main;
-            }
+            app.address_scroll.set(0);
         }
         _ => {}
+    }
+    if !source_options(app).contains(&app.withdraw.source) {
+        app.withdraw.source = WithdrawSource::Main;
+    }
+    if !destination_options(app).contains(&app.withdraw.destination) {
+        app.withdraw.destination = WithdrawDestination::Main;
     }
 }
 
@@ -288,6 +327,7 @@ pub(super) async fn handle_key(
             }
             if matches!(app.tab, Tab::Balances) && !matches!(app.balances_panel, BalancesPanel::None) {
                 app.balances_panel = BalancesPanel::None;
+                app.address_scroll.set(0);
                 return Ok(false);
             }
             return Ok(false);
@@ -347,6 +387,12 @@ pub(super) async fn handle_key(
             if matches!(app.tab, Tab::Logs) && matches!(app.ui_focus, UiFocus::Logs) && app.logs_scroll_active =>
         {
             scroll_logs_down(app, 1);
+        }
+        (KeyCode::PageUp, KeyModifiers::NONE) if matches!(app.tab, Tab::Balances) => {
+            app.address_scroll.set(app.address_scroll.get().saturating_sub(1));
+        }
+        (KeyCode::PageDown, KeyModifiers::NONE) if matches!(app.tab, Tab::Balances) => {
+            app.address_scroll.set(app.address_scroll.get().saturating_add(1));
         }
         (KeyCode::PageUp, KeyModifiers::NONE)
             if matches!(app.tab, Tab::Logs) && matches!(app.ui_focus, UiFocus::Logs) && app.logs_scroll_active =>
@@ -627,6 +673,7 @@ pub(super) async fn handle_key(
             }
         }
         (KeyCode::Char('b'), KeyModifiers::NONE) => {
+            super::snapshots::refresh_supplies(app, ctx.clone(), ui_tx);
             let ui_tx = ui_tx.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
@@ -670,7 +717,7 @@ pub(super) async fn handle_key(
         (KeyCode::Char('w'), KeyModifiers::NONE) => {
             reset_log_focus(app);
             app.tab = Tab::Balances;
-            open_withdraw_panel(app, ui_tx);
+            open_withdraw_panel(app);
         }
         (KeyCode::Char('d'), KeyModifiers::NONE)
             if matches!(app.tab, Tab::Balances) && matches!(app.balances_panel, BalancesPanel::Withdraw) =>
@@ -688,12 +735,14 @@ pub(super) async fn handle_key(
             let max = app.balances.as_ref().map(|b| b.rows.len()).unwrap_or(0);
             if max > 0 {
                 app.balances_selected = (app.balances_selected + 1).min(max - 1);
+                app.address_scroll.set(0);
             }
         }
         (KeyCode::Up, KeyModifiers::NONE)
             if matches!(app.tab, Tab::Balances) && matches!(app.balances_panel, BalancesPanel::None) =>
         {
             app.balances_selected = app.balances_selected.saturating_sub(1);
+            app.address_scroll.set(0);
         }
         (KeyCode::Down, KeyModifiers::NONE)
             if matches!(app.tab, Tab::Executions) && matches!(app.ui_focus, UiFocus::ExecutionsTable) =>

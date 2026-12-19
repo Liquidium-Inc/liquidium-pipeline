@@ -382,3 +382,38 @@ mod share_payout_tests {
         }
     }
 }
+
+/// Returns the pool fields used for supply management.
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone)]
+pub struct LendingSupplyPool {
+    pub principal: Principal,
+    pub asset_type: AssetType,
+    pub frozen: bool,
+}
+
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone)]
+pub enum LendingInflowSubaccount {
+    Deposit(Principal),
+}
+
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone)]
+pub enum LendingPoolError {
+    Internal(String),
+    InvalidAddress(String),
+    WithdrawFailed(String),
+    AlreadyProcessed,
+    InvalidSubaccount,
+    InsufficientBalance,
+    NotFound,
+    BroadcastFailure(String),
+    MalformedDepositTransaction(String),
+    Unauthorized,
+    RefundUnrecoverable(String),
+    InvalidArgument(String),
+    CouldNotDeserialize(String),
+    DestinationMismatch,
+    AmountBelowLedgerFee { ledger_fee: Nat },
+    TransactionAlreadyParsed,
+    AmountTooSmall,
+    SigningFailed(String),
+}

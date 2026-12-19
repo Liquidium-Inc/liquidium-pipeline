@@ -25,8 +25,6 @@ pub(super) struct WithdrawInputs {
     pub(super) liquidity: Nat,
     /// The value of the whole position now. Other held rows of the pool can have shares in it too.
     pub(super) position_value: Nat,
-    /// True when no other held row of the pool has shares left.
-    pub(super) only_row: bool,
 }
 
 pub(super) const NO_FREE_LIQUIDITY: &str = "the pool has no free liquidity";
@@ -39,7 +37,6 @@ pub(super) fn next_withdraw(input: &WithdrawInputs) -> WithdrawStep {
         min_withdraw,
         liquidity,
         position_value,
-        only_row,
     } = input;
 
     // Rule 1: what is left is not more than the least withdraw. The row goes to the swap.
@@ -55,14 +52,7 @@ pub(super) fn next_withdraw(input: &WithdrawInputs) -> WithdrawStep {
     if liquidity <= min_withdraw {
         return WithdrawStep::Wait(NO_FREE_LIQUIDITY);
     }
-    // Rule 4: the last held row of the pool takes the whole position, with the supply interest.
-    // The position must be at most 5% above the row amount, because a larger surplus belongs to other rows.
-    let interest_limit = remaining.clone() * Nat::from(10_000 + MAX_INTEREST_BPS) / Nat::from(10_000u32);
-    if *only_row && liquidity >= position_value && *position_value <= interest_limit {
-        return WithdrawStep::Withdraw(position_value.clone());
-    }
-    // Rule 5: other rows take their own amount, as far as the pool and the position allow.
-    // Rules 1 to 3 make each of the three amounts more than the least withdraw, so the part is too.
+    // Caps every withdraw at the recorded remaining amount; surplus stays supplied.
     WithdrawStep::Withdraw(remaining.clone().min(liquidity.clone()).min(position_value.clone()))
 }
 

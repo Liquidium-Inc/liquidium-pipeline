@@ -168,6 +168,10 @@ impl TestWal {
 
 #[async_trait]
 impl WalStore for TestWal {
+    async fn manual_supply_busy(&self, _pool: Principal) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn upsert_result(&self, row: LiqResultRecord) -> anyhow::Result<()> {
         *self.row.lock().expect("WAL lock") = Some(row);
         Ok(())
@@ -281,6 +285,10 @@ impl BatchWal {
 
 #[async_trait]
 impl WalStore for BatchWal {
+    async fn manual_supply_busy(&self, _pool: Principal) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn upsert_result(&self, row: LiqResultRecord) -> anyhow::Result<()> {
         let is_recovery_commit = decode_receipt_wrapper(&row)
             .expect("test wrapper")
