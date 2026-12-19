@@ -39,6 +39,7 @@ struct State {
     replies: HashMap<RequestId, Vec<u8>>,
     paid: HashSet<(Principal, Principal)>,
     stalled_pool: Option<Principal>,
+    unavailable: Option<(Principal, &'static str, bool)>,
 }
 
 pub(super) struct Chain {
@@ -73,6 +74,10 @@ impl Chain {
 
     pub fn stall(&self, pool: Principal) {
         self.state.lock().unwrap().stalled_pool = Some(pool);
+    }
+
+    pub fn interrupt_read(&self, ledger: Principal, method: &'static str, stall: bool) {
+        self.state.lock().unwrap().unavailable = Some((ledger, method, stall));
     }
 
     pub fn take_calls(&self) -> Vec<Call> {
@@ -188,6 +193,16 @@ impl PipelineAgent for Chain {
     }
 
     async fn call_update_raw(&self, canister: &Principal, method: &str, arg: Vec<u8>) -> Result<Vec<u8>, String> {
+        let unavailable = self.state.lock().unwrap().unavailable;
+        if let Some((ledger, interrupted, stall)) = unavailable
+            && *canister == ledger
+            && method == interrupted
+        {
+            if stall {
+                return std::future::pending().await;
+            }
+            return Err("unavailable".into());
+        }
         match method {
             "icrc1_fee" => Ok(Encode!(&Nat::from(FEE)).unwrap()),
             "icrc1_balance_of" => {

@@ -72,12 +72,8 @@ async fn cancellation_after_payment_recovers_every_signed_reply_once() {
         // Drops the batch after Lending ran but before the executor could persist the replies.
     }
     tokio::task::yield_now().await;
+    assert_eq!(fixture.wal.list_ambiguous().await.unwrap().len(), requests.len());
     fixture.reopen();
-    fixture
-        .wal
-        .recover_submitting_as_ambiguous("simulated restart")
-        .await
-        .unwrap();
     assert_eq!(fixture.wal.pending_debts().unwrap().len(), requests.len());
     fixture
         .accepted(vec![request(100, Mode::SupplyTokens, 2, 3, 200)], 1)
@@ -229,4 +225,48 @@ async fn unresolved_debits_leave_the_rest_available_for_later_cycles() {
     assert_eq!(fixture.recover().await, 2);
     fixture.accepted(final_offers, 2).await;
     assert_eq!(fixture.chain.payments(), 44);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wallet_read_failures_defer_only_the_affected_opportunity() {
+    for method in ["icrc1_fee", "icrc1_balance_of"] {
+        for stall in [true, false] {
+            let fixture = Fixture::new();
+            fixture.chain.interrupt_read(ledger(0), method, stall);
+            let requests = vec![
+                request(1, Mode::WalletTokens, 0, 1, 500),
+                request(2, Mode::WalletTokens, 2, 3, 500),
+            ];
+            let executor = fixture.executor();
+            let batch = executor.process(&requests);
+            tokio::pin!(batch);
+            assert!(futures::poll!(&mut batch).is_pending());
+            let mut calls = fixture.chain.take_calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].request.debt_pool_id, pool(2));
+            fixture.chain.complete(calls.pop().unwrap(), Outcome::Paid);
+            let receipts = tokio::time::timeout(Duration::from_secs(11), batch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(receipts[0].status, ExecutionStatus::FailedLiquidation(_)));
+            assert!(matches!(receipts[1].status, ExecutionStatus::Success));
+            assert!(fixture.wal.get_result("1").await.unwrap().is_some());
+            assert!(fixture.wal.pending_debts().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_broken_wallet_journal_still_fails_admission_before_sending() {
+    use diesel::{Connection, SqliteConnection, connection::SimpleConnection};
+    let fixture = Fixture::new();
+    SqliteConnection::establish(fixture.file.path().to_str().unwrap())
+        .unwrap()
+        .batch_execute("ALTER TABLE supply_operations RENAME TO unavailable_operations")
+        .unwrap();
+    let requests = vec![request(1, Mode::WalletTokens, 0, 1, 500)];
+    let executor = fixture.executor();
+    assert!(executor.process(&requests).await.is_err());
+    assert!(fixture.chain.take_calls().is_empty());
 }

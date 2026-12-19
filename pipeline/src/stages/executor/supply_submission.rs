@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use ic_agent::agent::signed::SignedUpdate;
 use liquidium_pipeline_connectors::{
@@ -74,29 +74,6 @@ pub(super) enum SupplyRejection {
     Expired,
     #[error("canister refused the request: {0:?}")]
     Canister(Box<ProtocolError>),
-}
-
-struct CancelledSupplySubmission<D: LiquidationIntentStore + 'static> {
-    store: Arc<D>,
-    intent_id: Option<String>,
-}
-
-impl<D: LiquidationIntentStore + 'static> Drop for CancelledSupplySubmission<D> {
-    fn drop(&mut self) {
-        let Some(intent_id) = self.intent_id.take() else { return };
-        let store = self.store.clone();
-        tokio::spawn(async move {
-            if let Err(error) = store
-                .mark_ambiguous(&intent_id, "supply submission cancelled", None)
-                .await
-            {
-                tracing::debug!(
-                    intent_id,
-                    "Could not mark cancelled supply submission ambiguous: {error:#}"
-                );
-            }
-        });
-    }
 }
 
 impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> {
@@ -189,15 +166,11 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + 'static> BasicExecutor<A, D> 
             .create_reserved_supply_submitting(&intent_id, request, &update, &position, &before)
             .await
             .map_err(|error| supply_intake_error(&intent_id, error))?;
-        let mut interrupted = CancelledSupplySubmission {
-            store: self.intents.clone(),
-            intent_id: Some(intent_id.clone()),
-        };
-        let result = self
-            .send_supply_ingress(intent_id, request, authorization, update)
-            .await;
-        interrupted.intent_id = None;
-        result
+        self.await_submission(
+            &intent_id,
+            self.send_supply_ingress(intent_id.clone(), request, authorization, update),
+        )
+        .await
     }
 
     async fn send_supply_ingress(
