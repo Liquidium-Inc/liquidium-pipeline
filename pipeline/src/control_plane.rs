@@ -3,12 +3,8 @@
 //! Security model:
 //! - The socket path defaults to `/run/liquidator/ctl.sock` on Linux and to
 //!   `<temp>/liquidator/ctl.sock` on non-Linux Unix systems.
-//! - Existing socket files at the configured path are treated as stale and
-//!   removed before bind.
-//! - On Linux, the socket file is forced to mode `0660`.
-//! - Directory mode `0770` is applied best-effort only on dedicated leaf dirs
-//!   (`/run/liquidator` and `<temp>/liquidator`), never on global dirs such as
-//!   `/run` or `/tmp`.
+//! - Requires a daemon-owned parent without public write access.
+//! - Grants access through the socket's owner and group (0660).
 //!
 //! Protocol:
 //! - Client sends one newline-terminated request: `pause`, `resume`, `reconcile <json>`, or `supply <json>`.
@@ -27,7 +23,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::time::sleep;
+use tokio::sync::Semaphore;
+use tokio::time::{sleep, timeout};
 
 use crate::liquidation::supply_service::{SupplyCommand, SupplyError, SupplyOperation};
 use crate::operator::{OperatorConsole, ReconcileRequest};
@@ -50,6 +47,8 @@ pub use socket::{bind_control_listener, default_sock_path};
 
 /// Backoff between `accept` retries after a transient failure.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_CLIENTS: usize = 32;
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Consecutive transient `accept` failures tolerated before giving up. At
 /// [`ACCEPT_RETRY_DELAY`] this is roughly ten seconds of sustained failure,
@@ -94,6 +93,7 @@ pub async fn serve_bound_listener_with_hook(
     on_transition: Option<TransitionHook>,
     operator: Option<Arc<dyn OperatorConsole>>,
 ) -> anyhow::Result<()> {
+    let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut consecutive_errors: u32 = 0;
 
     loop {
@@ -119,10 +119,14 @@ pub async fn serve_bound_listener_with_hook(
             Err(err) => return Err(err).context("accept control client"),
         };
 
+        let Ok(permit) = clients.clone().try_acquire_owned() else {
+            continue;
+        };
         let paused = paused.clone();
         let on_transition = on_transition.clone();
         let operator = operator.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_client(stream, paused, on_transition, operator).await {
                 tracing::warn!("control client handling failed: {err}");
             }
@@ -239,7 +243,9 @@ async fn handle_client(
     operator: Option<Arc<dyn OperatorConsole>>,
 ) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let line = read_command_line(reader).await?;
+    let line = timeout(CLIENT_IO_TIMEOUT, read_command_line(reader))
+        .await
+        .context("control request timed out")??;
     if line.is_empty() {
         return Ok(());
     }
@@ -247,11 +253,13 @@ async fn handle_client(
         Ok(request) => dispatch_client_request(request, &paused, on_transition.as_ref(), operator.as_deref()).await?,
         Err(error) => error.reply().to_string(),
     };
-    writer
-        .write_all(response.as_bytes())
-        .await
-        .context("write control response")?;
-    writer.shutdown().await.context("shutdown control stream")?;
+    timeout(CLIENT_IO_TIMEOUT, async {
+        writer.write_all(response.as_bytes()).await?;
+        writer.shutdown().await
+    })
+    .await
+    .context("control response timed out")?
+    .context("write control response")?;
     Ok(())
 }
 

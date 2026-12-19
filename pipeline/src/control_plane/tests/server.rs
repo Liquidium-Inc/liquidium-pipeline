@@ -1,5 +1,71 @@
 use super::*;
 
+struct SlowConsole(usize);
+
+#[async_trait::async_trait]
+impl OperatorConsole for SlowConsole {
+    async fn reconcile(&self, _: ReconcileRequest) -> Result<String, String> {
+        sleep(CLIENT_IO_TIMEOUT * 2).await;
+        Ok("x".repeat(self.0))
+    }
+}
+
+fn reconcile_line() -> String {
+    let request = ReconcileRequest {
+        liq_id: "1".into(),
+        leg_id: None,
+        action: crate::operator::ReconcileAction::Show,
+    };
+    format!("{RECONCILE_PREFIX}{}\n", serde_json::to_string(&request).unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn io_deadlines_leave_command_execution_alone() {
+    let paused = Arc::new(AtomicBool::new(false));
+    let line = reconcile_line();
+    let reply = socket_reply(line.as_bytes(), paused.clone(), Some(Arc::new(SlowConsole(1)))).await;
+    assert_eq!(reply, "x\nok\n");
+
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client.write_all(line.as_bytes()).await.unwrap();
+    let err = handle_client(server, paused, None, Some(Arc::new(SlowConsole(8 << 20))))
+        .await
+        .unwrap_err();
+    assert!(err.is::<tokio::time::error::Elapsed>());
+}
+
+#[tokio::test]
+async fn idle_clients_release_capacity_for_the_next_command() {
+    let tmp = TempDir::new().unwrap();
+    if skip_if_uds_unsupported(&tmp) {
+        return;
+    }
+    let path = sock_path(&tmp);
+    let listener = bind_control_listener(&path).unwrap();
+    let paused = Arc::new(AtomicBool::new(false));
+    let server = tokio::spawn(serve_bound_listener(listener, paused.clone()));
+    let mut idle = Vec::new();
+    for _ in 0..MAX_CLIENTS {
+        idle.push(UnixStream::connect(&path).await.unwrap());
+    }
+    let command = send_control_command(&path, ControlCommand::Pause);
+    assert!(timeout(Duration::from_secs(2), command).await.unwrap().is_err());
+    for mut client in idle {
+        let mut buf = [0];
+        assert_eq!(
+            timeout(CLIENT_IO_TIMEOUT * 2, client.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+    assert!(!paused.load(Ordering::SeqCst));
+    send_control_command(&path, ControlCommand::Pause).await.unwrap();
+    assert!(paused.load(Ordering::SeqCst));
+    server.abort();
+}
+
 /// Failures that leave the listener usable must not end the accept loop:
 /// doing so would disable pause/resume for the rest of the process lifetime
 /// while liquidations keep running.

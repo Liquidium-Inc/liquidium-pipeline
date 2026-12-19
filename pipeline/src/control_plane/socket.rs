@@ -1,5 +1,9 @@
+use std::ffi::CString;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
@@ -30,107 +34,75 @@ pub fn bind_control_listener(sock_path: &Path) -> anyhow::Result<UnixListener> {
             return Err(err).with_context(|| format!("bind control socket {}", sock_path.display()));
         }
     };
-    harden_socket_permissions(sock_path)?;
+    set_mode(sock_path, 0o660)?;
     Ok(listener)
 }
 
-fn prepare_socket_path(sock_path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = sock_path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create socket dir {}", parent.display()))?;
-        maybe_harden_parent_permissions(parent)?;
+/// Sets permissions without following a replacement symlink.
+fn set_mode(path: &Path, mode: libc::mode_t) -> anyhow::Result<()> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    // Keeps the nul-terminated path alive for the syscall.
+    if unsafe { libc::fchmodat(libc::AT_FDCWD, name.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("chmod {mode:o} {}", path.display()));
     }
+    Ok(())
+}
 
-    if sock_path.exists() {
-        #[cfg(unix)]
+/// Checks each ancestor before creating a missing directory below it.
+fn prepare_directory(parent: &Path, uid: u32) -> anyhow::Result<()> {
+    let mut path = PathBuf::new();
+    for component in parent.components() {
+        path.push(component);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                fs::DirBuilder::new().mode(0o770).create(&path)?;
+                set_mode(&path, 0o770)?;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // Allows macOS system aliases used by temporary directories.
+        #[cfg(target_os = "macos")]
+        if path != parent
+            && meta.uid() == 0
+            && meta.is_symlink()
+            && (path == Path::new("/var") || path == Path::new("/tmp"))
         {
-            use std::os::unix::fs::FileTypeExt;
-            use std::os::unix::net::UnixStream as StdUnixStream;
-
-            let meta = fs::symlink_metadata(sock_path)
-                .with_context(|| format!("inspect existing control socket path {}", sock_path.display()))?;
-            if !meta.file_type().is_socket() {
-                bail!(
-                    "control socket path is occupied by non-socket file: {}",
-                    sock_path.display()
-                );
-            }
-
-            match StdUnixStream::connect(sock_path) {
-                Ok(_) => {
-                    bail!(
-                        "control socket already in use at {} (another daemon may already be running)",
-                        sock_path.display()
-                    );
-                }
-                Err(err) if is_stale_socket_connect_error(&err) => match fs::remove_file(sock_path) {
-                    Ok(_) => {}
-                    Err(remove_err) if remove_err.kind() == ErrorKind::NotFound => {}
-                    Err(remove_err) => {
-                        return Err(remove_err)
-                            .with_context(|| format!("remove stale control socket {}", sock_path.display()));
-                    }
-                },
-                Err(err) => {
-                    return Err(err).with_context(|| format!("probe existing control socket {}", sock_path.display()));
-                }
-            }
+            continue;
+        }
+        let public_write = meta.mode() & 0o002 != 0;
+        let unsafe_ancestor = (public_write && meta.mode() & 0o1000 == 0) || (meta.uid() != 0 && meta.uid() != uid);
+        if !meta.is_dir() || unsafe_ancestor || (path == parent && (meta.uid() != uid || public_write)) {
+            bail!("unsafe control socket directory: {}", path.display());
         }
     }
+    Ok(())
+}
 
-    if sock_path.exists() {
+fn prepare_socket_path(sock_path: &Path) -> anyhow::Result<()> {
+    let parent = sock_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // Reads the effective user ID without accessing caller memory.
+    let uid = unsafe { libc::geteuid() };
+    prepare_directory(parent, uid).with_context(|| format!("prepare socket dir {}", parent.display()))?;
+
+    let meta = match fs::symlink_metadata(sock_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("inspect control socket {}", sock_path.display())),
+    };
+    if !meta.file_type().is_socket() || meta.uid() != uid {
         bail!("control socket path is occupied: {}", sock_path.display());
     }
 
-    Ok(())
-}
-
-#[cfg(unix)]
-fn is_stale_socket_connect_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::NotConnected | ErrorKind::TimedOut
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn maybe_harden_parent_permissions(parent: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp_leaf = std::env::temp_dir().join("liquidator");
-    let should_harden = parent == Path::new("/run/liquidator") || parent == temp_leaf.as_path();
-    if should_harden && let Err(err) = fs::set_permissions(parent, fs::Permissions::from_mode(0o770)) {
-        tracing::warn!("failed to chmod 0770 {}: {}", parent.display(), err);
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn maybe_harden_parent_permissions(parent: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp_leaf = std::env::temp_dir().join("liquidator");
-        if parent == temp_leaf.as_path()
-            && let Err(err) = fs::set_permissions(parent, fs::Permissions::from_mode(0o770))
-        {
-            tracing::warn!("failed to chmod 0770 {}: {}", parent.display(), err);
+    match StdUnixStream::connect(sock_path) {
+        Ok(_) => bail!("control socket already in use at {}", sock_path.display()),
+        Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+            fs::remove_file(sock_path).with_context(|| format!("remove stale control socket {}", sock_path.display()))
         }
+        Err(err) => Err(err).with_context(|| format!("probe existing control socket {}", sock_path.display())),
     }
-    Ok(())
 }
-
-#[cfg(target_os = "linux")]
-fn harden_socket_permissions(sock_path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o660))
-        .with_context(|| format!("chmod 0660 {}", sock_path.display()))?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn harden_socket_permissions(_sock_path: &Path) -> anyhow::Result<()> {
-    Ok(())
-}
-
