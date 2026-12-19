@@ -198,9 +198,8 @@ impl SupplyOperations {
     }
 
     fn matches_config(&self, operation: &SupplyOperation) -> bool {
-        operation.owner == self.ctx.config.liquidator_principal
-            && operation.lending_canister == self.ctx.config.lending_canister
-            && operation.ic_url == self.ctx.config.ic_url
+        let config = &self.ctx.config;
+        operation.matches_config(config.liquidator_principal, config.lending_canister, &config.ic_url)
     }
 
     /// Stops on configuration changes and parks unresolved failures after the review deadline.

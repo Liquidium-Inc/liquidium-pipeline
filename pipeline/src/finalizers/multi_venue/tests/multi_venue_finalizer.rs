@@ -3154,7 +3154,7 @@ mod share_row_reconcile {
     }
 
     #[tokio::test]
-    async fn the_answer_landed_counts_the_withdraw_and_waits_for_its_payout() {
+    async fn landed_without_evidence_keeps_the_withdrawal_parked() {
         let (receipt, wal) = parked_holding(Some(unknown_withdraw()));
         let answer = ReconcileAction::Answer(OperatorDecision::Landed {
             receipt: "withdraw_9".to_string(),
@@ -3162,15 +3162,11 @@ mod share_row_reconcile {
         one_venue_finalizer()
             .reconcile(&wal, &request(&receipt, answer))
             .await
-            .expect("landed");
+            .unwrap_err();
         let holding = wal.wrapper().share_holding.expect("share holding");
-        assert_eq!(status(&wal), ResultStatus::HeldAsShares);
-        assert_eq!(holding.withdrawn, Nat::from(40_000u64));
-        assert!(matches!(
-            holding.open,
-            Some(OpenWithdraw::Accepted { ref outflow_id, ref amount, after_index: 5, .. })
-                if outflow_id == "withdraw_9" && *amount == Nat::from(40_000u64)
-        ));
+        assert_eq!(status(&wal), ResultStatus::OperatorRequired);
+        assert_eq!(holding.withdrawn, 0u8);
+        assert_eq!(holding.open, Some(unknown_withdraw()));
     }
 
     /// The amount already left the position. Thus a release waits for the payout, without a new withdraw.

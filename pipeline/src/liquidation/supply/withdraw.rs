@@ -53,6 +53,7 @@ impl SupplyOperations {
         let mut pending = operation.clone();
         pending.withdrawal_claim = Some((profile, claim));
         pending.withdrawal_ingress = Some(update.request_id);
+        pending.restart_review();
         pending.phase = SupplyPhase::Withdrawing {
             profile,
             shares_before: Some(position.shares),
@@ -67,13 +68,14 @@ impl SupplyOperations {
         Ok(())
     }
 
-    fn apply_withdrawal(
+    pub(super) fn apply_withdrawal(
         operation: &mut SupplyOperation,
         after_index: u64,
         result: Result<crate::liquidation::share_position_adapter::WithdrawAccepted, WithdrawFailure>,
     ) {
         match result {
             Ok(accepted) => {
+                operation.restart_review();
                 operation.phase = SupplyPhase::AwaitingPayout {
                     amount: accepted.amount,
                     outflow_id: accepted.outflow_id,

@@ -65,6 +65,25 @@ impl SupplyOperations {
             .recover(self.ctx.agent.as_ref(), self.ctx.config.lending_canister, &self.wal)
             .await
     }
+
+    /// Requires the original request's reply or a unique matching Lending outflow.
+    pub(crate) async fn landed_withdrawal(
+        &self,
+        attempt: WithdrawalAttempt<'_>,
+        receipt: &str,
+    ) -> Result<WithdrawAccepted, String> {
+        tokio::time::timeout(
+            super::OPERATION_STEP_TIMEOUT,
+            attempt.landed(
+                self.ctx.agent.as_ref(),
+                self.ctx.config.lending_canister,
+                &self.wal,
+                receipt,
+            ),
+        )
+        .await
+        .map_err(|_| "withdrawal verification timed out".to_string())?
+    }
 }
 
 pub(crate) struct WithdrawalAttempt<'a> {
@@ -84,6 +103,33 @@ impl WithdrawalAttempt<'_> {
         agent: &A,
         lending: Principal,
         wal: &SqliteWalStore,
+    ) -> Result<Option<Result<WithdrawAccepted, WithdrawFailure>>, String> {
+        self.lookup(agent, lending, wal, None).await
+    }
+
+    pub(super) async fn landed<A: PipelineAgent>(
+        &self,
+        agent: &A,
+        lending: Principal,
+        wal: &SqliteWalStore,
+        receipt: &str,
+    ) -> Result<WithdrawAccepted, String> {
+        match self.lookup(agent, lending, wal, Some(receipt)).await? {
+            Some(Ok(accepted))
+                if accepted.outflow_id == receipt && accepted.amount != 0u8 && accepted.amount <= *self.amount =>
+            {
+                Ok(accepted)
+            }
+            _ => Err("cannot verify the accepted withdrawal for this outflow".into()),
+        }
+    }
+
+    async fn lookup<A: PipelineAgent>(
+        &self,
+        agent: &A,
+        lending: Principal,
+        wal: &SqliteWalStore,
+        receipt: Option<&str>,
     ) -> Result<Option<Result<WithdrawAccepted, WithdrawFailure>>, String> {
         match agent.read_ingress_status(lending, self.id).await {
             Ok(RequestStatusResponse::Replied(reply)) => match decode_withdrawal(&reply.arg) {
@@ -122,7 +168,11 @@ impl WithdrawalAttempt<'_> {
             {
                 continue;
             }
-            if details.amount != *self.amount
+            let matches_request = match receipt {
+                Some(id) => details.id == id && details.amount != 0u8 && details.amount <= *self.amount,
+                None => details.amount == *self.amount,
+            };
+            if !matches_request
                 || matched.is_some()
                 || !wal
                     .unique_withdrawal(self.id, self.key, self.destination, event.timestamp)
@@ -137,6 +187,9 @@ impl WithdrawalAttempt<'_> {
         }
         if let Some(accepted) = matched {
             return Ok(Some(Ok(accepted)));
+        }
+        if receipt.is_some() {
+            return Ok(None);
         }
         if window.complete {
             return Ok(Some(Err(WithdrawFailure::NotExecuted(

@@ -76,6 +76,11 @@ impl SupplyOperations {
         let _guard = supply_lock::acquire(pool).await;
         // Reloads after locking so a concurrent worker's saved phase is respected.
         let mut operation = self.load_operation(id)?;
+        if !self.matches_config(&operation) {
+            return Err(SupplyError::Invalid(
+                "restore the original owner, network and Lending canister before reconciliation".into(),
+            ));
+        }
         match update {
             SupplyUpdate::ClosePayout(reason) => {
                 let SupplyPhase::AwaitingPayout {
@@ -137,11 +142,6 @@ impl SupplyOperations {
         }
         operation.phase = match previous {
             SupplyPhase::Funding { profile, prepared, .. } => {
-                if !self.matches_config(operation) {
-                    return Err(SupplyError::Invalid(
-                        "restore the original owner and network to confirm a deposit".into(),
-                    ));
-                }
                 let receipt = super::ledger_block(&receipt)?.to_string();
                 let send = liquidium_pipeline_connectors::outbound::IcpSend::from_prepared(&prepared)
                     .map_err(SupplyError::Invalid)?;
@@ -157,24 +157,40 @@ impl SupplyOperations {
                 }
             }
             SupplyPhase::Withdrawing {
-                amount, after_index, ..
-            } => SupplyPhase::AwaitingPayout {
+                profile,
                 amount,
-                outflow_id: receipt,
+                expiry,
                 after_index,
-            },
+                ..
+            } => {
+                let id = operation
+                    .withdrawal_ingress
+                    .as_ref()
+                    .ok_or_else(|| SupplyError::Invalid("missing withdrawal request ID".into()))?;
+                let attempt = super::WithdrawalAttempt {
+                    id,
+                    key: crate::liquidation::supply_reservations::SupplyPositionKey {
+                        profile,
+                        pool: operation.request.pool,
+                    },
+                    destination: operation.owner,
+                    amount: &amount,
+                    shares_before: None,
+                    token: None,
+                    expiry: Some(expiry),
+                };
+                let accepted = self
+                    .landed_withdrawal(attempt, &receipt)
+                    .await
+                    .map_err(SupplyError::Invalid)?;
+                Self::apply_withdrawal(operation, after_index, Ok(accepted));
+                return Ok(());
+            }
             SupplyPhase::AwaitingPayout {
                 amount,
                 outflow_id,
                 after_index,
             } => {
-                if operation.ic_url != self.ctx.config.ic_url
-                    || operation.lending_canister != self.ctx.config.lending_canister
-                {
-                    return Err(SupplyError::Invalid(
-                        "restore the original network before checking the payout".into(),
-                    ));
-                }
                 return self
                     .confirm_payout_block(operation, &amount, &outflow_id, after_index, &receipt)
                     .await;

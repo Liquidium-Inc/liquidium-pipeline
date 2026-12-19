@@ -155,7 +155,10 @@ fn signed_withdrawals_retry_after_expiry_until_the_review_deadline() {
     op.withdrawal_ingress = Some(RequestId::new(&[1; 32]));
     op.review_expired_withdrawal(1121);
     assert!(op.can_advance());
-    op.review_expired_withdrawal(op.created_at + super::super::OPERATION_REVIEW_SECS + 1);
+    op.review_started_at = Some(5_000);
+    op.review_expired_withdrawal(5_001);
+    assert!(op.can_advance());
+    op.review_expired_withdrawal(5_000 + super::super::OPERATION_REVIEW_SECS + 1);
     assert!(matches!(op.phase, SupplyPhase::NeedsReview { .. }));
 }
 
@@ -354,5 +357,60 @@ async fn missing_starting_shares_allow_status_recovery_but_cannot_prove_an_uncha
     assert_eq!(
         recover_with_baseline(&wal, agent, *expiry, shares_before.as_ref()).await,
         None
+    );
+}
+
+#[tokio::test]
+async fn operator_landed_requires_the_verified_capped_outflow_and_restarts_review() {
+    let (_file, wal) = journal();
+    let id = RequestId::new(&[1; 32]);
+    wal.track_withdrawal(id, key().profile, pool(), destination(), 1000)
+        .unwrap();
+    let attempt = WithdrawalAttempt {
+        id: &id,
+        key: key(),
+        destination: destination(),
+        amount: &100u8.into(),
+        shares_before: None,
+        token: None,
+        expiry: Some(1000),
+    };
+    let mut events = quiet_history();
+    events.push(event(
+        1,
+        960,
+        ProtocolEventType::WithdrawalConfirmed {
+            pool: pool(),
+            details: OutflowDetails {
+                id: "capped".into(),
+                txid: None,
+                outflow_type: OutflowType::Withdraw,
+                outflow_ref: None,
+                amount: 90u8.into(),
+                receiver: AccountType::Native(destination()),
+            },
+        },
+    ));
+    let mut op = operation(SupplyPhase::Queued);
+    op.created_at = 1;
+    let lending = op.lending_canister;
+    assert!(op.matches_config(op.owner, lending, &op.ic_url));
+    assert!(!op.matches_config(pool(), lending, &op.ic_url));
+    assert!(!op.matches_config(op.owner, pool(), &op.ic_url));
+    assert!(!op.matches_config(op.owner, lending, "other"));
+    assert!(
+        attempt
+            .landed(&agent_with_history(events.clone()), lending, &wal, "wrong")
+            .await
+            .is_err()
+    );
+    let accepted = attempt
+        .landed(&agent_with_history(events), lending, &wal, "capped")
+        .await
+        .unwrap();
+    super::super::SupplyOperations::apply_withdrawal(&mut op, 5, Ok(accepted));
+    assert!(!op.review_due());
+    assert!(
+        matches!(op.phase, SupplyPhase::AwaitingPayout { amount, outflow_id, .. } if amount == 90u8 && outflow_id == "capped")
     );
 }

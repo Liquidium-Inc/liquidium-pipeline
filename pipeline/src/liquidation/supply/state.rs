@@ -196,6 +196,10 @@ pub struct SupplyOperation {
 }
 
 impl SupplyOperation {
+    pub(super) fn matches_config(&self, owner: Principal, lending: Principal, url: &str) -> bool {
+        self.owner == owner && self.lending_canister == lending && self.ic_url == url
+    }
+
     pub fn new(request: SupplyRequest, owner: Principal, lending_canister: Principal, ic_url: String) -> Self {
         Self {
             request,
@@ -296,7 +300,11 @@ impl SupplyOperation {
 
     /// Returns true after an unresolved phase has waited more than one hour.
     pub(super) fn review_due(&self) -> bool {
-        now_ts().saturating_sub(self.review_started_at.unwrap_or(self.created_at)) > OPERATION_REVIEW_SECS
+        self.review_due_at(now_ts())
+    }
+
+    fn review_due_at(&self, now: i64) -> bool {
+        now.saturating_sub(self.review_started_at.unwrap_or(self.created_at)) > OPERATION_REVIEW_SECS
     }
 
     pub fn status(&self) -> &'static str {
@@ -349,7 +357,7 @@ impl SupplyOperation {
     pub(super) fn review_expired_withdrawal(&mut self, now: i64) {
         if let SupplyPhase::Withdrawing { expiry, .. } = self.phase
             && now > expiry as i64 + CLOCK_MARGIN_SECS
-            && (self.withdrawal_ingress.is_none() || now - self.created_at > OPERATION_REVIEW_SECS)
+            && (self.withdrawal_ingress.is_none() || self.review_due_at(now))
         {
             self.park("withdrawal outcome unknown; inspect Lending events for its outflow id");
         }
