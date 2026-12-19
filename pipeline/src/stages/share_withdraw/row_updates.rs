@@ -44,7 +44,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             budget = %ChainTokenAmount::from_raw(token.clone(), budget).formatted(),
             interest = %ChainTokenAmount::from_raw(token, entry.holding.interest()).formatted(),
             held_secs = entry.holding.held_secs(now),
-            "[shares] ✅ tokens withdrawn; row enqueued for finalization"
+            "[shares] withdrawal budget ready for finalization"
         );
         Ok(())
     }

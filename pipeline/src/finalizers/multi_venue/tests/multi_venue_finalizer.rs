@@ -3271,3 +3271,38 @@ mod share_row_reconcile {
         }
     }
 }
+
+#[tokio::test]
+async fn releasing_a_trader_shortfall_requeues_only_the_swap() {
+    use crate::operator::{ReconcileAction, ReconcileRequest};
+
+    let mut receipt = held_receipt(None);
+    receipt.request.liquidation.collateral_share_receiver = Some(Principal::management_canister());
+    let wal = BatchWal::new([receipt.clone()]);
+    wal.update_row(7, |row| {
+        let mut meta = decode_receipt_wrapper(row).unwrap().unwrap();
+        let mut holding = crate::persistance::ShareHolding::new(
+            Principal::management_canister(),
+            receipt.request.liquidation.collateral_pool_id,
+            TOTAL_PAY.into(),
+            0,
+        );
+        holding.withdrawn = TOTAL_PAY.into();
+        holding.shortfall_since = Some(1);
+        meta.share_holding = Some(holding);
+        row.status = ResultStatus::OperatorRequired;
+        encode_meta(row, &meta).unwrap();
+    });
+    let venue = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+    let request = ReconcileRequest {
+        liq_id: "7".into(),
+        leg_id: None,
+        action: ReconcileAction::Release,
+    };
+    finalizer(vec![venue]).reconcile(&wal, &request).await.unwrap();
+    let row = wal.row(7);
+    assert_eq!(row.status, ResultStatus::Enqueued);
+    let holding = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding.unwrap();
+    assert_eq!(holding.withdrawn, TOTAL_PAY);
+    assert_eq!(holding.shortfall_since, None);
+}

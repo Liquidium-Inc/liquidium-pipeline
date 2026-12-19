@@ -226,6 +226,13 @@ impl MultiVenueFinalizer {
         request: &ReconcileRequest,
         supply: Option<&SupplyOperations>,
     ) -> Result<Option<String>, String> {
+        if wrapper
+            .share_holding
+            .as_ref()
+            .is_some_and(|holding| holding.released_at.is_some() || holding.shortfall_since.is_some())
+        {
+            return Ok(None);
+        }
         if wrapper.share_holding.is_none()
             && wrapper.last_retry_reason == Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation)
             && wrapper.receipt.liquidation_result.as_ref().is_some_and(|result| {
@@ -625,6 +632,9 @@ fn requeue(row: &mut LiqResultRecord, wrapper: &mut LiqMetaWrapper) {
 /// Clears the route-search deadline and the retry counters of a released row.
 /// An old deadline would sweep the row on its next finalize run, with no new route search.
 fn clear_retry_state(wrapper: &mut LiqMetaWrapper) {
+    if let Some(holding) = wrapper.share_holding.as_mut() {
+        holding.shortfall_since = None;
+    }
     wrapper.no_route_since = None;
     wrapper.recovery_preparation_failures = 0;
     wrapper.last_retry_reason = None;

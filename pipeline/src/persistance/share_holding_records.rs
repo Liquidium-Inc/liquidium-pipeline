@@ -76,6 +76,8 @@ pub struct ShareHolding {
     pub held_since: i64,
     #[serde(default)]
     pub released_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) shortfall_since: Option<i64>,
     /// The bot tries no withdraw before this time.
     #[serde(default)]
     pub next_try_at: i64,
@@ -172,6 +174,7 @@ impl ShareHolding {
             open: None,
             held_since: now,
             released_at: None,
+            shortfall_since: None,
             next_try_at: 0,
             last_note: None,
             written_off: Nat::from(0u8),

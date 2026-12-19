@@ -2,7 +2,7 @@
 use super::{SqliteWalStore, models::LiquidationResultRow as Row, schema::liquidation_results as tbl};
 use crate::{
     accounting::{
-        trader::{TraderJournal, committed, debit},
+        trader::{Shortfall, TraderJournal, committed, debit},
         wallet::{Debit, DebitId, Wallet, WalletFunds},
     },
     persistance::{LiqResultRecord, ResultStatus, main_transfers, now_secs},
@@ -79,6 +79,43 @@ pub(in crate::persistance) fn claims(conn: &mut SqliteConnection, ledger: Princi
 }
 
 impl TraderJournal for SqliteWalStore {
+    fn shortfall(&self, row: &LiqResultRecord, state: Shortfall) -> Result<()> {
+        self.ensure_writable()?;
+        let mut meta = decode_receipt_wrapper(row)
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("missing swap receipt"))?;
+        ensure!(
+            !committed(&meta) && matches!(row.status, ResultStatus::Enqueued | ResultStatus::FailedRetryable),
+            "swap is no longer waiting"
+        );
+        let holding = meta
+            .share_holding
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing swap holding"))?;
+        let (status, error, updated) = match state {
+            Shortfall::Waiting(at) => {
+                holding.shortfall_since = Some(at);
+                (row.status, row.last_error.clone(), row.updated_at)
+            }
+            Shortfall::Park(details) => (ResultStatus::OperatorRequired, Some(details), now_secs()),
+        };
+        let changed = diesel::update(
+            tbl::table
+                .find(&row.id)
+                .filter(tbl::status.eq(row.status as i32))
+                .filter(tbl::meta_json.eq(&row.meta_json)),
+        )
+        .set((
+            tbl::status.eq(status as i32),
+            tbl::last_error.eq(error),
+            tbl::meta_json.eq(serde_json::to_string(&meta)?),
+            tbl::updated_at.eq(updated),
+        ))
+        .execute(&mut self.get_conn()?)?;
+        ensure!(changed == 1, "swap changed during shortfall check");
+        Ok(())
+    }
+
     fn start_swap(
         &self,
         row: &LiqResultRecord,
@@ -88,7 +125,7 @@ impl TraderJournal for SqliteWalStore {
         funds: &WalletFunds,
     ) -> Result<()> {
         self.ensure_writable()?;
-        let meta = decode_receipt_wrapper(row)
+        let mut meta = decode_receipt_wrapper(row)
             .map_err(anyhow::Error::msg)?
             .ok_or_else(|| anyhow::anyhow!("missing swap receipt"))?;
         ensure!(
@@ -105,6 +142,9 @@ impl TraderJournal for SqliteWalStore {
                 && debit(&meta, ResultStatus::InFlight, ledger).as_ref() == Some(budget),
             "swap budget differs from receipt"
         );
+        if let Some(holding) = meta.share_holding.as_mut() {
+            holding.shortfall_since = None;
+        }
         self.get_conn()?.immediate_transaction(|conn| {
             let wallet = Wallet::Trader(trader);
             let current = main_transfers::obligations(conn, wallet, ledger)?;
@@ -118,6 +158,7 @@ impl TraderJournal for SqliteWalStore {
             )
             .set((
                 tbl::status.eq(ResultStatus::InFlight as i32),
+                tbl::meta_json.eq(serde_json::to_string(&meta)?),
                 tbl::updated_at.eq(now_secs()),
             ))
             .execute(conn)?;

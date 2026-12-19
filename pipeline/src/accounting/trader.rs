@@ -7,7 +7,15 @@ use anyhow::{Result, ensure};
 use candid::{Nat, Principal};
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 
+pub(crate) enum Shortfall {
+    Waiting(i64),
+    Park(String),
+}
+
 pub(crate) trait TraderJournal: WalletJournal + Send + Sync {
+    /// Records a shortfall only if the same uncommitted swap is still pending.
+    fn shortfall(&self, row: &LiqResultRecord, state: Shortfall) -> Result<()>;
+
     /// Reserves a fresh swap budget in the same transaction that starts the row.
     fn start_swap(
         &self,

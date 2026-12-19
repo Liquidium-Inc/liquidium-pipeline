@@ -1,6 +1,6 @@
 //! Orders fresh share swaps and admits one debit at a time against the Trader ledger.
 use crate::{
-    accounting::trader::{self, TraderJournal},
+    accounting::trader::{self, Shortfall, TraderJournal},
     liquidation::share_position_adapter::ledger_of,
     persistance::{LiqMetaWrapper, LiqResultRecord, ResultStatus, WalStore},
     stages::executor::ExecutionReceipt,
@@ -15,6 +15,12 @@ use std::{
 };
 
 const PAGE: usize = 100;
+
+pub(super) enum Admission {
+    Started,
+    Waiting,
+    Parked(String),
+}
 
 pub(super) struct Selection {
     journal: Arc<dyn TraderJournal>,
@@ -87,13 +93,56 @@ impl Selection {
         rows.sort_by_key(|(row, _)| rank.get(&row.id).copied());
     }
 
+    fn shortfall(
+        &self,
+        row: &LiqResultRecord,
+        receipt: &ExecutionReceipt,
+        holding: &crate::persistance::ShareHolding,
+        missing: Nat,
+        now: i64,
+    ) -> Result<Admission, String> {
+        match holding.shortfall_since {
+            None => self
+                .journal
+                .shortfall(row, Shortfall::Waiting(now))
+                .map_err(|e| e.to_string())?,
+            Some(since) if now.saturating_sub(since) >= 1800 => {
+                let amount = liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount::from_raw(
+                    receipt.request.collateral_asset.clone(),
+                    missing,
+                );
+                let ids = holding
+                    .withdrawals
+                    .iter()
+                    .map(|slice| slice.outflow_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let details = format!(
+                    "Liquidation {} still needs {} in Trader {} after 30 minutes. Pool {} outflows [{}]. Check delivery before releasing this swap.",
+                    row.id,
+                    amount.formatted(),
+                    self.trader,
+                    holding.pool,
+                    ids
+                );
+                self.journal
+                    .shortfall(row, Shortfall::Park(details.clone()))
+                    .map_err(|e| e.to_string())?;
+                return Ok(Admission::Parked(details));
+            }
+            Some(_) => {}
+        }
+        Ok(Admission::Waiting)
+    }
+
     pub(super) async fn admit<A: PipelineAgent>(
         &self,
         agent: &A,
         row: &LiqResultRecord,
         receipt: &ExecutionReceipt,
+        holding: &crate::persistance::ShareHolding,
         batch: &mut SwapBatch,
-    ) -> Result<bool, String> {
+    ) -> Result<Admission, String> {
         let ledger = ledger_of(&receipt.request.collateral_asset)?;
         let budget = &receipt
             .liquidation_result
@@ -101,10 +150,16 @@ impl Selection {
             .ok_or("missing liquidation")?
             .amounts
             .collateral_received;
-        if let Some(limit) = batch.limits.get(&ledger)
-            && limit.as_ref().is_none_or(|available| available < budget)
-        {
-            return Ok(false);
+        let now = crate::utils::now_ts();
+        let expired = holding
+            .shortfall_since
+            .is_some_and(|since| now.saturating_sub(since) >= 1800);
+        match batch.limits.get(&ledger) {
+            Some(None) => return Ok(Admission::Waiting),
+            Some(Some(available)) if available < budget && !expired => {
+                return self.shortfall(row, receipt, holding, budget.clone() - available.clone(), now);
+            }
+            _ => {}
         }
         batch.limits.insert(ledger, None);
         let funds = tokio::time::timeout(
@@ -116,13 +171,13 @@ impl Selection {
         .map_err(|error| error.to_string())?;
         let available = funds.available();
         if available < *budget {
-            batch.limits.insert(ledger, Some(available));
-            return Ok(false);
+            batch.limits.insert(ledger, Some(available.clone()));
+            return self.shortfall(row, receipt, holding, budget.clone() - available, now);
         }
         batch.limits.remove(&ledger);
         self.journal
             .start_swap(row, self.trader, ledger, budget, &funds)
             .map_err(|e| e.to_string())?;
-        Ok(true)
+        Ok(Admission::Started)
     }
 }

@@ -71,6 +71,18 @@ fn stage(
     .with_trader(trader())
 }
 
+#[derive(Default)]
+struct ShortfallAlerts(Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl Watchdog for ShortfallAlerts {
+    async fn notify(&self, ev: WatchdogEvent<'_>) {
+        if let WatchdogEvent::OperatorRequired { details, .. } = ev {
+            self.0.lock().unwrap().push(details);
+        }
+    }
+}
+
 #[tokio::test]
 async fn competing_swaps_recheck_the_claim_even_after_restart_and_settlement() {
     let first = queued("7", 20);
@@ -164,4 +176,48 @@ async fn a_direct_payment_is_reserved_before_the_settlement_worker_observes_it()
     assert!(stage.finalizer.0.lock().unwrap().is_empty());
     stage.process(&()).await.unwrap();
     assert_eq!(*stage.finalizer.0.lock().unwrap(), vec![8]);
+}
+
+#[tokio::test]
+async fn a_shortfall_survives_restart_and_parks_only_the_unfunded_swap() {
+    let mut held = queued("7", SEIZED);
+    held.status = ResultStatus::HeldAsShares;
+    let fixture = Fixture::with_rows(vec![held]).await;
+    let mut positions = liquid_pool(SEIZED, SEIZED);
+    accept(&mut positions, SEIZED, SEIZED, "outflow-7");
+    fixture.tick(positions).await;
+    stage(&fixture, vec![0]).process(&()).await.unwrap();
+    let (mut row, mut meta) = fixture.row("7").await;
+    let holding = meta.share_holding.as_mut().unwrap();
+    assert!(holding.shortfall_since.is_some());
+    holding.shortfall_since = Some(now_ts() - 1801);
+    encode_meta(&mut row, &meta).unwrap();
+    fixture.wal.upsert_result(row).await.unwrap();
+    fixture.wal.upsert_result(queued("8", 10)).await.unwrap();
+    let alerts = Arc::new(ShortfallAlerts::default());
+    let worker = stage(&fixture, vec![10, 10]).with_watchdog(alerts.clone());
+    worker.process(&()).await.unwrap();
+    worker.process(&()).await.unwrap();
+    let (parked, meta) = fixture.row("7").await;
+    assert_eq!(parked.status, ResultStatus::OperatorRequired);
+    assert_eq!(meta.share_holding.unwrap().withdrawn, SEIZED);
+    assert_eq!(*worker.finalizer.0.lock().unwrap(), vec![8]);
+    let messages = alerts.0.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("outflow-7") && messages[0].contains("ckBTC"));
+    assert_eq!(parked.last_error.as_ref(), messages.first());
+}
+
+#[tokio::test]
+async fn an_expired_swap_rechecks_a_cached_shortfall_before_parking() {
+    let mut small = queued("8", 10);
+    let mut meta = decode_receipt_wrapper(&small).unwrap().unwrap();
+    meta.share_holding.as_mut().unwrap().shortfall_since = Some(now_ts() - 1801);
+    encode_meta(&mut small, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![queued("7", 20), small]).await;
+    let worker = stage(&fixture, vec![0, 10]);
+    worker.process(&()).await.unwrap();
+    assert_eq!(*worker.finalizer.0.lock().unwrap(), vec![8]);
+    assert_eq!(fixture.row("7").await.0.updated_at, 1);
+    assert_eq!(fixture.holding("8").await.shortfall_since, None);
 }

@@ -182,11 +182,12 @@ Common share-payout park cases:
 | Case | What to check | Action |
 |---|---|---|
 | Withdraw outcome unknown | Did the liquidator profile's pool position shrink? Is there a transfer from the pool? | `--landed <withdraw_id>` if it ran, or `--absent` if it did not. Plain `--release` is refused to prevent double-withdraw. |
-| Payout not on ledger after 60 minutes | Pool canister and ledger history | `--release` to resume waiting (does not withdraw again). |
-| Position empty, row still expects tokens | Lending profile position and withdraw history | `--absent` if empty (proceeds to swap with arrived amount), or `--release` to re-check. |
+| Trader shortfall for 30 minutes | Check the named outflows, current Trader balance and competing debits. | After funding, use `--release` to queue only the swap. |
+| No-swap payout missing after 60 minutes | Pool canister and ledger history | `--release` to resume waiting (does not withdraw again). |
+| Position empty, row still expects tokens | Lending profile position and withdraw history | `--absent` if empty (uses the accepted swap budget if available), or `--release` to re-check. |
 | Credited profile mismatch | Lending position and liquidation result | Reconcile position and transfers before releasing. |
 
-An uncertain share debit keeps its reservation. An accepted withdrawal has already burned shares, so a late token payout alone does not reserve them again. Use `--landed <payout_block>` for a proven transfer or `--close-payout <reason>` to close an accepted payout without claiming a token credit. A combined payout must account for its entire fee and all contributing withdrawals.
+An uncertain share debit keeps its reservation. An accepted withdrawal has already burned shares, so a late token payout alone does not reserve them again. For a withdrawal without a swap, use `--landed <payout_block>` for a proven transfer or `--close-payout <reason>` to close an accepted payout without claiming a token credit. A combined payout must account for its entire fee and all contributing withdrawals.
 
 **Interrupted liquidation calls** carry an intent UUID in the `liquidation-call-unanswered` alert. Use that ID to inspect the request. The `liquidator reconcile` command needs a liquidation row, which may not exist yet.
 
@@ -297,6 +298,12 @@ A manual withdrawal of `all` uses only free shares. Once Lending accepts a withd
 Main funding starts with a fresh ledger balance. The bot subtracts pending wallet repayments, Main sends, manual deposits from Main and their fees. For example, a balance of 70 with a pending 30 leaves 40 available until the outcome is confirmed. A top-up is available on the next fresh read. The existing `liquidation_intents` journal also records Main sends and approval fees under separate statuses so the liquidation worker skips them.
 
 Wallet-funded liquidations return debt tokens to Main. Supply-funded liquidations return them to Resupply. If the collateral is already the debt asset, the token payout or share withdrawal goes directly to that wallet. Otherwise Trader receives the collateral and the swap sends the output to the chosen wallet.
+
+For a share swap the worker records each accepted slice and its destination. It budgets one fee for a direct ICP payout and two for a payout via a pool subaccount. A combined payout can leave fee savings in Trader. The finalizer checks a fresh Trader balance against journaled debits, including direct token swaps, unfinished venue legs and Trader deposits. It rechecks the journal when it starts a swap. Expected credits never increase the balance.
+
+Each cycle checks the first 100 rows and rotates through additional pages of queued and retryable work. Within that window, each ledger offers its largest affordable swap first, breaking ties by age. Already committed venue legs can resume independently of the current balance. After 30 minutes of insufficient funds the worker parks that swap and alerts the operator.
+
+For pool subaccounts the recovery worker calls `check_subaccount` one minute after acceptance. It retries errors at 5, 15 and 30 minutes from acceptance, even after the swap finishes. The first success ends those checks. An empty subaccount can return success before funding, so the response never confirms delivery or clears a shortfall.
 
 Every supported token in Resupply is intended for automatic deposit. The worker reads Main's existing Lending profile and the registered pools, then reads each eligible ledger balance and subtracts pending Resupply transfers. It skips frozen or full pools and amounts too small to pay both fees and mint shares. It reads the current ledger fee before sizing each new refill. Near the cap it leaves 1% of available room for interest and checks eligibility again before each send, including retries.
 

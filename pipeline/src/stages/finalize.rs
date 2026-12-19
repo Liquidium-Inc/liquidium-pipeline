@@ -6,7 +6,7 @@ use candid::Principal;
 use futures::FutureExt;
 use tracing::{debug, error, info, warn};
 
-use super::swap_selection::{Selection, SwapBatch};
+use super::swap_selection::{Admission, Selection, SwapBatch};
 use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult};
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::finalizers::profit_calculator::ProfitCalculator;
@@ -398,8 +398,21 @@ where
         }
         if wrapper.as_ref().is_some_and(Selection::needs_budget) {
             let selection = self.selection.as_ref().ok_or("Trader accounting unavailable")?;
-            if !selection.admit(self.agent.as_ref(), row, &receipt, batch).await? {
-                return Ok(None);
+            let holding = wrapper
+                .as_ref()
+                .and_then(|meta| meta.share_holding.as_ref())
+                .ok_or("missing share holding")?;
+            match selection
+                .admit(self.agent.as_ref(), row, &receipt, holding, batch)
+                .await?
+            {
+                Admission::Started => {}
+                Admission::Waiting => return Ok(None),
+                Admission::Parked(details) => {
+                    warn!(%liq_id, "{details}");
+                    self.alert_operator(&receipt, liq_id, "Trader shortfall", details).await;
+                    return Ok(None);
+                }
             }
         } else {
             wal_mark_inflight(&*self.wal, &row.id).await?;
