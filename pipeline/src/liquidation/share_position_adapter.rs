@@ -1,10 +1,8 @@
-//! Calls for collateral that the bot holds as supply shares: pool liquidity, the position, the withdraw, and the ledger check for the payout.
+//! Reads supply positions and submits withdrawals for share collateral.
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use candid::{Decode, Encode, Nat, Principal};
-use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::backend::ledger_history_backend::LedgerHistoryBackend;
 use liquidium_pipeline_connectors::pipeline_agent::{PipelineAgent, UpdateFailure};
 use liquidium_pipeline_core::ray_math::{RAY, WadRayMath};
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
@@ -13,8 +11,6 @@ use liquidium_pipeline_core::types::protocol_types::{
     SignedLendingWithdraw, WithdrawDestination,
 };
 
-pub use super::withdrawal_payout::PayoutQuery;
-use super::withdrawal_payout::{PayoutEvidence, find_payout};
 
 /// The canister accepts an expiry of at most 300 s ahead, and refuses a withdraw after its expiry.
 pub(crate) const WITHDRAW_EXPIRY_SECS: i64 = 60;
@@ -136,15 +132,10 @@ pub trait SharePositions: Send + Sync {
         destination: Principal,
         expiry_timestamp: u64,
     ) -> Result<WithdrawAccepted, WithdrawFailure>;
-    /// Returns the index of the newest transaction of `destination` on the token's ledger, or 0 when it has none.
-    async fn newest_index(&self, token: ChainToken, destination: Principal) -> Result<u64, String>;
-    /// Returns the amount that the payout put into the destination, or `None` while it has not arrived.
-    async fn arrived(&self, query: PayoutQuery) -> Result<Option<Nat>, String>;
 }
 
 pub struct LendingSharePositions<A: PipelineAgent> {
     agent: Arc<A>,
-    history: Arc<dyn LedgerHistoryBackend>,
     lending_canister: Principal,
     /// The principal that signs the calls. The canister requires it as the signer of a withdraw.
     caller: Principal,
@@ -153,22 +144,16 @@ pub struct LendingSharePositions<A: PipelineAgent> {
 impl<A: PipelineAgent> LendingSharePositions<A> {
     pub fn new(
         agent: Arc<A>,
-        history: Arc<dyn LedgerHistoryBackend>,
         lending_canister: Principal,
         caller: Principal,
     ) -> Self {
         Self {
             agent,
-            history,
             lending_canister,
             caller,
         }
     }
 
-    /// Finds ledger evidence for a saved withdrawal without sending a transfer.
-    pub(super) async fn payout_evidence(&self, query: &PayoutQuery) -> Result<PayoutEvidence, String> {
-        find_payout(self.history.as_ref(), ledger_of(&query.token)?, query).await
-    }
 }
 
 /// Returns the ICP ledger from an already resolved token.
@@ -255,32 +240,11 @@ impl<A: PipelineAgent> SharePositions for LendingSharePositions<A> {
         decode_withdrawal(&reply)
     }
 
-    async fn newest_index(&self, token: ChainToken, destination: Principal) -> Result<u64, String> {
-        self.history
-            .newest_index(ledger_of(&token)?, default_account(destination))
-            .await
-    }
-
-    async fn arrived(&self, query: PayoutQuery) -> Result<Option<Nat>, String> {
-        Ok(self
-            .payout_evidence(&query)
-            .await?
-            .matched_transfer()
-            .map(|transfer| transfer.amount))
-    }
-}
-
-fn default_account(owner: Principal) -> Account {
-    Account {
-        owner,
-        subaccount: None,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liquidium_pipeline_connectors::backend::ledger_history_backend::MockLedgerHistoryBackend;
     use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 
     const SIGNED_EXPIRY: u64 = 1_800_000_000;
@@ -289,31 +253,17 @@ mod tests {
         Principal::from_text(text).unwrap()
     }
 
-    fn token() -> ChainToken {
-        ChainToken::Icp {
-            ledger: p("mxzaz-hqaaa-aaaar-qaada-cai"),
-            symbol: "ckBTC".to_string(),
-            decimals: 8,
-            fee: Nat::from(10u8),
-        }
+    fn pool() -> Principal {
+        p("42svn-2yaaa-aaaae-qfcsq-cai")
     }
 
-    fn query() -> PayoutQuery {
-        PayoutQuery {
-            token: token(),
-            pool: p("42svn-2yaaa-aaaae-qfcsq-cai"),
-            destination: p("q4iil-7u3vj-sta62-rv37o-mquq5-bdnbh-lyw22-laizm-tirnp-2p7yo-dae"),
-            outflow_id: "withdraw_7".to_string(),
-            after_index: 500,
-            min_amount: Nat::from(9_970u64),
-            max_amount: Nat::from(10_000u64),
-        }
+    fn destination() -> Principal {
+        p("q4iil-7u3vj-sta62-rv37o-mquq5-bdnbh-lyw22-laizm-tirnp-2p7yo-dae")
     }
 
     fn positions(agent: MockPipelineAgent) -> LendingSharePositions<MockPipelineAgent> {
         LendingSharePositions::new(
             Arc::new(agent),
-            Arc::new(MockLedgerHistoryBackend::new()),
             p("nja4y-2yaaa-aaaae-qddxa-cai"),
             Principal::anonymous(),
         )
@@ -328,9 +278,9 @@ mod tests {
         let failure = positions(agent)
             .withdraw(
                 Principal::anonymous(),
-                query().pool,
+                pool(),
                 Nat::from(1u8),
-                query().destination,
+                destination(),
                 SIGNED_EXPIRY,
             )
             .await
@@ -347,9 +297,9 @@ mod tests {
         let failure = positions(agent)
             .withdraw(
                 Principal::anonymous(),
-                query().pool,
+                pool(),
                 Nat::from(1u8),
-                query().destination,
+                destination(),
                 SIGNED_EXPIRY,
             )
             .await
@@ -364,7 +314,7 @@ mod tests {
             assert_eq!(method, "withdraw");
             let (profile, request) = Decode!(&arg, Principal, SignedLendingWithdraw).unwrap();
             assert_eq!(profile, Principal::management_canister());
-            assert_eq!(request.data.account, WithdrawDestination::Native(query().destination));
+            assert_eq!(request.data.account, WithdrawDestination::Native(destination()));
             assert_eq!(request.data.amount, Nat::from(0u8));
             assert_eq!(request.data.expiry_timestamp, SIGNED_EXPIRY);
             assert_eq!(
@@ -383,9 +333,9 @@ mod tests {
         let accepted = positions(agent)
             .withdraw(
                 Principal::management_canister(),
-                query().pool,
+                pool(),
                 Nat::from(0u8),
-                query().destination,
+                destination(),
                 SIGNED_EXPIRY,
             )
             .await
@@ -404,9 +354,9 @@ mod tests {
         let failure = positions(agent)
             .withdraw(
                 Principal::anonymous(),
-                query().pool,
+                pool(),
                 Nat::from(1u8),
-                query().destination,
+                destination(),
                 SIGNED_EXPIRY,
             )
             .await

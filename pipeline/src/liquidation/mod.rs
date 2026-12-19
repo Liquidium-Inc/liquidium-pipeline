@@ -15,4 +15,3 @@ pub mod supply_adapter;
 pub mod supply_lock;
 pub(crate) use crate::accounting::supply as supply_reservations;
 pub mod supply_service;
-pub mod withdrawal_payout;

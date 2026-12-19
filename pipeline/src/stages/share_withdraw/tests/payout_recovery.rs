@@ -27,7 +27,6 @@ async fn accepted(asset: ChainToken) -> Fixture {
         amount: SEIZED.into(),
         shares_before: SHARES.into(),
         expiry_timestamp: Some(999),
-        after_index: 0,
         at: 900,
     });
     let mut submitted = row.clone();
@@ -92,7 +91,7 @@ async fn an_empty_subaccount_success_stops_checks_without_delivering_or_reopenin
     let (row, meta) = fixture.row("7").await;
     assert_eq!(row.status, ResultStatus::Succeeded);
     assert_eq!(row.meta_json, before.meta_json);
-    assert_eq!(meta.share_holding.unwrap().arrived, 0u8);
+    assert_eq!(meta.share_holding.unwrap().withdrawals.len(), 1);
 }
 
 #[tokio::test]

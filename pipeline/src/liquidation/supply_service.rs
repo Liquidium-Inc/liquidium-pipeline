@@ -2,7 +2,7 @@
 use super::{share_position_adapter::LendingSharePositions, supply_lock};
 use crate::{
     context::PipelineContext,
-    persistance::{sqlite::SqliteWalStore, supply_records::SupplyPayoutConflict},
+    persistance::sqlite::SqliteWalStore,
 };
 use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use std::{
@@ -25,8 +25,6 @@ mod holding_recovery;
 #[path = "supply/ingress.rs"]
 mod ingress;
 pub(crate) use ingress::WithdrawalAttempt;
-#[path = "supply/payout.rs"]
-mod payout;
 #[path = "supply/prepare.rs"]
 mod prepare;
 #[path = "supply/refill.rs"]
@@ -39,7 +37,6 @@ mod withdraw;
 
 #[cfg(test)]
 pub(crate) use deposit::send_deposit_funding;
-pub(crate) use state::WithdrawalPayout;
 pub use state::{SupplyAction, SupplyCommand, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet};
 
 const OPERATION_STEP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,7 +79,6 @@ impl SupplyOperations {
         let history = Arc::new(IndexLedgerHistory::new(ctx.agent.clone()));
         let positions = LendingSharePositions::new(
             ctx.agent.clone(),
-            history.clone(),
             ctx.config.lending_canister,
             ctx.config.liquidator_principal,
         );
@@ -185,16 +181,7 @@ impl SupplyOperations {
                 tracing::debug!(operation_id = %saved.request.id, %error, "Deferring supply funding");
                 return Ok(());
             }
-            let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() else {
-                return Err(error);
-            };
-            let mut pending = self
-                .wal
-                .supply_operation(&saved.request.id)?
-                .ok_or_else(|| anyhow::anyhow!("supply operation is missing from the journal"))?;
-            pending.park(conflict.to_string());
-            self.wal.save_supply_operation(&pending)?;
-            operation = pending;
+            return Err(error);
         }
         if operation.status() != saved.status() {
             tracing::info!(
@@ -235,7 +222,7 @@ impl SupplyOperations {
         match operation.effective_phase() {
             SupplyPhase::Queued => self.prepare(operation).await,
             SupplyPhase::Funding { .. } | SupplyPhase::Crediting { .. } => self.step_deposit(operation).await,
-            SupplyPhase::Withdrawing { .. } | SupplyPhase::AwaitingPayout { .. } => {
+            SupplyPhase::Withdrawing { .. } => {
                 self.step_withdrawal(operation).await
             }
             _ => Ok(()),

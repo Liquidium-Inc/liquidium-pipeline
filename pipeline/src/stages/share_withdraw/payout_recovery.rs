@@ -1,6 +1,6 @@
 //! Nudges delayed pool sweeps without confirming delivery or resubmitting withdrawals.
 use crate::{
-    liquidation::{supply_adapter::check_subaccount, withdrawal_payout::sweep},
+    liquidation::supply_adapter::check_subaccount,
     persistance::{
         sqlite::SqliteWalStore,
         supply_records::recovery::{CheckResult, DueCheck},
@@ -15,9 +15,11 @@ use std::{panic::AssertUnwindSafe, time::Duration};
 async fn check<A: PipelineAgent>(agent: &A, due: &DueCheck) -> Result<(), String> {
     let pool = Principal::from_text(&due.pool).map_err(|e| e.to_string())?;
     let owner = Principal::from_text(&due.destination).map_err(|e| e.to_string())?;
-    let account = sweep::source(pool, owner)
-        .subaccount
-        .ok_or("missing outflow subaccount")?;
+    let mut account = [0; 32];
+    account[0] = 5;
+    let principal = owner.as_slice();
+    account[2] = principal.len() as u8;
+    account[3..3 + principal.len()].copy_from_slice(principal);
     check_subaccount(agent, pool, &account).await
 }
 

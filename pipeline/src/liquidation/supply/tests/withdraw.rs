@@ -167,7 +167,6 @@ fn an_expired_withdrawal_stays_unresolved_without_its_own_receipt() {
         shares_before: Some(200u8.into()),
         amount: Nat::from(100u64),
         expiry: 1000,
-        after_index: 42,
     });
     op.review_expired_withdrawal(1119);
     assert!(matches!(op.phase, SupplyPhase::Withdrawing { .. }));
@@ -183,7 +182,6 @@ fn signed_withdrawals_retry_after_expiry_until_the_review_deadline() {
         shares_before: Some(100u8.into()),
         amount: 30u8.into(),
         expiry: 1000,
-        after_index: 42,
     });
     op.created_at = 940;
     op.withdrawal_ingress = Some(RequestId::new(&[1; 32]));
@@ -377,7 +375,6 @@ async fn missing_starting_shares_allow_status_recovery_but_cannot_prove_an_uncha
         shares_before: None,
         amount: 30u8.into(),
         expiry: 1000,
-        after_index: 42,
     });
     op.park("check withdrawal");
     let saved = serde_json::to_value(&op).unwrap();
@@ -422,7 +419,6 @@ async fn operator_landed_finishes_only_with_the_verified_capped_outflow() {
         shares_before: None,
         amount: 100u8.into(),
         expiry: 1000,
-        after_index: 42,
     });
     op.token = Some(ChainToken::Icp {
         ledger: pool(),
@@ -453,4 +449,29 @@ async fn operator_landed_finishes_only_with_the_verified_capped_outflow() {
     assert!(
         matches!(op.phase, SupplyPhase::Accepted { withdrawal } if withdrawal.amount == 90u8 && withdrawal.outflow_id == "capped")
     );
+}
+
+#[test]
+fn manual_withdrawal_fee_budget_matches_the_accepted_route() {
+    use crate::persistance::AcceptedWithdrawal;
+
+    let icp = Principal::from_text(crate::utils::ICP_LEDGER_PRINCIPAL).unwrap();
+    for (ledger, budget) in [(icp, 10u8), (pool(), 20u8)] {
+        let token = ChainToken::Icp {
+            ledger,
+            symbol: "T".into(),
+            decimals: 8,
+            fee: 10u8.into(),
+        };
+        assert_eq!(AcceptedWithdrawal::payout_fees(ledger, token.fee()), budget);
+        for amount in [budget - 1, budget, budget + 1] {
+            let accepted = WithdrawAccepted {
+                outflow_id: "capped".into(),
+                amount: amount.into(),
+                accepted_at: None,
+            };
+            let slice = AcceptedWithdrawal::new(&accepted, &token, pool(), destination(), 100).unwrap();
+            assert_eq!(slice.net(), amount.saturating_sub(budget));
+        }
+    }
 }

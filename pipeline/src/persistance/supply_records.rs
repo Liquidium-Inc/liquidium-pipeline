@@ -18,11 +18,8 @@ use diesel::{
     sql_types::{BigInt, Bool, Integer, Nullable, Text},
 };
 
-#[path = "supply_records/payout.rs"]
-mod payout;
 #[path = "supply_records/recovery.rs"]
 pub(crate) mod recovery;
-pub(crate) use payout::SupplyPayoutConflict;
 
 const RECENT_HISTORY_LIMIT: i32 = 20;
 
@@ -37,8 +34,6 @@ pub(super) const SETTLED_DEPOSIT: &str = "CASE WHEN json_valid(state_json) THEN
 // Mirrors SupplyOperation::reserves_pool for the saved phase.
 const SUPPLY_POOL_RESERVATION: &str = "active = 1 AND CASE WHEN json_valid(state_json) THEN
     json_type(state_json, '$.withdrawal_claim') IS NOT 'array'
-    AND json_type(state_json, '$.phase.AwaitingPayout') IS NOT 'object'
-    AND json_type(state_json, '$.phase.NeedsReview.previous.AwaitingPayout') IS NOT 'object'
     ELSE 1 END";
 
 /// Creates the pool reservation index and the liquidation scope journal.
@@ -60,14 +55,6 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
                 WHERE outflow_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_withdrawal_checks ON withdrawal_attempts(check_after)
                 WHERE check_after IS NOT NULL;
-             CREATE TABLE IF NOT EXISTS payout_members (
-                network TEXT NOT NULL, ledger TEXT NOT NULL, block TEXT NOT NULL,
-                pool TEXT NOT NULL, outflow TEXT NOT NULL, input TEXT NOT NULL,
-                owner_id TEXT NOT NULL, net TEXT NOT NULL,
-                PRIMARY KEY(network, ledger, pool, outflow),
-                UNIQUE(network, ledger, input)
-             );
-             CREATE INDEX IF NOT EXISTS payout_block ON payout_members(network, ledger, block);
              CREATE TABLE IF NOT EXISTS liquidation_holding_scope (
                 liq_id TEXT PRIMARY KEY NOT NULL,
                 pool TEXT,
@@ -332,7 +319,6 @@ impl SqliteWalStore {
     ) -> Result<()> {
         self.ensure_writable()?;
         self.get_conn()?.immediate_transaction(|conn| {
-            payout::verify_payout_attribution(conn, operation)?;
             let saved = diesel::sql_query("SELECT state_json FROM supply_operations WHERE operation_id = ?")
                 .bind::<Text, _>(&operation.request.id)
                 .get_result::<JsonRow>(conn)?

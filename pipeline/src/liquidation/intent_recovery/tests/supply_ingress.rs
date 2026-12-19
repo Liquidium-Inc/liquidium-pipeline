@@ -607,7 +607,6 @@ async fn recovered_share_payout_waits_for_supply_reservations_then_withdraws_onc
     assert_eq!(row.status, ResultStatus::Enqueued);
     let holding = wrapper.share_holding.unwrap();
     assert!(holding.open.is_none());
-    assert_eq!(holding.arrived, 0u8);
     assert_eq!(holding.withdrawals.len(), 1);
     assert_eq!(holding.withdrawals[0].outflow_id, "supply-withdrawal");
     let received = holding.net_withdrawals();

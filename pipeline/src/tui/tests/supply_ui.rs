@@ -199,7 +199,6 @@ fn withdrawing_reuses_the_form_id_after_the_pool_reservation_ends() {
             shares_before: Some(100u8.into()),
             amount: 30u8.into(),
             expiry: 100,
-            after_index: 10,
         },
     );
     operation.withdrawal_claim = Some((profile, 30u8.into()));
@@ -258,10 +257,13 @@ fn an_accepted_withdrawal_keeps_its_retry_id_until_the_form_is_reopened() {
             .unwrap(),
         original
     );
+    assert!(!app.begin_supply_submission(&original));
+    assert!(!app.withdraw.in_flight);
     open_withdraw_panel(&mut app);
     let next = app
         .supply_request(pool(), SupplyAction::Withdraw, "all".into())
         .unwrap();
+    assert!(app.begin_supply_submission(&next));
     assert_ne!(next.id, original.id);
     assert!(app.active_supply_operation(pool()).is_none());
 }

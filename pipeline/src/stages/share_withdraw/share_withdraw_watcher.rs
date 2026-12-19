@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use crate::finalizers::multi_venue::reference_price_usd;
 use crate::liquidation::share_position_adapter::{
-    PayoutQuery, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawAccepted, WithdrawFailure,
+    SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawAccepted, WithdrawFailure,
 };
 use crate::persistance::{LiqMetaWrapper, LiqResultRecord, OpenWithdraw, ResultStatus, ShareHolding, WalStore};
 use crate::utils::now_ts;
@@ -19,8 +19,6 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 
 #[path = "notices.rs"]
 mod notices;
-#[path = "payout_check.rs"]
-mod payout_check;
 #[path = "payout_recovery.rs"]
 pub(crate) mod payout_recovery;
 #[path = "row_updates.rs"]
@@ -45,8 +43,8 @@ pub(crate) fn withdrawal_threshold(fee: Nat) -> Nat {
 const RETRY_SECS: i64 = 60;
 /// The wait after the canister refused a withdraw for a reason that can pass, for example a frozen pool.
 const REFUSED_RETRY_SECS: i64 = 300;
-/// A payout that is not on the ledger after this time goes to an operator.
-const PAYOUT_PARK_SECS: i64 = 3_600;
+/// Parks a holding when its Lending credit remains unknown for an hour.
+const SHARE_CREDIT_REVIEW_SECS: i64 = 3_600;
 /// The bot clock and the canister clock can differ by this much.
 const CLOCK_MARGIN_SECS: i64 = 120;
 /// The pause between two logs of the held totals.
@@ -54,7 +52,7 @@ const TOTALS_LOG_SECS: i64 = 60;
 
 pub struct ShareWithdrawWatcher<D: WalStore> {
     wal: Arc<D>,
-    payouts: Option<Arc<crate::liquidation::supply_service::SupplyOperations>>,
+    supply: Option<Arc<crate::liquidation::supply_service::SupplyOperations>>,
     positions: Arc<dyn SharePositions>,
     /// Receives the tokens of a row that swaps.
     trader: Principal,
@@ -77,7 +75,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub fn new(wal: Arc<D>, positions: Arc<dyn SharePositions>, trader: Principal, liquidator: Principal) -> Self {
         Self {
             wal,
-            payouts: None,
+            supply: None,
             positions,
             trader,
             liquidator,
@@ -88,8 +86,8 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         }
     }
 
-    pub(crate) fn with_payouts(mut self, payouts: Arc<crate::liquidation::supply_service::SupplyOperations>) -> Self {
-        self.payouts = Some(payouts);
+    pub(crate) fn with_supply(mut self, supply: Arc<crate::liquidation::supply_service::SupplyOperations>) -> Self {
+        self.supply = Some(supply);
         self
     }
 
@@ -162,22 +160,16 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             .ok()
     }
 
-    /// Advances a payout or starts a withdrawal when no unbounded debit can consume its shares.
+    /// Recovers a pending debit or starts a withdrawal when no unbounded debit can consume its shares.
     async fn step(&self, entry: &mut HeldRow, busy: &mut HashSet<Principal>) -> Result<(), String> {
         let pool = entry.holding.pool;
         match entry.holding.open.clone() {
-            Some(OpenWithdraw::Accepted {
-                outflow_id,
-                amount,
-                after_index,
-                at,
-            }) => self.check_payout(entry, outflow_id, amount, after_index, at).await,
             Some(OpenWithdraw::Submitting {
                 amount,
                 expiry_timestamp,
                 ..
             }) => self.review_unknown_withdraw(entry, amount, expiry_timestamp).await,
-            None if (entry.holding.arrived != 0u8 || !entry.holding.withdrawals.is_empty())
+            None if !entry.holding.withdrawals.is_empty()
                 && entry.holding.remaining() <= Self::min_withdraw(entry) =>
             {
                 self.release(entry).await
@@ -187,7 +179,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 let Some(_guard) = Self::try_lock_pool(pool).await else {
                     return Ok(());
                 };
-                if self.payouts.is_none()
+                if self.supply.is_none()
                     && entry.holding.earmarked_shares.is_none()
                     && self
                         .wal

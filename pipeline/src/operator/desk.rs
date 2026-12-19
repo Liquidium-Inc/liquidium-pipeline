@@ -80,36 +80,6 @@ impl OperatorConsole for OperatorDesk {
             Some(pool) => Some(crate::liquidation::supply_lock::acquire(pool).await),
             None => None,
         };
-        if let ReconcileAction::Answer(OperatorDecision::Landed { receipt }) = &request.action
-            && request.leg_id.is_none()
-            && pool.is_some()
-            && let Some(row) = wal_load(self.wal.as_ref(), &request.liq_id).await?
-            && row.status == ResultStatus::OperatorRequired
-            && let Some(meta) = decode_receipt_wrapper(&row)?
-            && let Some(holding) = meta.share_holding
-            && let Some(OpenWithdraw::Accepted {
-                outflow_id,
-                amount,
-                after_index,
-                ..
-            }) = holding.open
-        {
-            drop(_pool_guard);
-            let service = self.supply.as_ref().ok_or("supply operations unavailable")?;
-            let block = receipt.parse::<u64>().map_err(|_| "expected a ledger block")?;
-            let query = crate::liquidation::withdrawal_payout::PayoutQuery::for_withdrawal(
-                meta.receipt.request.collateral_asset.clone(),
-                holding.pool,
-                service.payout_destination(&meta.receipt.request),
-                outflow_id,
-                after_index,
-                &amount,
-            );
-            if !service.settle_withdrawal(&query, Some(block)).await? {
-                return Err("ledger block does not prove the accepted payout".into());
-            }
-            return Ok(format!("settled payout in block {block}"));
-        }
         self.finalizer
             .reconcile_with_supply(self.wal.as_ref(), &request, self.supply.as_deref())
             .await
@@ -173,10 +143,8 @@ impl MultiVenueFinalizer {
                 ));
             }
         };
-        let mut report = self.describe(&row.id, row.status, row.last_error.as_deref(), &state);
-        append_closed_payouts(&mut report, &wrapper);
+        let report = self.describe(&row.id, row.status, row.last_error.as_deref(), &state);
         let answer = match &request.action {
-            ReconcileAction::ClosePayout(_) => return Err("expected a parked share payout".into()),
             ReconcileAction::Show => return Ok(report),
             ReconcileAction::Release => None,
             ReconcileAction::Answer(answer) => Some(answer),
@@ -271,42 +239,8 @@ impl MultiVenueFinalizer {
         }
         let prior = row.clone();
         let released_to = match wrapper.share_holding.as_mut() {
-            Some(holding) if matches!(request.action, ReconcileAction::ClosePayout(_)) => {
-                let ReconcileAction::ClosePayout(reason) = &request.action else {
-                    unreachable!()
-                };
-                if reason.trim().is_empty() || request.leg_id.is_some() {
-                    return Err("provide a reason for closing the share payout".into());
-                }
-                let Some(OpenWithdraw::Accepted {
-                    outflow_id,
-                    amount,
-                    after_index,
-                    ..
-                }) = holding.open.take()
-                else {
-                    return Err("expected an accepted withdrawal".into());
-                };
-                holding.unresolved_payouts.push(crate::persistance::ClosedPayout {
-                    outflow_id,
-                    amount,
-                    after_index,
-                    reason: reason.clone(),
-                });
-                let rest = holding.remaining();
-                let fee = wrapper.receipt.request.collateral_asset.fee();
-                if holding.arrived == 0u8 && rest <= crate::stages::share_withdraw_watcher::withdrawal_threshold(fee) {
-                    holding.written_off += rest;
-                    holding.released_at = Some(crate::utils::now_ts());
-                    row.status = ResultStatus::FailedPermanent;
-                } else {
-                    holding.next_try_at = 0;
-                    row.status = ResultStatus::HeldAsShares;
-                }
-                "payout closed without credit"
-            }
             Some(holding) => {
-                let accepted = if let (
+                if let (
                     Some(OpenWithdraw::Submitting {
                         amount,
                         expiry_timestamp,
@@ -339,21 +273,9 @@ impl MultiVenueFinalizer {
                         destination,
                         crate::utils::now_ts(),
                     )?;
-                    Some(verified)
-                } else {
-                    None
-                };
-                let release = share_release(
-                    &row.id,
-                    holding.open.as_ref(),
-                    &request.action,
-                    accepted,
-                    crate::utils::now_ts(),
-                )?;
-                if release.rest_is_absent {
-                    if holding.arrived == 0u8
-                        && holding.net_withdrawals() == 0u8
-                    {
+                } else if share_release(&row.id, holding.open.as_ref(), &request.action)? == ShareRelease::WriteOffRest
+                {
+                    if holding.net_withdrawals() == 0u8 {
                         return Err(format!("row {} has no withdrawal budget to swap", row.id));
                     }
                     let rest = holding.remaining();
@@ -367,14 +289,7 @@ impl MultiVenueFinalizer {
                     // Restarts attribution at the liquidation timestamp without changing the holding age.
                     holding.share_event_cursor = None;
                 }
-                holding.open = match release.open {
-                    Some(OpenWithdraw::Accepted { .. })
-                        if !holding.withdrawals.is_empty() =>
-                    {
-                        None
-                    }
-                    open => open,
-                };
+                holding.open = None;
                 holding.next_try_at = 0;
                 holding.last_note = None;
                 row.status = ResultStatus::HeldAsShares;
@@ -485,10 +400,10 @@ fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
                 holding.pool, holding.profile
             ));
             lines.push(format!(
-                "  seized {} | withdrawn {} | arrived {} | still held {}",
+                "  seized {} | withdrawn {} | net budget {} | still held {}",
                 shown(&holding.seized),
                 shown(&holding.withdrawn),
-                shown(&holding.arrived),
+                shown(&holding.net_withdrawals()),
                 shown(&holding.remaining())
             ));
             lines.push(match &holding.open {
@@ -496,15 +411,11 @@ fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
                     "  a withdraw of {} has an unknown outcome: answer --landed <withdraw id> if it ran, or --absent if it did not",
                     shown(amount)
                 ),
-                Some(OpenWithdraw::Accepted { outflow_id, amount, .. }) => format!(
-                    "  withdraw {outflow_id} of {} waits for its payout: --landed <block> checks a payout, --release waits again, --close-payout <reason> closes without credit",
-                    shown(amount)
-                ),
                 None if wrapper.receipt.request.swap_args.is_some() => format!(
                     "  --release resumes withdrawals. If the position is empty, --absent releases the accepted budget {} subject to available Trader funds.",
                     shown(&holding.net_withdrawals())
                 ),
-                None => "  --release resumes withdrawals. If the position is empty, --absent writes off the rest after a payout.".to_string(),
+                None => "  --release resumes withdrawals. If the position is empty, --absent writes off the rest after an accepted withdrawal.".to_string(),
             });
         }
         None => {
@@ -518,98 +429,29 @@ fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
         }
     }
     lines.push(String::new());
-    let mut report = lines.join("\n");
-    append_closed_payouts(&mut report, wrapper);
-    report
+    lines.join("\n")
 }
 
-fn append_closed_payouts(report: &mut String, wrapper: &LiqMetaWrapper) {
-    let Some(holding) = &wrapper.share_holding else { return };
-    let token = &wrapper.receipt.request.collateral_asset;
-    for payout in &holding.unresolved_payouts {
-        let amount = ChainTokenAmount::from_raw(token.clone(), payout.amount.clone()).formatted();
-        report.push_str(&format!(
-            "  closed payout {} of {amount} without credit: {:?}\n",
-            payout.outflow_id, payout.reason
-        ));
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShareRelease {
+    Resume,
+    WriteOffRest,
 }
 
-/// The result of an operator action on the open withdraw of a parked share row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ShareRelease {
-    /// The open withdraw after the action.
-    open: Option<OpenWithdraw>,
-    /// True when the row stops waiting for the amount that is still held.
-    rest_is_absent: bool,
-}
-
-/// Returns the new state of a parked share row after an operator action, or an error when the action does not fit.
-/// It changes nothing. Thus a refused action leaves the row as it is.
+/// Releases a parked holding without asserting a debit unless Lending supplied evidence.
 fn share_release(
     row_id: &str,
     open: Option<&OpenWithdraw>,
     action: &ReconcileAction,
-    accepted: Option<crate::liquidation::share_position_adapter::WithdrawAccepted>,
-    now: i64,
 ) -> Result<ShareRelease, String> {
     match (open, action) {
-        // Counts only the verified debit when Lending caps the request.
-        (
-            Some(OpenWithdraw::Submitting { after_index, .. }),
-            ReconcileAction::Answer(OperatorDecision::Landed { .. }),
-        ) => {
-            let accepted = accepted.ok_or("missing withdrawal evidence")?;
-            Ok(ShareRelease {
-                open: Some(OpenWithdraw::Accepted {
-                    outflow_id: accepted.outflow_id,
-                    amount: accepted.amount.clone(),
-                    after_index: *after_index,
-                    at: now,
-                }),
-                rest_is_absent: false,
-            })
+        (Some(_), ReconcileAction::Answer(OperatorDecision::Absent)) | (None, ReconcileAction::Release) => {
+            Ok(ShareRelease::Resume)
         }
-        // Rule 2: the operator saw that the withdraw did not run. The bot withdraws the amount again later.
-        (Some(OpenWithdraw::Submitting { .. }), ReconcileAction::Answer(OperatorDecision::Absent)) => {
-            Ok(ShareRelease {
-                open: None,
-                rest_is_absent: false,
-            })
-        }
-        // Rule 3: a withdraw with an unknown outcome needs an answer, because a plain release could withdraw twice.
-        (Some(OpenWithdraw::Submitting { .. }), _) => Err(format!(
+        (Some(_), _) => Err(format!(
             "row {row_id} has a withdraw with an unknown outcome; answer --landed <withdraw id> or --absent"
         )),
-        // Rule 4: a payout is late. The bot waits for it again from now, without a new withdraw.
-        (
-            Some(OpenWithdraw::Accepted {
-                outflow_id,
-                amount,
-                after_index,
-                ..
-            }),
-            ReconcileAction::Release,
-        ) => Ok(ShareRelease {
-            open: Some(OpenWithdraw::Accepted {
-                outflow_id: outflow_id.clone(),
-                amount: amount.clone(),
-                after_index: *after_index,
-                at: now,
-            }),
-            rest_is_absent: false,
-        }),
-        // Rule 5: no open withdraw. The bot withdraws the amount that is still held.
-        (None, ReconcileAction::Release) => Ok(ShareRelease {
-            open: None,
-            rest_is_absent: false,
-        }),
-        // Rule 6: no open withdraw, and the operator saw that the position is empty. The row goes to the swap with the amount that arrived.
-        (None, ReconcileAction::Answer(OperatorDecision::Absent)) => Ok(ShareRelease {
-            open: None,
-            rest_is_absent: true,
-        }),
-        // Rule 7: an answer that does not fit the open withdraw.
+        (None, ReconcileAction::Answer(OperatorDecision::Absent)) => Ok(ShareRelease::WriteOffRest),
         _ => Err(format!("row {row_id} has no open question for this answer; use --release")),
     }
 }
@@ -669,16 +511,6 @@ mod tests {
             amount: Nat::from(40_000u64),
             shares_before: Nat::from(777u64),
             expiry_timestamp: Some(61),
-            after_index: 5,
-            at: 1,
-        }
-    }
-
-    fn accepted() -> OpenWithdraw {
-        OpenWithdraw::Accepted {
-            outflow_id: "withdraw_3".to_string(),
-            amount: Nat::from(40_000u64),
-            after_index: 5,
             at: 1,
         }
     }
@@ -689,7 +521,6 @@ mod tests {
         })
     }
 
-    /// One row for each pair of open withdraw and operator action. `None` means that the action is refused.
     /// Each kind of mismatch names its own place to look, and a successful receipt has no refusal.
     #[test]
     fn a_payout_mismatch_refusal_names_where_the_collateral_may_be() {
@@ -719,55 +550,17 @@ mod tests {
     }
 
     #[test]
-    fn share_release_follows_its_rules_in_order() {
-        let proof = crate::liquidation::share_position_adapter::WithdrawAccepted {
-            accepted_at: None,
-            outflow_id: "withdraw_9".into(),
-            amount: 35_000u64.into(),
-        };
-        let capped = share_release("7", Some(&submitting()), &landed(), Some(proof), 100).unwrap();
-        assert!(matches!(capped.open, Some(OpenWithdraw::Accepted { amount, .. }) if amount == 35_000u64));
-        let (landed, absent, release) = (
-            landed(),
-            ReconcileAction::Answer(OperatorDecision::Absent),
-            ReconcileAction::Release,
+    fn unverified_answers_never_count_as_debits() {
+        let open = submitting();
+        let absent = ReconcileAction::Answer(OperatorDecision::Absent);
+        assert!(share_release("7", Some(&open), &landed()).is_err());
+        assert!(share_release("7", None, &landed()).is_err());
+        assert!(share_release("7", Some(&open), &ReconcileAction::Release).is_err());
+        assert_eq!(share_release("7", Some(&open), &absent).unwrap(), ShareRelease::Resume);
+        assert_eq!(share_release("7", None, &absent).unwrap(), ShareRelease::WriteOffRest);
+        assert_eq!(
+            share_release("7", None, &ReconcileAction::Release).unwrap(),
+            ShareRelease::Resume
         );
-        let wait_for = |id: &str| {
-            Some(ShareRelease {
-                open: Some(OpenWithdraw::Accepted {
-                    outflow_id: id.to_string(),
-                    amount: Nat::from(40_000u64),
-                    after_index: 5,
-                    at: 100,
-                }),
-                rest_is_absent: false,
-            })
-        };
-        let no_open = |rest_is_absent: bool| {
-            Some(ShareRelease {
-                open: None,
-                rest_is_absent,
-            })
-        };
-        let (withdraw_again, swap_what_arrived) = (|| no_open(false), || no_open(true));
-        #[rustfmt::skip]
-        let cases = [
-            ("rule 1: unknown outcome, landed", Some(submitting()), &landed, None),
-            ("rule 2: unknown outcome, absent", Some(submitting()), &absent, withdraw_again()),
-            ("rule 3: unknown outcome, release", Some(submitting()), &release, None),
-            ("rule 4: late payout, release", Some(accepted()), &release, wait_for("withdraw_3")),
-            ("rule 5: nothing open, release", None, &release, withdraw_again()),
-            ("rule 6: nothing open, absent", None, &absent, swap_what_arrived()),
-            ("rule 7: late payout, landed", Some(accepted()), &landed, None),
-            ("rule 7: late payout, absent", Some(accepted()), &absent, None),
-            ("rule 7: nothing open, landed", None, &landed, None),
-        ];
-        for (name, open, action, expected) in cases {
-            assert_eq!(
-                share_release("7", open.as_ref(), action, None, 100).ok(),
-                expected,
-                "{name}"
-            );
-        }
     }
 }

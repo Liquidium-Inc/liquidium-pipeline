@@ -181,7 +181,6 @@ fn an_unresolved_manual_withdrawal_leaves_the_remaining_shares_for_liquidation()
         shares_before: Some(100u8.into()),
         amount: 30u8.into(),
         expiry: 100,
-        after_index: 41,
     };
     let before = journal.store.position_checkpoint(journal.key).unwrap();
     journal.store.save_withdrawal(&withdrawal, &before).unwrap();
@@ -784,7 +783,6 @@ fn manual_withdrawal_rechecks_concurrent_claims_before_saving() {
         shares_before: Some(100u8.into()),
         amount: 100u8.into(),
         expiry: 100,
-        after_index: 41,
     };
     journal.offer("new-claim", 4, 20).unwrap();
     let error = journal.store.save_withdrawal(&operation, &before).unwrap_err();

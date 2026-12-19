@@ -229,7 +229,6 @@ fn expect_legacy_position(agent: &mut MockPipelineAgent) {
 fn position_reader(agent: Arc<MockPipelineAgent>) -> LendingSharePositions<MockPipelineAgent> {
     LendingSharePositions::new(
         agent,
-        Arc::new(liquidium_pipeline_connectors::backend::ledger_history_backend::MockLedgerHistoryBackend::new()),
         lending(),
         caller(),
     )

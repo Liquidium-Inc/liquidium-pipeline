@@ -212,8 +212,9 @@ pub(super) fn submit_withdraw(
                     return;
                 }
             };
-            app.withdraw.in_flight = true;
-            app.withdraw.supply_request = Some(request.clone());
+            if !app.begin_supply_submission(&request) {
+                return;
+            }
             let id = request.id.clone();
             let socket = PathBuf::from(&app.config.control_socket);
             let backend = app.config.supply_backend;

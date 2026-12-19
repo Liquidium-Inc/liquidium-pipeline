@@ -154,13 +154,13 @@ See [`config.env`](config.env) for the complete, annotated list of configuration
 
 - **Monitoring:** `WATCHDOG_WEBHOOK` sends JSON POST alerts; `SLACK_WEBHOOK_URL` enables Slack alerts for low balances (`LOW_BALANCE_THRESHOLDS`, `BALANCE_CHECK_EXCLUDE`), lifecycle changes, and finalized liquidations (tagged with `BOT_NAME`).
 - **Bad debt:** `BUY_BAD_DEBT=true` also repays unprofitable and zero-collateral debt (a zero-collateral repayment can lose the full repaid amount); `MULTI_VENUE_BAD_DEBT_MIN_NET_EDGE_BPS` (default `-500`) only governs swap planning afterwards. Normal settlement uses `MULTI_VENUE_SETTLEMENT_MIN_NET_EDGE_BPS` (default `-150`).
-- **Share payout:** `SHARE_PAYOUT_ENABLED` (default `true`) takes collateral as pool supply shares when free liquidity is below seized collateral plus `SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS` (default `500`), then withdraws when liquidity returns.
+- **Share payout:** `SHARE_PAYOUT_ENABLED` (default `true`) takes collateral as pool supply shares when free liquidity is below seized collateral plus `SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS` (default `500`), then withdraws when liquidity returns unless the shares stay in the funding position.
   - **No cap & price risk:** nothing caps total held shares; watch `share_holding_total`, `share_holding_total_usd`, and low-balance alerts. Turning `SHARE_PAYOUT_ENABLED=false` stops new share liquidations while still withdrawing existing held rows.
 
 - **Funding order.** Set `LIQUIDATION_PREFERENCE=wallet,supply`, `supply,wallet`, or a single source. The bot uses the largest feasible repayment from one source, breaking ties in configured order. It recalculates collateral and profit for smaller offers. An unresolved repayment excludes only another attempt on the same borrower and debt pool and the funds claimed by that request.
 - **Supply account.** The bot uses the ICP caller's registered lending profile. Set `LIQUIDATION_FUNDING_PROFILE` to pin it. The profile must have no outstanding debt, differ from the borrower, and cover the full offer in the debt asset. Frozen pools can still qualify for supply-funded liquidations.
 - **Supply authorization.** `SUPPLY_COLLATERAL_SLIPPAGE_BPS` defaults to `500` and applies to gross collateral after share rounding. `SUPPLY_LIQUIDATION_EXPIRY_SECS` defaults to `120` and accepts `1` to `300` seconds. Emergency-pause permissions apply to the caller principal.
-- **Replenishment.** Supply-funded liquidations return debt tokens and profit to Resupply. The worker supplies the available balance, including external transfers, late payouts and returned funds. It retries on subsequent ticks, even after a restart or without another liquidation. A full or frozen pool leaves the funds in Resupply and the pool available for other operations. The next position read includes newly credited shares.
+- **Replenishment.** Supply-funded liquidations return debt tokens to Resupply. Same-asset share collateral stays supplied. The worker supplies the available balance, including external transfers, late payouts and returned funds. It retries on subsequent ticks, even after a restart or without another liquidation. A full or frozen pool leaves the funds in Resupply and the pool available for other operations. The next position read includes newly credited shares.
 
 ### Parked Rows & Operator Reconciliation
 
@@ -181,13 +181,13 @@ Common share-payout park cases:
 
 | Case | What to check | Action |
 |---|---|---|
-| Withdraw outcome unknown | Did the liquidator profile's pool position shrink? Is there a transfer from the pool? | `--landed <withdraw_id>` if it ran, or `--absent` if it did not. Plain `--release` is refused to prevent double-withdraw. |
+| Withdraw outcome unknown | Check the signed request status and matching Lending outflow. | `--landed <withdraw_id>` if it ran, or `--absent` if it did not. Plain `--release` is refused to prevent double-withdraw. |
 | Trader shortfall for 30 minutes | Check the payout or withdrawal IDs, current Trader balance and competing debits. | After funding, use `--release` to queue only the swap. |
-| No-swap payout missing after 60 minutes | Pool canister and ledger history | `--release` to resume waiting (does not withdraw again). |
+| Pool checks failed after 30 minutes | Check the outflow ID, pool subaccount and destination ledger. | Investigate delivery with the pool operator. Do not repeat the withdrawal. |
 | Position empty, row still expects tokens | Lending profile position and withdraw history | `--absent` if empty (uses the accepted swap budget if available), or `--release` to re-check. |
 | Credited profile mismatch | Lending position and liquidation result | Reconcile position and transfers before releasing. |
 
-An uncertain share debit keeps its reservation. An accepted withdrawal has already burned shares, so a late token payout alone does not reserve them again. For a withdrawal without a swap, use `--landed <payout_block>` for a proven transfer or `--close-payout <reason>` to close an accepted payout without claiming a token credit. A combined payout must account for its entire fee and all contributing withdrawals.
+An uncertain share debit keeps its reservation. Check the original request and Lending outflow before using `--landed <withdraw_id>` or `--absent`. Acceptance ends the debit reservation. A late or combined payout never triggers another withdrawal.
 
 **Interrupted liquidation calls** carry an intent UUID in the `liquidation-call-unanswered` alert. Use that ID to inspect the request. The `liquidator reconcile` command needs a liquidation row, which may not exist yet.
 
@@ -291,15 +291,19 @@ For a timed-out supply submission, reconcile the original ingress request ID. Ke
 
 Supply-funded liquidations and manual withdrawals use the live position less held collateral and pending debits. An outside deposit or withdrawal changes the next quote. A pending debit stays reserved until its outcome is known, even if the balance has already fallen. The bot checks the journal again before sending and skips a stale read if a debit settled in the meantime.
 
-When Lending confirms a share payout, the bot reserves up to one share per native base unit in the receipt. For example, a position of 130 shares with a receipt for 30 leaves 100 available. If the matching `LiquidationSharesCredited` event reports 25 shares, the reservation drops to 25 and 105 become available. The watcher waits for that event before withdrawing collateral. It saves the signed withdrawal and its share claim together, then checks the saved row before writing a recovery result. Shares worth at most ten transfer fees stay supplied when there is no open withdrawal. Closing the holding releases the remaining shares for the next position read. A closed payout with no tokens creates no refill.
+When Lending confirms a share payout, the bot reserves up to one share per native base unit in the receipt. For example, a position of 130 shares with a receipt for 30 leaves 100 available. If the matching `LiquidationSharesCredited` event reports 25 shares, the reservation drops to 25 and 105 become available. The watcher waits for that event before withdrawing collateral. It saves the signed withdrawal and its share claim together, then checks the saved row before writing a recovery result. Shares worth at most ten transfer fees stay supplied when there is no open withdrawal. Closing the holding releases the remaining shares for the next position read.
 
-A manual withdrawal of `all` uses only free shares. Once Lending accepts a withdrawal the bot tracks its payout separately. A direct payout must match its memo. A combined sweep must account for every input and the actual fee, including any balance carried over from a skipped sweep. The journal saves all members together. Closing an unresolved payout records a reason without reporting any tokens received.
+A manual withdrawal of `all` uses only free shares. The journal saves the signed request before submission. `Accepted` means Lending confirmed the share debit and assigned an outflow ID. Check Main for actual delivery. Submitting the unchanged TUI form again reuses its request ID. Reopen the form to make a new withdrawal.
+
+For an unknown manual debit use `liquidator supply-reconcile <id> landed <outflow_id>` after verifying the Lending outflow. Use `absent` only if the request has expired and you have established that it never ran. For a deposit, `landed` still takes a funding ledger block.
 
 Main funding starts with a fresh ledger balance. The bot subtracts pending wallet repayments, Main sends, manual deposits from Main and their fees. For example, a balance of 70 with a pending 30 leaves 40 available until the outcome is confirmed. A top-up is available on the next fresh read. The existing `liquidation_intents` journal also records Main sends and approval fees under separate statuses so the liquidation worker skips them.
 
-Wallet-funded liquidations return debt tokens to Main. Supply-funded liquidations return them to Resupply. If the collateral is already the debt asset, the token payout or share withdrawal goes directly to that wallet. Otherwise Trader receives the collateral and the swap sends the output to the chosen wallet.
+Wallet-funded liquidations return debt tokens to Main. Supply-funded liquidations return debt tokens to Resupply. For same-asset share collateral, the wallet-funded path withdraws to Main. The supply-funded path verifies the share credit and releases it for reuse in the funding position without withdrawing or paying transfer fees. Same-asset token payouts still go to the corresponding wallet. Cross-asset collateral goes to Trader for a swap.
 
-For a share swap the worker records each accepted slice and its destination. It budgets one fee for a direct ICP payout and two for a payout via a pool subaccount. A combined payout can leave fee savings in Trader.
+The worker records each accepted slice and its destination. It budgets one fee for a direct ICP payout and two for a payout via a pool subaccount. Combined sweeps can leave extra funds in the receiving wallet. For subaccount payouts, the worker calls `check_subaccount` after 1, 5, 15 and 30 minutes until the first success. A successful check stops retries without confirming delivery.
+
+For share collateral without a swap, the profit estimate uses the retained value or accepted amounts less budgeted fees, actual debt repaid and applicable funding costs. The CSV records `Estimated` with the estimate in `expected_profit` and an empty `realized_profit`. The TUI shows estimates separately and excludes them from realized profit and its comparison with expected profit. Spending still requires a fresh balance or position read.
 
 Token payouts and accepted share withdrawals use one swap queue for both funding sources. Trader can spend its fresh ledger balance less outstanding debits for committed routes, recovery transfers and manual deposits. A pending payout or a quote in progress leaves the balance available. For example, with 20 ICP available, a swap waiting for 30 ICP leaves a 10 ICP swap free to proceed.
 

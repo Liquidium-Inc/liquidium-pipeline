@@ -199,7 +199,6 @@ async fn park_unresumable_row(db: &SqliteWalStore, row_id: &str, reason: String)
 fn share_positions(ctx: &PipelineContext) -> Arc<dyn SharePositions> {
     Arc::new(LendingSharePositions::new(
         ctx.agent.clone(),
-        Arc::new(IndexLedgerHistory::new(ctx.agent.clone())),
         ctx.config.lending_canister,
         ctx.config.liquidator_principal,
     ))
@@ -653,7 +652,7 @@ pub async fn run_liquidation_loop(sock_path: PathBuf) -> ExitCode {
             config.trader_principal,
             config.liquidator_principal,
         )
-        .with_payouts(supply_operations.clone());
+        .with_supply(supply_operations.clone());
         match slack_watchdog.clone() {
             Some(watchdog) => watcher.with_watchdog(watchdog),
             None => watcher,

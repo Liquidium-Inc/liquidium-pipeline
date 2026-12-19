@@ -38,15 +38,11 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
 
     /// Hands the finalizer a budget after all material slices have been debited.
     pub(super) async fn release(&self, entry: &mut HeldRow) -> Result<(), String> {
-        let budget = if !entry.holding.withdrawals.is_empty() {
-            entry.holding.net_withdrawals()
-        } else {
-            entry.holding.arrived.clone()
-        };
+        let budget = entry.holding.net_withdrawals();
         if budget == 0u8 {
             let rest = entry.holding.remaining();
             if entry.holding.open.is_some() || rest > Self::min_withdraw(entry) {
-                return self.park(entry, "withdraw", "no confirmed payout".into()).await;
+                return self.park(entry, "withdraw", "no accepted withdrawal".into()).await;
             }
             let note = format!(
                 "retained {} as supplied capital, no tokens to swap",
@@ -55,12 +51,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             entry.holding.written_off += rest;
             entry.holding.last_note = Some(note);
             entry.holding.released_at = Some(now_ts());
-            let status = if entry.holding.unresolved_payouts.is_empty() {
-                ResultStatus::Succeeded
-            } else {
-                ResultStatus::FailedPermanent
-            };
-            return self.persist_holding(entry, status, None, None).await;
+            return self.persist_holding(entry, ResultStatus::Succeeded, None, None).await;
         }
         entry.holding.written_off += entry.holding.remaining();
         let now = now_ts();

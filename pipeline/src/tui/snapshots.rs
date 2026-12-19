@@ -4,7 +4,6 @@ use std::sync::Arc;
 use candid::Principal;
 use chrono::Local;
 use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use liquidium_pipeline_core::{
     tokens::{
         asset_id::AssetId,
@@ -116,7 +115,6 @@ pub(super) async fn fetch_supplies_snapshot(
     let profile = account.profile;
     let positions = LendingSharePositions::new(
         ctx.agent.clone(),
-        Arc::new(IndexLedgerHistory::new(ctx.agent.clone())),
         ctx.config.lending_canister,
         ctx.config.liquidator_principal,
     );

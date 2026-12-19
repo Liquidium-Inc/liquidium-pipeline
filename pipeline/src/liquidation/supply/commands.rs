@@ -3,7 +3,7 @@ use super::{
     CLOCK_MARGIN_SECS, LEDGER_WINDOW_SECS, SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyPhase,
     SupplyRequest, supply_lock,
 };
-use crate::{outbound::driver::OperatorDecision, persistance::supply_records::SupplyPayoutConflict, utils::now_ts};
+use crate::{outbound::driver::OperatorDecision, utils::now_ts};
 use std::time::Duration;
 
 const MAX_OPERATION_ID_LEN: usize = 64;
@@ -11,7 +11,6 @@ const MAX_AMOUNT_TEXT_LEN: usize = 100;
 
 /// Carries only commands that change saved state while holding the pool lock.
 enum SupplyUpdate {
-    ClosePayout(String),
     Recheck,
     Refunded { receipt: String },
     Resolve { decision: OperatorDecision },
@@ -20,9 +19,6 @@ enum SupplyUpdate {
 pub(super) fn storage_error(error: anyhow::Error) -> SupplyError {
     if let Some(error) = error.downcast_ref::<SupplyError>() {
         return error.clone();
-    }
-    if let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() {
-        return SupplyError::Invalid(conflict.to_string());
     }
     SupplyError::Storage(error.to_string())
 }
@@ -35,7 +31,6 @@ impl SupplyOperations {
             return Err(SupplyError::Invalid("operation id must be a UUID".into()));
         }
         let update = match command {
-            SupplyCommand::ClosePayout { reason, .. } => SupplyUpdate::ClosePayout(reason),
             SupplyCommand::Submit(request) => return self.submit(request).await,
             SupplyCommand::Status { .. } => return self.load_operation(&id),
             SupplyCommand::Recheck { .. } => SupplyUpdate::Recheck,
@@ -82,25 +77,6 @@ impl SupplyOperations {
             ));
         }
         match update {
-            SupplyUpdate::ClosePayout(reason) => {
-                let SupplyPhase::AwaitingPayout {
-                    amount,
-                    outflow_id,
-                    after_index,
-                } = operation.reviewed_phase()?.clone()
-                else {
-                    return Err(SupplyError::Invalid("only an accepted payout can be closed".into()));
-                };
-                if reason.trim().is_empty() {
-                    return Err(SupplyError::Invalid("provide a reason for closing the payout".into()));
-                }
-                operation.phase = SupplyPhase::PayoutUnresolved {
-                    after_index,
-                    outflow_id,
-                    amount,
-                    reason,
-                };
-            }
             SupplyUpdate::Recheck => operation.recheck(),
             SupplyUpdate::Refunded { receipt } => operation.confirm_refund(receipt)?,
             SupplyUpdate::Resolve { decision } => self.resolve_review(&mut operation, decision).await?,
@@ -188,18 +164,9 @@ impl SupplyOperations {
                 }
                 return Ok(());
             }
-            SupplyPhase::AwaitingPayout {
-                amount,
-                outflow_id,
-                after_index,
-            } => {
-                return self
-                    .confirm_payout_block(operation, &amount, &outflow_id, after_index, &receipt)
-                    .await;
-            }
             _ => {
                 return Err(SupplyError::Invalid(
-                    "this phase has no pending funding, withdrawal, or payout to confirm".into(),
+                    "this phase has no pending funding or withdrawal to confirm".into(),
                 ));
             }
         };

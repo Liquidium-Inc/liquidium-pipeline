@@ -19,7 +19,6 @@ pub struct ReconcileRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReconcileAction {
-    ClosePayout(String),
     /// Lists the legs and their open questions. It changes nothing.
     Show,
     /// Releases a parked leg that has no open question.

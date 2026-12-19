@@ -2,11 +2,10 @@ use super::*;
 use crate::{
     liquidation::{
         share_position_adapter::SharePosition, supply_reservations::SupplyPositionKey,
-        supply_service::state::WithdrawalPayout,
     },
     persistance::{
         LiquidationIntentStatus, ResultStatus, ShareHolding,
-        supply_records::{HoldingScope, SupplyPayoutConflict, WithdrawalAttribution},
+        supply_records::{HoldingScope, WithdrawalAttribution},
     },
 };
 use crate::outbound::driver::LedgerTransferAttempt;
@@ -67,36 +66,6 @@ fn free_shares(wal: &SqliteWalStore, pool: Principal) -> anyhow::Result<Nat> {
         .withdrawal_capacity(&wal.position_checkpoint(key(pool))?, &position())?
         .available_shares()
         .clone())
-}
-
-fn awaiting_payout(wal: &SqliteWalStore, pool: Principal, ledger: u8, outflow: &str) -> SupplyOperation {
-    let mut request = request();
-    request.pool = pool;
-    request.action = SupplyAction::Withdraw;
-    let mut op = save_new(wal, request);
-    op.token = Some(ChainToken::Icp {
-        ledger: Principal::from_slice(&[ledger]),
-        symbol: "ICP".into(),
-        decimals: 8,
-        fee: Nat::from(1u8),
-    });
-    op.phase = SupplyPhase::AwaitingPayout {
-        amount: Nat::from(100u8),
-        outflow_id: outflow.into(),
-        after_index: 41,
-    };
-    wal.save_supply_operation(&op).unwrap();
-    op
-}
-
-fn payout_claim(op: &mut SupplyOperation, block: u64, memo: &[u8]) {
-    op.withdrawal_payout = Some(WithdrawalPayout {
-        outflow_id: op.payout_outflow_id().unwrap().into(),
-        memo: Some(memo.to_vec()),
-    });
-    op.phase = SupplyPhase::Completed {
-        receipt: block.to_string(),
-    };
 }
 
 #[test]
@@ -186,7 +155,6 @@ fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
         shares_before: Some(200u8.into()),
         amount: Nat::from(100u64),
         expiry: 123456,
-        after_index: 42,
     };
     assert!(wal.save_withdrawal(&op, &before).is_err());
     op.withdrawal_claim = Some((Principal::anonymous(), 100u8.into()));
@@ -202,7 +170,6 @@ fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
         operations[0].phase,
         SupplyPhase::Withdrawing {
             expiry: 123456,
-            after_index: 42,
             ..
         }
     ));
@@ -359,70 +326,6 @@ fn recovered_scope_keeps_other_pools_open_after_a_restart() {
 }
 
 #[test]
-fn an_accepted_payout_releases_the_pool_and_an_old_recheck_does_not_take_it_back() {
-    let (_file, wal) = journal();
-    let mut op = save_new(&wal, request());
-    op.phase = SupplyPhase::AwaitingPayout {
-        amount: Nat::from(100u8),
-        outflow_id: "withdraw_7".into(),
-        after_index: 10,
-    };
-    wal.save_supply_operation(&op).unwrap();
-    assert!(!wal.supply_pool_busy(pool()).unwrap());
-    assert!(op.can_advance());
-    op.park("ledger unreachable");
-    wal.save_supply_operation(&op).unwrap();
-    assert!(!wal.supply_pool_busy(pool()).unwrap());
-    assert!(!op.can_advance());
-    assert!(
-        matches!(wal.supply_operation(&op.request.id).unwrap().unwrap().phase, SupplyPhase::NeedsReview { previous, .. } if matches!(*previous, SupplyPhase::AwaitingPayout { .. }))
-    );
-    let newer = save_new(&wal, request());
-    op.recheck();
-    wal.save_supply_operation(&op).unwrap();
-    assert!(wal.supply_pool_busy(pool()).unwrap());
-    op.phase = SupplyPhase::Completed {
-        receipt: "withdraw_7".into(),
-    };
-    wal.save_supply_operation(&op).unwrap();
-    assert!(wal.supply_pool_busy(pool()).unwrap());
-    assert_eq!(wal.active_supply_operations().unwrap()[0].request.id, newer.request.id);
-}
-
-#[test]
-fn accepted_payouts_remain_visible_without_reserving_the_pool_after_restart() {
-    let (file, wal) = journal();
-    let path = file.path().to_str().unwrap();
-    for (pool, parked) in [(pool(), false), (Principal::from_slice(&[99]), true)] {
-        let mut next = request();
-        next.pool = pool;
-        let mut operation = save_new(&wal, next);
-        operation.phase = SupplyPhase::AwaitingPayout {
-            amount: Nat::from(100u8),
-            outflow_id: "withdraw_7".into(),
-            after_index: 10,
-        };
-        if parked {
-            operation.park("ledger unreachable");
-        }
-        wal.save_supply_operation(&operation).unwrap();
-    }
-    drop(wal);
-    let reopened = SqliteWalStore::new(path).unwrap();
-    let operations = reopened.active_supply_operations().unwrap();
-    assert_eq!(operations.len(), 2);
-    assert_eq!(reopened.recent_supply_operations().unwrap().len(), 2);
-    assert!(operations[0].can_advance());
-    assert!(!operations[1].can_advance());
-    for operation in operations {
-        assert!(!reopened.supply_pool_busy(operation.request.pool).unwrap());
-        let mut next = request();
-        next.pool = operation.request.pool;
-        save_new(&reopened, next);
-    }
-}
-
-#[test]
 fn read_only_clients_cannot_create_or_update_operations() {
     let (file, wal) = journal();
     let path = file.path().to_str().unwrap();
@@ -510,92 +413,23 @@ fn a_read_only_old_database_has_empty_supply_history_until_local_initialization(
 }
 
 #[test]
-fn original_completed_withdrawals_protect_ledger_blocks_across_pools_and_restarts() {
-    let (file, wal) = journal();
-    let mut first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
-    first.phase = SupplyPhase::Completed { receipt: "42".into() };
-    wal.save_supply_operation(&first).unwrap();
-    drop(wal);
-
-    let wal = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
-    let mut other = awaiting_payout(&wal, Principal::from_slice(&[52]), 11, "withdraw_8");
-    payout_claim(&mut other, 42, b"stuck_profile");
-    let conflict = wal.save_supply_operation(&other).unwrap_err();
-    assert_eq!(
-        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
-        first.request.id
-    );
-    let saved = wal.supply_operation(&other.request.id).unwrap().unwrap();
-    assert_eq!(saved.payout_outflow_id(), Some("withdraw_8"));
-
-    let mut different_ledger = awaiting_payout(&wal, pool(), 12, "withdraw_9");
-    payout_claim(&mut different_ledger, 42, b"stuck_profile");
-    wal.save_supply_operation(&different_ledger).unwrap();
-    wal.save_supply_operation(&different_ledger).unwrap();
-}
-
-#[test]
-fn payout_attribution_rejects_another_outflows_memo_even_on_an_unclaimed_block() {
-    let (_file, wal) = journal();
-    let mut first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
-    first.park("awaiting confirmation");
-    wal.save_supply_operation(&first).unwrap();
-    let mut second = awaiting_payout(&wal, pool(), 11, "withdraw_8");
-    payout_claim(&mut second, 42, b"withdraw_7");
-    let conflict = wal.save_supply_operation(&second).unwrap_err();
-    assert_eq!(
-        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
-        first.request.id
-    );
-
-    payout_claim(&mut first, 43, b"stuck_profile");
-    wal.save_supply_operation(&first).unwrap();
-    let conflict = wal.save_supply_operation(&second).unwrap_err();
-    assert_eq!(
-        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
-        first.request.id
-    );
-
-    second.withdrawal_payout.as_mut().unwrap().memo = Some(b"stuck_profile".to_vec());
-    wal.save_supply_operation(&second).unwrap();
-}
-
-#[test]
-fn simultaneous_payout_completions_can_only_claim_a_block_once() {
-    let (file, wal) = journal();
-    let path = file.path().to_str().unwrap();
-    let first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
-    let second = awaiting_payout(&wal, Principal::from_slice(&[52]), 11, "withdraw_8");
-    let other_connection = SqliteWalStore::new(path).unwrap();
-    let barrier = std::sync::Barrier::new(2);
-    let results = std::thread::scope(|scope| {
-        let start = |connection: SqliteWalStore, mut operation| {
-            let barrier = &barrier;
-            scope.spawn(move || {
-                payout_claim(&mut operation, 42, b"stuck_profile");
-                barrier.wait();
-                connection.save_supply_operation(&operation)
-            })
-        };
-        let first = start(wal, first);
-        let second = start(other_connection, second);
-        [first.join().unwrap(), second.join().unwrap()]
-    });
-    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-    let error = results.into_iter().find_map(Result::err).unwrap();
-    assert!(error.downcast_ref::<SupplyPayoutConflict>().is_some());
-}
-
-#[test]
 fn history_includes_a_tracked_operation_that_finishes_outside_the_recent_window() {
     let (_file, wal) = journal();
-    let mut tracked = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    let mut tracked = save_new(&wal, request());
     for index in 0..25 {
-        let mut newer = awaiting_payout(&wal, pool(), 11, &format!("new_{index}"));
-        payout_claim(&mut newer, 100 + index, &[]);
+        let mut newer = save_new(
+            &wal,
+            SupplyRequest {
+                pool: Principal::from_slice(&[100 + index]),
+                ..request()
+            },
+        );
+        newer.phase = SupplyPhase::Completed {
+            receipt: index.to_string(),
+        };
         wal.save_supply_operation(&newer).unwrap();
     }
-    payout_claim(&mut tracked, 42, &[]);
+    tracked.phase = SupplyPhase::Completed { receipt: "42".into() };
     wal.save_supply_operation(&tracked).unwrap();
 
     assert!(
@@ -644,78 +478,6 @@ fn a_refill_must_cover_both_fees_and_mint_shares() {
 }
 
 #[test]
-fn a_sweep_commits_all_outflows_once_or_none() {
-    for close_second in [false, true] {
-        use crate::liquidation::withdrawal_payout::{PayoutQuery, sweep::Contribution};
-        use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, LedgerTransfer};
-        let (_file, wal) = journal();
-        let first = awaiting_payout(&wal, pool(), 11, "first");
-        let mut second = awaiting_payout(&wal, pool(), 11, "second");
-        if close_second {
-            second.phase = SupplyPhase::PayoutUnresolved {
-                after_index: 41,
-                outflow_id: "second".into(),
-                amount: 100u8.into(),
-                reason: "closed before sweep".into(),
-            };
-            wal.save_supply_operation(&second).unwrap();
-        }
-        let query = PayoutQuery::for_withdrawal(
-            first.token.clone().unwrap(),
-            pool(),
-            first.owner,
-            "first".into(),
-            41,
-            &100u8.into(),
-        );
-        let input = |index, name: &str| Contribution {
-            net: Nat::from(98u8),
-            fee: Nat::from(1u8),
-            input: LedgerTransfer {
-                index,
-                from: LedgerParty::Account(pool().into()),
-                to: LedgerParty::Account(first.owner.into()),
-                amount: Nat::from(99u8),
-                memo: Some(name.as_bytes().to_vec()),
-                timestamp_nanos: None,
-            },
-        };
-        let settle = |name| {
-            wal.settle_payout(
-                &first.ic_url,
-                first.lending_canister,
-                first.owner,
-                first.owner,
-                &query,
-                50,
-                vec![input(42, "first"), input(43, name)],
-            )
-            .unwrap()
-        };
-        assert!(!settle("missing"));
-        assert!(wal.supply_operation(&first.request.id).unwrap().unwrap().active());
-        assert!(settle("second"));
-        assert!(!settle("second"));
-        assert!(wal.save_supply_operation(&first).is_err());
-        let mut stale = first.clone();
-        stale.park("payout check timed out");
-        assert!(wal.save_supply_operation(&stale).is_err());
-        let completed = wal.supply_operation(&first.request.id).unwrap().unwrap();
-        assert!(matches!(completed.phase, SupplyPhase::Completed { receipt } if receipt == "50"));
-        for id in [&first.request.id, &second.request.id] {
-            let saved = wal.supply_operation(id).unwrap().unwrap();
-            assert!(!saved.active());
-            wal.save_supply_operation(&saved).unwrap();
-        }
-        let saved = wal.supply_operation(&second.request.id).unwrap().unwrap();
-        assert_eq!(
-            matches!(saved.phase, SupplyPhase::PayoutUnresolved { .. }),
-            close_second
-        );
-    }
-}
-
-#[test]
 fn fresh_positions_reflect_external_deposits_and_withdrawals_while_a_claim_is_pending() {
     let (_file, wal) = journal();
     let key = key(pool());
@@ -744,7 +506,6 @@ fn fresh_positions_reflect_external_deposits_and_withdrawals_while_a_claim_is_pe
         shares_before: Some(200u8.into()),
         amount: 30u8.into(),
         expiry: 100,
-        after_index: 1,
     };
     wal.save_withdrawal(&withdrawal, &before).unwrap();
     wal.save_supply_operation(&withdrawal).unwrap();
@@ -818,7 +579,6 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
         shares_before: Some(100u8.into()),
         amount: 40u8.into(),
         expiry: 1_000,
-        after_index: 42,
     };
     op.token = Some(ChainToken::Icp {
         ledger: pool(),
@@ -884,7 +644,6 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
         shares_before: Some(100u8.into()),
         amount: 80u8.into(),
         expiry: 1_000,
-        after_index: 43,
     };
     next.withdrawal_claim = Some((key.profile, 80u8.into()));
     next.withdrawal_ingress = Some(ic_agent::RequestId::new(&[4; 32]));

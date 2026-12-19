@@ -484,6 +484,20 @@ impl App {
         Ok(request)
     }
 
+    /// Reuses a cached acceptance so an unchanged form never resubmits a completed debit.
+    pub(super) fn begin_supply_submission(&mut self, request: &SupplyRequest) -> bool {
+        if let Some(Ok(operation)) = &self.withdraw.supply_result
+            && operation.request == *request
+            && matches!(operation.phase, SupplyPhase::Accepted { .. })
+        {
+            self.push_log("Withdrawal already accepted. Reopen the form for a new request.");
+            return false;
+        }
+        self.withdraw.in_flight = true;
+        self.withdraw.supply_request = Some(request.clone());
+        true
+    }
+
     /// Applies a matching reply without replacing the original request after an unconfirmed send.
     pub(super) fn apply_supply_reply(&mut self, id: &str, reply: Result<SupplyOperation, SupplyError>) {
         let expected = self

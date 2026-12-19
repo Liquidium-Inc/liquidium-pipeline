@@ -504,8 +504,7 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
                 }
                 status_lines.push(Line::from(format!("Outflow: {}", withdrawal.outflow_id)));
             }
-            SupplyPhase::PayoutUnresolved { reason, .. }
-            | SupplyPhase::Rejected { reason }
+            SupplyPhase::Rejected { reason }
             | SupplyPhase::NeedsReview { reason, .. } => {
                 status_lines.push(Line::from(reason.clone()));
             }
@@ -514,22 +513,7 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
             }
             _ => {}
         }
-        if let Some(outflow_id) = operation.payout_outflow_id() {
-            status_lines.push(Line::from(format!("Outflow: {outflow_id}")));
-        }
         status_lines.push(Line::from(format!("Requested amount: {}", operation.request.amount)));
-    }
-    if let Some(pool) = pool {
-        for earlier in app.supply_operations_for_pool(pool) {
-            if let Some(outflow_id) = earlier.payout_outflow_id()
-                && operation.is_none_or(|shown| shown.request.id != earlier.request.id)
-            {
-                status_lines.push(Line::from(format!(
-                    "Unresolved payout: {} ({outflow_id})",
-                    earlier.request.id
-                )));
-            }
-        }
     }
     if pool.is_none()
         && let Some(result) = &app.withdraw.last_result

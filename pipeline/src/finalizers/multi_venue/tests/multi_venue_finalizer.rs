@@ -1600,7 +1600,6 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
                     0,
                 );
                 holding.withdrawn = Nat::from(TOTAL_PAY);
-                holding.arrived = Nat::from(TOTAL_PAY);
                 holding.released_at = Some(crate::utils::now_ts() - 7_200);
                 wrapper.share_holding = Some(holding);
             }
@@ -3238,7 +3237,6 @@ mod share_row_reconcile {
             amount: Nat::from(40_000u64),
             shares_before: Nat::from(777u64),
             expiry_timestamp: Some(61),
-            after_index: 5,
             at: 1,
         }
     }
@@ -3253,67 +3251,6 @@ mod share_row_reconcile {
             ..LiqMetaWrapper::new(receipt.clone())
         });
         (receipt, wal)
-    }
-
-    #[tokio::test]
-    async fn closing_a_missing_payout_retires_only_dust_without_confirmed_proceeds() {
-        let limit = share_request_receipt().request.collateral_asset.fee() * 10u8;
-        let desk = one_venue_finalizer();
-        for (rest, arrived, retire) in [
-            (Nat::default(), 0u8, true),
-            (limit.clone() - 1u8, 0, true),
-            (limit.clone(), 0, true),
-            (limit.clone() + 1u8, 0, false),
-            (limit, 5, false),
-        ] {
-            let (receipt, wal) = parked_holding(Some(OpenWithdraw::Accepted {
-                amount: 40_000u64.into(),
-                outflow_id: "outflow-7".into(),
-                after_index: 5,
-                at: 1,
-            }));
-            let mut wrapper = wal.wrapper();
-            let holding = wrapper.share_holding.as_mut().unwrap();
-            holding.withdrawn = 40_000u64.into();
-            holding.seized = holding.withdrawn.clone() + rest.clone();
-            holding.arrived = arrived.into();
-            wal.replace_wrapper(&wrapper);
-            let close = ReconcileAction::ClosePayout("combined in block 42".into());
-            desk.reconcile(&wal, &request(&receipt, close)).await.unwrap();
-            let holding = wal.wrapper().share_holding.unwrap();
-            assert!(holding.open.is_none());
-            assert_eq!(holding.unresolved_payouts.len(), 1);
-            if retire {
-                assert_eq!(status(&wal), ResultStatus::FailedPermanent);
-                assert_eq!(holding.remaining(), 0u8);
-                assert_eq!(holding.written_off, rest);
-            } else {
-                assert_eq!(status(&wal), ResultStatus::HeldAsShares);
-                assert_eq!(holding.remaining(), rest);
-                assert_eq!(holding.next_try_at, 0);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn show_keeps_the_reason_and_amount_after_closing_a_share_payout() {
-        let amount = Nat::from(40_000u64);
-        let (receipt, wal) = parked_holding(Some(OpenWithdraw::Accepted {
-            amount: amount.clone(),
-            outflow_id: "outflow-7".into(),
-            after_index: 5,
-            at: 1,
-        }));
-        let desk = one_venue_finalizer();
-        let close = ReconcileAction::ClosePayout("combined in block 42".into());
-        desk.reconcile(&wal, &request(&receipt, close)).await.unwrap();
-        let report = desk
-            .reconcile(&wal, &request(&receipt, ReconcileAction::Show))
-            .await
-            .unwrap();
-        let shown = ChainTokenAmount::from_raw(receipt.request.collateral_asset, amount).formatted();
-        assert!(report.contains(&format!("closed payout outflow-7 of {shown}")));
-        assert!(report.contains("combined in block 42"));
     }
 
     #[tokio::test]
@@ -3486,28 +3423,6 @@ mod share_row_reconcile {
         assert_eq!(status(&wal), ResultStatus::OperatorRequired);
         assert_eq!(holding.withdrawn, 0u8);
         assert_eq!(holding.open, Some(unknown_withdraw()));
-    }
-
-    /// The amount already left the position. Thus a release waits for the payout, without a new withdraw.
-    #[tokio::test]
-    async fn a_release_of_a_late_payout_waits_for_it_again() {
-        let late = OpenWithdraw::Accepted {
-            outflow_id: "withdraw_3".to_string(),
-            amount: Nat::from(40_000u64),
-            after_index: 5,
-            at: 1,
-        };
-        let (receipt, wal) = parked_holding(Some(late));
-        one_venue_finalizer()
-            .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
-            .await
-            .expect("release");
-        let holding = wal.wrapper().share_holding.expect("share holding");
-        assert_eq!(status(&wal), ResultStatus::HeldAsShares);
-        assert!(matches!(
-            holding.open,
-            Some(OpenWithdraw::Accepted { ref outflow_id, at, .. }) if outflow_id == "withdraw_3" && at > 1
-        ));
     }
 
     #[tokio::test]

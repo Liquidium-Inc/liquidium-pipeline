@@ -169,7 +169,6 @@ impl Fixture {
                     *expiry = expiry.saturating_sub(secs as u64);
                 }
             }
-            OpenWithdraw::Accepted { at, .. } => *at -= secs,
         }
         encode_meta(&mut row, &wrapper).unwrap();
         self.wal.upsert_result(row).await.unwrap();
@@ -206,7 +205,6 @@ fn indexed_pool(liquidity: u64, deposited: u64, index: Option<Nat>) -> MockShare
             assert_eq!(ledger, position.ledger);
             Ok(position)
         });
-    positions.expect_newest_index().returning(|_, _| Ok(500));
     positions
 }
 
@@ -225,14 +223,6 @@ fn accept(positions: &mut MockSharePositions, expected_ask: u64, amount: u64, ou
                 amount: Nat::from(amount),
             })
         });
-}
-
-fn payout(arrived: Option<u64>) -> MockSharePositions {
-    let mut positions = MockSharePositions::new();
-    positions
-        .expect_arrived()
-        .returning(move |_| Ok(arrived.map(Nat::from)));
-    positions
 }
 
 mod payout_recovery;

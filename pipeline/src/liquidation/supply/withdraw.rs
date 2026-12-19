@@ -1,17 +1,12 @@
 //! Records a manual withdrawal once Lending confirms the debit.
 use super::prepare::{PreparationError, requested_amount};
-use super::{SupplyError, SupplyOperation, SupplyOperations, SupplyPhase};
+use super::{SupplyOperation, SupplyOperations, SupplyPhase};
 use crate::liquidation::share_position_adapter::{
-    PayoutQuery, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure, ledger_of,
+    SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawFailure, ledger_of,
 };
 use crate::utils::now_ts;
-use candid::{Nat, Principal};
+use candid::Principal;
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
-
-enum PayoutLookup {
-    Recent,
-    OperatorVerifiedBlock(u64),
-}
 
 impl SupplyOperations {
     /// Saves the withdrawal intent before sending its one signed request to the pool.
@@ -39,7 +34,7 @@ impl SupplyOperations {
             .shares_for_offer(&amount)
             .map_err(|e| PreparationError::Rejected(e.to_string()))?;
         // Checks liquidity here because this request redeems shares for actual tokens.
-        if amount <= token.fee()
+        if amount <= crate::persistance::AcceptedWithdrawal::payout_fees(ledger, token.fee())
             || amount > position.native
             || amount > self.positions.available_liquidity(pool).await?
         {
@@ -58,7 +53,6 @@ impl SupplyOperations {
             shares_before: Some(position.shares),
             amount,
             expiry,
-            after_index: 0,
         };
         // Keeps the original request queued if another claim used the available shares.
         self.wal.save_withdrawal(&pending, &before).map_err(|e| e.to_string())?;
@@ -141,94 +135,7 @@ impl SupplyOperations {
                 operation.review_expired_withdrawal(now_ts());
                 Ok(())
             }
-            SupplyPhase::AwaitingPayout {
-                amount,
-                outflow_id,
-                after_index,
-            } => {
-                self.check_withdrawal_payout(operation, amount, outflow_id, after_index)
-                    .await
-            }
             _ => Ok(()),
         }
-    }
-
-    /// Completes an accepted withdrawal only after matching its payout to Main.
-    async fn check_withdrawal_payout(
-        &self,
-        operation: &mut SupplyOperation,
-        amount: Nat,
-        outflow_id: String,
-        after_index: u64,
-    ) -> Result<(), String> {
-        let recorded = self
-            .record_payout(operation, &amount, &outflow_id, after_index, PayoutLookup::Recent)
-            .await?;
-        if !recorded && operation.review_due() {
-            operation.park("withdrawal accepted but payout not found; resolve with its ledger block");
-        }
-        Ok(())
-    }
-
-    /// Checks the ledger block an operator identified as this withdrawal's payout.
-    pub(super) async fn confirm_payout_block(
-        &self,
-        operation: &mut SupplyOperation,
-        amount: &Nat,
-        outflow_id: &str,
-        after_index: u64,
-        receipt: &str,
-    ) -> Result<(), SupplyError> {
-        let block = super::ledger_block(receipt)?;
-        if self
-            .record_payout(
-                operation,
-                amount,
-                outflow_id,
-                after_index,
-                PayoutLookup::OperatorVerifiedBlock(block),
-            )
-            .await
-            .map_err(SupplyError::Unavailable)?
-        {
-            return Ok(());
-        }
-        Err(SupplyError::Invalid(
-            "ledger block does not match the saved withdrawal payout".into(),
-        ))
-    }
-
-    async fn record_payout(
-        &self,
-        operation: &mut SupplyOperation,
-        amount: &Nat,
-        outflow_id: &str,
-        after_index: u64,
-        lookup: PayoutLookup,
-    ) -> Result<bool, String> {
-        let Some(token @ ChainToken::Icp { .. }) = &operation.token else {
-            return Err("missing withdrawal ledger".into());
-        };
-        let query = PayoutQuery::for_withdrawal(
-            token.clone(),
-            operation.request.pool,
-            operation.owner,
-            outflow_id.to_owned(),
-            after_index,
-            amount,
-        );
-        let block = match lookup {
-            PayoutLookup::Recent => None,
-            PayoutLookup::OperatorVerifiedBlock(block) => Some(block),
-        };
-        if !self.settle_withdrawal(&query, block).await? {
-            return Ok(false);
-        }
-        *operation = self
-            .wal
-            .supply_operation(&operation.request.id)
-            .map_err(|error| error.to_string())?
-            .ok_or("missing settled operation")?;
-        Ok(true)
     }
 }

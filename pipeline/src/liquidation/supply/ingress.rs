@@ -19,6 +19,14 @@ use liquidium_pipeline_core::{
 };
 
 impl SupplyOperations {
+    pub(crate) fn payout_destination(
+        &self,
+        request: &crate::executors::executor::ExecutorRequest,
+    ) -> candid::Principal {
+        let config = &self.ctx.config;
+        request.share_withdrawal_destination(config.liquidator_principal, config.trader_principal)
+    }
+
     pub(crate) fn sign_withdrawal(
         &self,
         profile: Principal,

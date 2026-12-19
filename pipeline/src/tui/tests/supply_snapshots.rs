@@ -437,12 +437,13 @@ fn short_terminal_keeps_the_complete_operation_id_above_the_review_reason() {
             app.config.ic_url.clone(),
         );
         operation.phase = SupplyPhase::NeedsReview {
-            reason: "Lending accepted the withdrawal but its payout requires manual verification on the token ledger"
+            reason: "Lending did not return a withdrawal receipt and the outflow requires manual verification"
                 .into(),
-            previous: Box::new(SupplyPhase::AwaitingPayout {
+            previous: Box::new(SupplyPhase::Withdrawing {
                 amount: Nat::from(100u8),
-                outflow_id: "withdraw_7".into(),
-                after_index: 41,
+                profile: Principal::anonymous(),
+                shares_before: None,
+                expiry: 1000,
             }),
         };
         app.apply_supply_reply(&request.id, Ok(operation));

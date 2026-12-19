@@ -3,17 +3,15 @@ use super::*;
 use crate::{
     liquidation::{
         supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
-        withdrawal_payout::{PayoutQuery, sweep},
     },
-    persistance::{OpenWithdraw, main_transfers::WalletWithdrawal},
+    persistance::{AcceptedWithdrawal, main_transfers::WalletWithdrawal},
     utils::now_ts,
 };
 use liquidium_pipeline_connectors::{
-    backend::ledger_history_backend::{AccountEntry, LedgerParty, LedgerTransfer},
     outbound::IcpSend,
 };
 use liquidium_pipeline_core::{
-    account::model::ChainAccount, outbound::PreparedSend, tokens::chain_token_amount::ChainTokenAmount,
+    account::model::ChainAccount, outbound::PreparedSend,
 };
 use std::sync::atomic::AtomicUsize;
 
@@ -58,7 +56,6 @@ fn pending_withdrawal(fixture: &Fixture, id: u8) -> SupplyOperation {
         amount: CREDIT.into(),
         shares_before: Some(fixture.chain.balance(pool(0)).into()),
         expiry: now_ts() as u64 + 60,
-        after_index: 1,
     };
     fixture.wal.save_withdrawal(&op, &before).unwrap();
     op
@@ -66,10 +63,16 @@ fn pending_withdrawal(fixture: &Fixture, id: u8) -> SupplyOperation {
 
 fn accept_withdrawal(fixture: &Fixture, op: &mut SupplyOperation) {
     fixture.chain.set(pool(0), fixture.chain.balance(pool(0)) - CREDIT);
-    op.phase = SupplyPhase::AwaitingPayout {
-        amount: CREDIT.into(),
-        outflow_id: op.request.id.clone(),
-        after_index: 1,
+    op.phase = SupplyPhase::Accepted {
+        withdrawal: AcceptedWithdrawal {
+            amount: CREDIT.into(),
+            outflow_id: op.request.id.clone(),
+            pool: pool(0),
+            ledger: ledger(0),
+            destination: op.owner,
+            accepted_at: now_ts(),
+            budgeted_fees: (2 * FEE).into(),
+        },
     };
     fixture.wal.save_supply_operation(op).unwrap();
 }
@@ -86,7 +89,6 @@ fn watcher(fixture: &Fixture, calls: Arc<AtomicUsize>, liquid: bool) -> ShareWit
             assert_eq!((profile, target), (funding_profile(), pool(0)));
             Ok(shares(0, chain.balance(target)))
         });
-    positions.expect_newest_index().returning(|_, _| Ok(1));
     let chain = fixture.chain.clone();
     positions.expect_withdraw().returning(move |_, target, amount, _, _| {
         assert_eq!(amount, CREDIT);
@@ -98,48 +100,8 @@ fn watcher(fixture: &Fixture, calls: Arc<AtomicUsize>, liquid: bool) -> ShareWit
             amount,
         })
     });
-    positions.expect_arrived().returning(|_| Ok(None));
     let owner = fixture.chain.owner();
     ShareWithdrawWatcher::new(fixture.wal.clone(), Arc::new(positions), owner, owner)
-}
-
-fn entry(transfer: LedgerTransfer) -> AccountEntry {
-    AccountEntry {
-        timestamp_nanos: transfer.timestamp_nanos,
-        index: transfer.index,
-        transfer: Some((transfer, Some(FEE.into()))),
-        created_at: None,
-        other: None,
-    }
-}
-
-fn sweep_parts(owner: Principal, names: Vec<String>) -> Vec<sweep::Contribution> {
-    let source = sweep::source(pool(0), owner);
-    let payout = LedgerTransfer {
-        index: 100,
-        from: LedgerParty::Account(source),
-        to: LedgerParty::Account(owner.into()),
-        amount: ((CREDIT - FEE) * names.len() as u64 - FEE).into(),
-        memo: None,
-        timestamp_nanos: None,
-    };
-    let mut entries = vec![entry(payout.clone())];
-    for (i, name) in names.into_iter().enumerate().rev() {
-        entries.push(entry(LedgerTransfer {
-            index: 2 + i as u64,
-            from: LedgerParty::Account(pool(0).into()),
-            to: LedgerParty::Account(source),
-            amount: (CREDIT - FEE).into(),
-            memo: Some(name.into_bytes()),
-            timestamp_nanos: None,
-        }));
-    }
-    let parts = sweep::prove(pool(0), owner, &payout, &entries).unwrap();
-    assert_eq!(
-        payout.amount,
-        parts.iter().map(|p| p.net.0.to_u64().unwrap()).sum::<u64>()
-    );
-    parts
 }
 
 #[tokio::test]
@@ -263,7 +225,7 @@ async fn failed_collateral_does_not_freeze_later_wallet_or_supply_repayments() {
 }
 
 #[tokio::test]
-async fn delayed_equal_payouts_settle_manual_and_watcher_withdrawals_exactly_once() {
+async fn delayed_equal_payouts_never_replay_withdrawals_or_block_new_liquidations() {
     let mut fixture = Fixture::new();
     let count = 20;
     let requests = (0..count)
@@ -307,93 +269,37 @@ async fn delayed_equal_payouts_settle_manual_and_watcher_withdrawals_exactly_onc
     fixture
         .accepted(vec![request(100, Mode::SupplyTokens, 0, 2, CREDIT)], 1)
         .await;
-    let owner = fixture.chain.owner();
-    let query = PayoutQuery::for_withdrawal(token(0), pool(0), owner, manual.request.id.clone(), 1, &CREDIT.into());
-    let pending = fixture
-        .wal
-        .list_by_status(ResultStatus::HeldAsShares, count)
-        .await
-        .unwrap();
-    assert_eq!(pending.len(), count);
-    let mut expected = HashMap::new();
-    for row in pending {
-        let holding = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding.unwrap();
-        let Some(OpenWithdraw::Accepted { outflow_id, .. }) = holding.open else {
-            panic!("expected an accepted withdrawal for {}", row.id);
-        };
-        assert!(expected.insert(outflow_id, row.id).is_none());
-    }
-    let settle = |bad: bool| {
-        let mut names = vec![manual.request.id.clone()];
-        for id in 0..count {
-            let name = if bad && id == count - 1 {
-                "unknown".into()
-            } else {
-                format!("watch-{id}")
-            };
-            names.push(name);
-        }
-        fixture
-            .wal
-            .settle_payout(
-                "simulation",
-                lending_canister(),
-                owner,
-                owner,
-                &query,
-                100,
-                sweep_parts(owner, names),
-            )
-            .unwrap()
-    };
-    assert!(!settle(true));
+    let saved = fixture.wal.supply_operation(&manual.request.id).unwrap().unwrap();
+    assert!(matches!(saved.phase, SupplyPhase::Accepted { withdrawal } if withdrawal.outflow_id == manual.request.id));
+    assert!(fixture.wal.active_supply_operations().unwrap().is_empty());
     assert!(
         fixture
             .wal
-            .supply_operation(&manual.request.id)
+            .list_by_status(ResultStatus::HeldAsShares, count)
+            .await
             .unwrap()
-            .unwrap()
-            .active()
+            .is_empty()
     );
-    assert!(settle(false));
-    assert!(fixture.wal.save_supply_operation(&manual).is_err());
-    let reload = || fixture.wal.supply_operation(&manual.request.id).unwrap().unwrap();
-    let paid = reload();
-    assert!(matches!(&paid.phase, SupplyPhase::Completed { receipt } if receipt == "100"));
-    assert_eq!(
-        paid.withdrawal_payout.as_ref().map(|p| p.outflow_id.as_str()),
-        Some(manual.request.id.as_str())
-    );
-    let net = ChainTokenAmount::from_raw(token(0), (CREDIT - FEE - 1).into());
-    assert_eq!(paid.note.as_deref(), Some(net.formatted().as_str()));
-    assert!(!settle(false));
-    assert_eq!(
-        serde_json::to_value(reload()).unwrap(),
-        serde_json::to_value(paid).unwrap()
-    );
-    resumed.tick().await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), count);
-    assert!(fixture.wal.active_supply_operations().unwrap().is_empty());
-    let mut queued = fixture
+    let queued = fixture
         .wal
         .list_by_status(ResultStatus::Enqueued, count + 2)
         .await
-        .unwrap()
-        .into_iter()
-        .map(|row| {
-            let receipt = decode_receipt_wrapper(&row).unwrap().unwrap().receipt;
-            (row.id, receipt.liquidation_result.unwrap().amounts.collateral_received)
-        })
-        .collect::<HashMap<_, _>>();
+        .unwrap();
     assert_eq!(queued.len(), count + 1);
-    // Charges one extra fee unit to the earliest equal inputs, starting with the manual payout.
-    let members = count as u64 + 1;
-    for id in 0..count {
-        let row = &expected[&format!("watch-{id}")];
-        let fee = FEE / members + u64::from((id as u64 + 1) < FEE % members);
-        assert_eq!(queued.remove(row), Some((CREDIT - FEE - fee).into()), "row {row}");
+    let mut ids = std::collections::HashSet::new();
+    for row in queued {
+        let Some(holding) = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding else {
+            continue;
+        };
+        assert!(holding.open.is_none());
+        assert_eq!(holding.withdrawals.len(), 1);
+        assert_eq!(holding.withdrawn, CREDIT);
+        assert_eq!(holding.net_withdrawals(), CREDIT - 2 * FEE);
+        assert!(ids.insert(holding.withdrawals[0].outflow_id.clone()));
     }
-    assert_eq!(queued.into_values().next(), Some(CREDIT.into()));
+    assert_eq!(ids.len(), count);
+    resumed.tick().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), count);
     assert_eq!(fixture.supply(0), START - 2 * CREDIT);
 }
 

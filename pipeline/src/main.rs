@@ -227,9 +227,6 @@ enum Commands {
         /// The undecided action happened: give its receipt or provider id
         #[arg(long, conflicts_with_all = ["absent", "release"])]
         landed: Option<String>,
-        /// Closes an unresolved share payout without crediting its proceeds.
-        #[arg(long, conflicts_with_all = ["landed", "release", "absent", "leg"])]
-        close_payout: Option<String>,
         /// The undecided action did not happen: the leg checks once more, then acts again
         #[arg(long, conflicts_with = "release")]
         absent: bool,
@@ -313,11 +310,9 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum SupplyReconcileAction {
-    /// Closes an accepted payout under review without booking proceeds.
-    ClosePayout { reason: String },
     /// Rechecks the saved operation without sending a new withdrawal.
     Recheck,
-    /// Records a verified funding block, Lending outflow ID, or payout block.
+    /// Records a verified funding block or Lending outflow ID.
     Landed { receipt: String },
     /// Records that the expired funding transfer or withdrawal did not happen.
     Absent,
@@ -634,13 +629,11 @@ async fn main() -> ExitCode {
             liq_id,
             leg,
             landed,
-            close_payout,
             absent,
             release,
             sock_path,
         } => {
             let action = match (landed, absent, release) {
-                _ if close_payout.is_some() => ReconcileAction::ClosePayout(close_payout.unwrap()),
                 (Some(receipt), _, _) => ReconcileAction::Answer(OperatorDecision::Landed { receipt }),
                 (None, true, _) => ReconcileAction::Answer(OperatorDecision::Absent),
                 (None, false, true) => ReconcileAction::Release,
@@ -795,7 +788,6 @@ async fn main() -> ExitCode {
         Commands::SupplyReconcile { id, sock_path, action } => {
             let command = match action {
                 None => SupplyCommand::Status { id },
-                Some(SupplyReconcileAction::ClosePayout { reason }) => SupplyCommand::ClosePayout { id, reason },
                 Some(SupplyReconcileAction::Recheck) => SupplyCommand::Recheck { id },
                 Some(SupplyReconcileAction::Landed { receipt }) => SupplyCommand::Resolve {
                     id,

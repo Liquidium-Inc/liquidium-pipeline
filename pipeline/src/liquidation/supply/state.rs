@@ -65,7 +65,6 @@ pub enum SupplyCommand {
     Resolve { id: String, decision: OperatorDecision },
     Recheck { id: String },
     Refunded { id: String, receipt: String },
-    ClosePayout { id: String, reason: String },
 }
 
 impl SupplyCommand {
@@ -75,8 +74,7 @@ impl SupplyCommand {
             Self::Status { id }
             | Self::Resolve { id, .. }
             | Self::Recheck { id }
-            | Self::Refunded { id, .. }
-            | Self::ClosePayout { id, .. } => id,
+            | Self::Refunded { id, .. } => id,
         }
     }
 }
@@ -118,23 +116,10 @@ pub enum SupplyPhase {
         shares_before: Option<Nat>,
         amount: Nat,
         expiry: u64,
-        after_index: u64,
     },
     /// Confirms the share debit without claiming that Main has received the tokens.
     Accepted {
         withdrawal: crate::persistance::AcceptedWithdrawal,
-    },
-    /// Tracks an accepted withdrawal until its tokens arrive in Main.
-    AwaitingPayout {
-        amount: Nat,
-        outflow_id: String,
-        after_index: u64,
-    },
-    PayoutUnresolved {
-        after_index: u64,
-        outflow_id: String,
-        amount: Nat,
-        reason: String,
     },
     Completed {
         receipt: String,
@@ -158,12 +143,6 @@ pub enum SupplyPhase {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct WithdrawalPayout {
-    pub(crate) outflow_id: String,
-    pub(crate) memo: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupplyOperation {
     pub request: SupplyRequest,
     /// Identifies Main as the lending position owner and withdrawal destination.
@@ -176,8 +155,6 @@ pub struct SupplyOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) review_started_at: Option<i64>,
     pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) withdrawal_payout: Option<WithdrawalPayout>,
     #[serde(default)]
     pub(crate) withdrawal_ingress: Option<ic_agent::RequestId>,
     #[serde(default)]
@@ -215,7 +192,6 @@ impl SupplyOperation {
             created_at: now_ts(),
             review_started_at: None,
             note: None,
-            withdrawal_payout: None,
             withdrawal_ingress: None,
             withdrawal_claim: None,
             deposit_profile: None,
@@ -233,7 +209,6 @@ impl SupplyOperation {
         !matches!(
             self.phase,
             SupplyPhase::Accepted { .. }
-                | SupplyPhase::PayoutUnresolved { .. }
                 | SupplyPhase::Completed { .. }
                 | SupplyPhase::DepositRejected { .. }
                 | SupplyPhase::Refunded { .. }
@@ -255,7 +230,7 @@ impl SupplyOperation {
 
     /// Returns true while this operation needs exclusive access to the pool.
     pub fn reserves_pool(&self) -> bool {
-        self.active() && self.withdrawal_claim.is_none() && self.payout_outflow_id().is_none()
+        self.active() && self.withdrawal_claim.is_none()
     }
 
     /// Returns the underlying phase while review pauses automatic work.
@@ -263,14 +238,6 @@ impl SupplyOperation {
         match &self.phase {
             SupplyPhase::NeedsReview { previous, .. } => previous,
             phase => phase,
-        }
-    }
-
-    /// Returns the accepted outflow ID while its payout remains unresolved.
-    pub fn payout_outflow_id(&self) -> Option<&str> {
-        match self.effective_phase() {
-            SupplyPhase::AwaitingPayout { outflow_id, .. } => Some(outflow_id),
-            _ => None,
         }
     }
 
@@ -324,8 +291,6 @@ impl SupplyOperation {
             SupplyPhase::Crediting { .. } => "awaiting deposit credit",
             SupplyPhase::Withdrawing { .. } => "withdraw outcome pending",
             SupplyPhase::Accepted { .. } => "accepted",
-            SupplyPhase::AwaitingPayout { .. } => "accepted, awaiting payout",
-            SupplyPhase::PayoutUnresolved { .. } => "closed, payout unresolved",
             SupplyPhase::Completed { .. } => "completed",
             SupplyPhase::DepositRejected { .. } => "deposit rejected by Lending",
             SupplyPhase::Refunded { .. } => "refund confirmed by operator",

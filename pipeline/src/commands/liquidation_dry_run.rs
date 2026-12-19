@@ -10,7 +10,6 @@ use icrc_ledger_types::{
 use liquidium_pipeline_commons::env::config_dir;
 use liquidium_pipeline_connectors::{
     account::icp_account::derive_icp_identity,
-    backend::ledger_history_backend::IndexLedgerHistory,
     lending::{get_emergency_pause, get_liquidators},
     pipeline_agent::PipelineAgent,
 };
@@ -204,7 +203,6 @@ async fn quote(
     }
     let positions = Arc::new(LendingSharePositions::new(
         agent.clone(),
-        Arc::new(IndexLedgerHistory::new(agent.clone())),
         lending,
         caller,
     ));

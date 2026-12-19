@@ -16,26 +16,8 @@ pub enum OpenWithdraw {
         /// The expiry of the signed request, in Unix seconds. None for an intent saved before this field.
         #[serde(default)]
         expiry_timestamp: Option<u64>,
-        after_index: u64,
         at: i64,
     },
-    /// The canister accepted the withdraw. The payout comes later.
-    Accepted {
-        outflow_id: String,
-        amount: Nat,
-        /// The newest ledger transaction of the destination before the call.
-        after_index: u64,
-        at: i64,
-    },
-}
-
-/// Preserves attribution bounds for a closed outflow without reopening the holding.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ClosedPayout {
-    pub outflow_id: String,
-    pub amount: Nat,
-    pub after_index: u64,
-    pub reason: String,
 }
 
 /// Records a verified debit independently of when its tokens reach the destination.
@@ -60,11 +42,6 @@ impl AcceptedWithdrawal {
         now: i64,
     ) -> Result<Self, String> {
         let ledger = crate::liquidation::share_position_adapter::ledger_of(token)?;
-        let fees = if AcceptedWithdrawal::uses_subaccount(ledger) {
-            2u8
-        } else {
-            1u8
-        };
         Ok(Self {
             outflow_id: accepted.outflow_id.clone(),
             pool,
@@ -73,8 +50,13 @@ impl AcceptedWithdrawal {
             amount: accepted.amount.clone(),
             // Uses observation time when the certified reply carries no event time.
             accepted_at: accepted.accepted_at.unwrap_or(now),
-            budgeted_fees: token.fee() * fees,
+            budgeted_fees: Self::payout_fees(ledger, token.fee()),
         })
+    }
+
+    /// Budgets one direct transfer or both transfers through a pool subaccount.
+    pub(crate) fn payout_fees(ledger: Principal, fee: Nat) -> Nat {
+        if Self::uses_subaccount(ledger) { fee * 2u8 } else { fee }
     }
 
     pub(crate) fn net(&self) -> Nat {
@@ -98,8 +80,6 @@ pub struct ShareHolding {
     /// Records the verified native value retained in the funding position.
     #[serde(default)]
     pub retained: Nat,
-    /// The amount that arrived at the destination, after the ledger fees of the pool.
-    pub arrived: Nat,
     #[serde(default)]
     pub open: Option<OpenWithdraw>,
     pub held_since: i64,
@@ -122,8 +102,6 @@ pub struct ShareHolding {
     pub(crate) withdrawal_index: Option<Nat>,
     #[serde(default)]
     pub share_event_cursor: Option<u128>,
-    #[serde(default)]
-    pub unresolved_payouts: Vec<ClosedPayout>,
     #[serde(default)]
     pub withdrawals: Vec<AcceptedWithdrawal>,
 }
@@ -174,7 +152,7 @@ impl ShareHolding {
 
     /// Returns true while a withdrawal could still debit the position.
     pub(crate) fn debit_pending(&self) -> bool {
-        matches!(self.open, Some(OpenWithdraw::Submitting { .. }))
+        self.open.is_some()
     }
 
     pub fn new(profile: Principal, pool: Principal, seized: Nat, now: i64) -> Self {
@@ -184,7 +162,6 @@ impl ShareHolding {
             seized,
             withdrawn: Nat::from(0u8),
             retained: Nat::default(),
-            arrived: Nat::from(0u8),
             open: None,
             held_since: now,
             released_at: None,
@@ -195,7 +172,6 @@ impl ShareHolding {
             withdrawal_ingress: None,
             withdrawal_index: None,
             share_event_cursor: None,
-            unresolved_payouts: Vec::new(),
             withdrawals: Vec::new(),
         }
     }
@@ -210,12 +186,6 @@ impl ShareHolding {
     pub(crate) fn net_withdrawals(&self) -> Nat {
         self.withdrawals
             .iter()
-            .filter(|slice| {
-                !self
-                    .unresolved_payouts
-                    .iter()
-                    .any(|closed| closed.outflow_id == slice.outflow_id)
-            })
             .fold(Nat::default(), |sum, slice| sum + slice.net())
     }
 
@@ -273,7 +243,6 @@ mod tests {
             amount: Nat::from(5u8),
             shares_before: Nat::from(7u8),
             expiry_timestamp: Some(60),
-            after_index: 3,
             at: 0,
         };
         let mut json = serde_json::to_value(pending).unwrap();
