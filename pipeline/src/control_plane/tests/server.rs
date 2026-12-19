@@ -178,14 +178,20 @@ async fn reconcile_requests_reach_the_console_and_keep_the_report() {
     let report = super::send_reconcile(&path, &request(ReconcileAction::Show)).await.expect("show");
     assert_eq!(report, "row Row-1720: OperatorRequired\n  leg l1 at mexc: OperatorRequired");
 
-    let error = super::send_reconcile(
-        &path,
-        &request(ReconcileAction::Answer(OperatorDecision::Landed {
-            receipt: "4xFk9".to_string(),
-        })),
-    )
-    .await
-    .unwrap_err();
+    let landed = request(ReconcileAction::Answer(OperatorDecision::Landed {
+        receipt: "123".to_string(),
+    }));
+    let report = super::send_reconcile(&path, &landed).await.expect("landed");
+    assert_eq!(report, "settled payout in block 123");
+
+    let report = super::send_reconcile(&path, &request(ReconcileAction::Release))
+        .await
+        .expect("release");
+    assert!(report.is_empty());
+
+    let error = super::send_reconcile(&path, &request(ReconcileAction::Answer(OperatorDecision::Absent)))
+        .await
+        .unwrap_err();
     assert_eq!(error, "leg waits for an answer:; check the chain");
 
     server.abort();

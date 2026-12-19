@@ -161,7 +161,13 @@ async fn reconcile_reply(operator: Option<&dyn OperatorConsole>, request: &str) 
         Err(error) => Err(format!("invalid reconcile request: {error}")),
     };
     match outcome {
-        Ok(report) => format!("{report}ok\n"),
+        Ok(mut report) => {
+            if !report.is_empty() && !report.ends_with('\n') {
+                report.push('\n');
+            }
+            report.push_str("ok\n");
+            report
+        }
         Err(error) => format!("err:{}\n", error.replace('\n', "; ")),
     }
 }

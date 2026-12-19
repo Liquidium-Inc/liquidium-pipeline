@@ -59,9 +59,16 @@ struct EchoConsole;
 #[async_trait::async_trait]
 impl crate::operator::OperatorConsole for EchoConsole {
     async fn reconcile(&self, request: super::ReconcileRequest) -> Result<String, String> {
+        use crate::operator::ReconcileAction;
+        use crate::outbound::driver::OperatorDecision;
+
         match request.action {
-            crate::operator::ReconcileAction::Show => {
+            ReconcileAction::Show => {
                 Ok(format!("row {}: OperatorRequired\n  leg l1 at mexc: OperatorRequired\n", request.liq_id))
+            }
+            ReconcileAction::Release => Ok(String::new()),
+            ReconcileAction::Answer(OperatorDecision::Landed { receipt }) => {
+                Ok(format!("settled payout in block {receipt}"))
             }
             _ => Err("leg waits for an answer:\ncheck the chain".to_string()),
         }
