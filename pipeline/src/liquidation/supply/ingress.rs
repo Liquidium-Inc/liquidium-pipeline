@@ -8,7 +8,7 @@ use crate::{
         },
         supply_reservations::SupplyPositionKey,
     },
-    persistance::sqlite::SqliteWalStore,
+    persistance::{sqlite::SqliteWalStore, supply_records::WithdrawalAttribution},
 };
 use candid::{Nat, Principal};
 use ic_agent::agent::{RequestStatusResponse, signed::SignedUpdate};
@@ -180,16 +180,19 @@ impl WithdrawalAttempt<'_> {
             {
                 continue;
             }
+            match wal
+                .withdrawal_attribution(self.id, self.key, self.destination, event.timestamp, &details.id)
+                .map_err(|e| e.to_string())?
+            {
+                WithdrawalAttribution::AssignedElsewhere => continue,
+                WithdrawalAttribution::Uncertain => return Ok(None),
+                WithdrawalAttribution::Unique => {}
+            }
             let matches_request = match receipt {
                 Some(id) => details.id == id && details.amount != 0u8 && details.amount <= *self.amount,
                 None => details.amount == *self.amount,
             };
-            if !matches_request
-                || matched.is_some()
-                || !wal
-                    .unique_withdrawal(self.id, self.key, self.destination, event.timestamp)
-                    .map_err(|e| e.to_string())?
-            {
+            if !matches_request || matched.is_some() {
                 return Ok(None);
             }
             matched = Some(WithdrawAccepted {

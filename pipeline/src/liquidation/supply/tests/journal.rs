@@ -6,7 +6,7 @@ use crate::{
     },
     persistance::{
         LiquidationIntentStatus, ResultStatus, ShareHolding,
-        supply_records::{HoldingScope, SupplyPayoutConflict},
+        supply_records::{HoldingScope, SupplyPayoutConflict, WithdrawalAttribution},
     },
 };
 use crate::outbound::driver::LedgerTransferAttempt;
@@ -779,12 +779,26 @@ fn an_earlier_withdrawal_cannot_prove_a_later_attempt() {
     assert!(wal.matches_withdrawal(&first, key, owner, 1_000).unwrap());
     assert!(!wal.matches_withdrawal(&first, key, owner, 2_000).unwrap());
     assert!(!wal.matches_withdrawal(&first, key, pool(), 1_000).unwrap());
-    assert!(wal.unique_withdrawal(&first, key, owner, 999).unwrap());
-    assert!(!wal.unique_withdrawal(&second, key, owner, 999).unwrap());
-    assert!(wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());
+    assert_eq!(
+        wal.withdrawal_attribution(&first, key, owner, 999, "outflow").unwrap(),
+        WithdrawalAttribution::Unique
+    );
+    assert_eq!(
+        wal.withdrawal_attribution(&second, key, owner, 999, "outflow").unwrap(),
+        WithdrawalAttribution::Uncertain
+    );
+    assert_eq!(
+        wal.withdrawal_attribution(&second, key, owner, 1_999, "outflow")
+            .unwrap(),
+        WithdrawalAttribution::Unique
+    );
     wal.track_withdrawal(ic_agent::RequestId::new(&[3; 32]), key.profile, key.pool, owner, 2_419)
         .unwrap();
-    assert!(!wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());
+    assert_eq!(
+        wal.withdrawal_attribution(&second, key, owner, 1_999, "outflow")
+            .unwrap(),
+        WithdrawalAttribution::Uncertain
+    );
 }
 
 #[test]
@@ -837,7 +851,11 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
     next.withdrawal_claim = Some((key.profile, 80u8.into()));
     next.withdrawal_ingress = Some(ic_agent::RequestId::new(&[4; 32]));
     assert!(wal.save_withdrawal(&next, &stale).is_err());
-    assert!(wal.unique_withdrawal(&first, key, op.owner, 999).unwrap());
+    assert_eq!(
+        wal.withdrawal_attribution(&first, key, op.owner, 999, "outflow")
+            .unwrap(),
+        WithdrawalAttribution::Unique
+    );
     assert!(matches!(
         wal.supply_operation(&next.request.id).unwrap().unwrap().phase,
         SupplyPhase::Queued

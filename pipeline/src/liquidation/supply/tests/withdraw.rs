@@ -37,6 +37,40 @@ fn event(id: u8, timestamp: u64, event_type: ProtocolEventType) -> ProtocolEvent
     }
 }
 
+fn outflow(index: u8, timestamp: u64, id: &str, amount: u8) -> ProtocolEvent {
+    event(
+        index,
+        timestamp,
+        ProtocolEventType::WithdrawalConfirmed {
+            pool: pool(),
+            details: OutflowDetails {
+                id: id.into(),
+                txid: None,
+                outflow_type: OutflowType::Withdraw,
+                outflow_ref: None,
+                amount: amount.into(),
+                receiver: AccountType::Native(destination()),
+            },
+        },
+    )
+}
+
+fn overlapping_attempts() -> (tempfile::NamedTempFile, SqliteWalStore) {
+    use diesel::{Connection, RunQueryDsl, SqliteConnection, sql_types::Text};
+    let (file, wal) = journal();
+    let earlier = RequestId::new(&[2; 32]);
+    for id in [earlier, RequestId::new(&[1; 32])] {
+        wal.track_withdrawal(id, key().profile, pool(), destination(), 1000)
+            .unwrap();
+    }
+    let mut conn = SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
+    diesel::sql_query("UPDATE withdrawal_attempts SET outflow_id = '801', accepted_at = 900 WHERE request_id = ?")
+        .bind::<Text, _>(earlier.to_string())
+        .execute(&mut conn)
+        .unwrap();
+    (file, wal)
+}
+
 fn quiet_history() -> Vec<ProtocolEvent> {
     vec![event(0, 500, ProtocolEventType::EmergencyPauseUpdated(false))]
 }
@@ -299,21 +333,7 @@ async fn a_complete_empty_call_window_releases_without_a_balance_read() {
 #[tokio::test]
 async fn an_outflow_must_belong_to_this_request_alone() {
     let mut events = quiet_history();
-    events.push(event(
-        1,
-        580,
-        ProtocolEventType::WithdrawalConfirmed {
-            pool: pool(),
-            details: OutflowDetails {
-                id: "outflow".into(),
-                txid: None,
-                outflow_type: OutflowType::Withdraw,
-                outflow_ref: None,
-                amount: 30u8.into(),
-                receiver: AccountType::Native(destination()),
-            },
-        },
-    ));
+    events.push(outflow(1, 580, "outflow", 30));
     for ids in [vec![1], vec![2], vec![1, 2]] {
         let (_file, wal) = journal();
         for id in &ids {
@@ -327,6 +347,26 @@ async fn an_outflow_must_belong_to_this_request_alone() {
             assert_eq!(result, None);
         }
     }
+}
+
+#[tokio::test]
+async fn a_saved_outflow_cannot_hide_or_replace_a_later_slice() {
+    let (_file, wal) = overlapping_attempts();
+    for amount in [60, 30] {
+        let mut events = quiet_history();
+        events.push(outflow(1, 900, "801", amount));
+        events.push(outflow(2, 960, "802", 30));
+        let result = recover(&wal, agent_with_history(events.clone()), 1000).await;
+        assert_eq!(result.unwrap().unwrap().outflow_id, "802");
+        events.push(outflow(3, 990, "803", 30));
+        assert_eq!(recover(&wal, agent_with_history(events), 1000).await, None);
+    }
+    wal.track_withdrawal(RequestId::new(&[3; 32]), key().profile, pool(), destination(), 1000)
+        .unwrap();
+    let mut events = quiet_history();
+    events.push(outflow(1, 900, "801", 30));
+    events.push(outflow(2, 960, "802", 30));
+    assert_eq!(recover(&wal, agent_with_history(events), 1000).await, None);
 }
 
 #[tokio::test]
@@ -363,10 +403,8 @@ async fn missing_starting_shares_allow_status_recovery_but_cannot_prove_an_uncha
 
 #[tokio::test]
 async fn operator_landed_requires_the_verified_capped_outflow_and_restarts_review() {
-    let (_file, wal) = journal();
+    let (_file, wal) = overlapping_attempts();
     let id = RequestId::new(&[1; 32]);
-    wal.track_withdrawal(id, key().profile, pool(), destination(), 1000)
-        .unwrap();
     let attempt = WithdrawalAttempt {
         id: &id,
         key: key(),
@@ -377,21 +415,8 @@ async fn operator_landed_requires_the_verified_capped_outflow_and_restarts_revie
         expiry: Some(1000),
     };
     let mut events = quiet_history();
-    events.push(event(
-        1,
-        960,
-        ProtocolEventType::WithdrawalConfirmed {
-            pool: pool(),
-            details: OutflowDetails {
-                id: "capped".into(),
-                txid: None,
-                outflow_type: OutflowType::Withdraw,
-                outflow_ref: None,
-                amount: 90u8.into(),
-                receiver: AccountType::Native(destination()),
-            },
-        },
-    ));
+    events.push(outflow(1, 900, "801", 90));
+    events.push(outflow(2, 960, "capped", 90));
     let mut op = operation(SupplyPhase::Queued);
     op.created_at = 1;
     let lending = op.lending_canister;
@@ -401,7 +426,7 @@ async fn operator_landed_requires_the_verified_capped_outflow_and_restarts_revie
     assert!(!op.matches_config(op.owner, lending, "other"));
     assert!(
         attempt
-            .landed(&agent_with_history(events.clone()), lending, &wal, "wrong")
+            .landed(&agent_with_history(events.clone()), lending, &wal, "801")
             .await
             .is_err()
     );

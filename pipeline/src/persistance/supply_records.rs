@@ -116,6 +116,13 @@ pub(super) fn record_attempt(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WithdrawalAttribution {
+    AssignedElsewhere,
+    Unique,
+    Uncertain,
+}
+
 impl SqliteWalStore {
     /// Saves the signed call window before a withdrawal can run.
     #[cfg(test)]
@@ -152,27 +159,48 @@ impl SqliteWalStore {
         Ok(row.count == 1)
     }
 
-    /// Rejects event attribution when another request could have produced the same outflow.
-    pub(crate) fn unique_withdrawal(
+    /// Excludes proven outflows and checks which remaining requests could have produced this event.
+    pub(crate) fn withdrawal_attribution(
         &self,
         id: &ic_agent::RequestId,
         key: SupplyPositionKey,
         destination: Principal,
         at: u64,
-    ) -> Result<bool> {
+        outflow: &str,
+    ) -> Result<WithdrawalAttribution> {
+        #[derive(QueryableByName)]
+        struct Attempt {
+            #[diesel(sql_type = Text)]
+            request_id: String,
+            #[diesel(sql_type = Nullable<Text>)]
+            outflow_id: Option<String>,
+        }
         let at = i64::try_from(at)?;
-        let rows = diesel::sql_query(
-            "SELECT (COUNT(*) = 1 AND MIN(request_id) = ?) AS count FROM withdrawal_attempts
-            WHERE profile = ? AND pool = ? AND destination = ? AND expiry BETWEEN ? AND ?",
+        let attempts = diesel::sql_query(
+            "SELECT request_id, outflow_id FROM withdrawal_attempts
+             WHERE profile = ? AND pool = ? AND destination = ? AND expiry BETWEEN ? AND ?",
         )
-        .bind::<Text, _>(id.to_string())
         .bind::<Text, _>(key.profile.to_text())
         .bind::<Text, _>(key.pool.to_text())
         .bind::<Text, _>(destination.to_text())
         .bind::<BigInt, _>(at.saturating_sub(crate::liquidation::supply_service::CLOCK_MARGIN_SECS))
         .bind::<BigInt, _>(at.saturating_add(crate::liquidation::supply_service::WITHDRAW_LOOKBACK_SECS))
-        .get_result::<CountRow>(&mut self.get_conn()?)?;
-        Ok(rows.count == 1)
+        .load::<Attempt>(&mut self.get_conn()?)?;
+        let id = id.to_string();
+        if attempts
+            .iter()
+            .any(|a| a.request_id != id && a.outflow_id.as_deref() == Some(outflow))
+        {
+            return Ok(WithdrawalAttribution::AssignedElsewhere);
+        }
+        let mut pending = attempts.iter().filter(|a| a.outflow_id.is_none());
+        Ok(
+            if pending.next().is_some_and(|a| a.request_id == id) && pending.next().is_none() {
+                WithdrawalAttribution::Unique
+            } else {
+                WithdrawalAttribution::Uncertain
+            },
+        )
     }
 
     /// Returns every active operation plus the most recent journal entries.
