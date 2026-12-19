@@ -435,6 +435,17 @@ impl App {
         action: SupplyAction,
         amount: String,
     ) -> Result<SupplyRequest, SupplyError> {
+        // Keeps an unchanged form tied to its pending withdrawal after the pool is free.
+        if let Some(previous) = &self.withdraw.supply_request
+            && previous.pool == pool
+            && previous.action == action
+            && previous.amount == amount
+            && self
+                .supply_operations_for_pool(pool)
+                .any(|operation| operation.request == *previous && operation.active())
+        {
+            return Ok(previous.clone());
+        }
         let saved = self
             .supply_requests
             .iter()
@@ -450,17 +461,6 @@ impl App {
             } else {
                 Err(SupplyError::Busy)
             };
-        }
-        // Keeps an unchanged submit on the same form tied to its accepted withdrawal.
-        if let Some(previous) = &self.withdraw.supply_request
-            && previous.pool == pool
-            && previous.action == action
-            && previous.amount == amount
-            && self
-                .supply_operations_for_pool(pool)
-                .any(|operation| operation.request.id == previous.id && operation.payout_outflow_id().is_some())
-        {
-            return Ok(previous.clone());
         }
         let request = SupplyRequest {
             id: uuid::Uuid::new_v4().to_string(),

@@ -187,6 +187,41 @@ fn definite_submit_refusals_let_the_operator_correct_the_request() {
 }
 
 #[test]
+fn withdrawing_reuses_the_form_id_after_the_pool_reservation_ends() {
+    let mut app = app();
+    let original = app.supply_request(pool(), SupplyAction::Withdraw, "30".into()).unwrap();
+    app.withdraw.supply_request = Some(original.clone());
+    let profile = Principal::anonymous();
+    let mut operation = saved(
+        original.clone(),
+        SupplyPhase::Withdrawing {
+            profile,
+            shares_before: Some(100u8.into()),
+            amount: 30u8.into(),
+            expiry: 100,
+            after_index: 10,
+        },
+    );
+    operation.withdrawal_claim = Some((profile, 30u8.into()));
+    operation.owner = Principal::from_text(&app.config.liquidator_principal).unwrap();
+    operation.lending_canister = Principal::from_text(&app.config.lending_canister).unwrap();
+    operation.ic_url = app.config.ic_url.clone();
+    app.apply_supply_reply(&original.id, Ok(operation.clone()));
+    let mut other = operation.clone();
+    other.request.id = uuid::Uuid::new_v4().to_string();
+    other.phase = SupplyPhase::Queued;
+    other.withdrawal_claim = None;
+    for history in [vec![other, operation.clone()], vec![operation]] {
+        app.apply_supply_history(std::time::Instant::now(), Ok(history));
+        let repeat = app.supply_request(pool(), SupplyAction::Withdraw, "30".into()).unwrap();
+        assert_eq!(repeat.id, original.id);
+    }
+    open_withdraw_panel(&mut app);
+    let next = app.supply_request(pool(), SupplyAction::Withdraw, "30".into()).unwrap();
+    assert_ne!(next.id, original.id);
+}
+
+#[test]
 fn a_pending_payout_frees_the_form_for_a_new_request_but_keeps_the_existing_retry_id() {
     let mut app = app();
     let original = app
