@@ -38,6 +38,28 @@ pub struct ClosedPayout {
     pub reason: String,
 }
 
+/// Records a verified debit independently of when its tokens reach the destination.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcceptedWithdrawal {
+    pub outflow_id: String,
+    pub pool: Principal,
+    pub ledger: Principal,
+    pub destination: Principal,
+    pub amount: Nat,
+    pub accepted_at: i64,
+    pub budgeted_fees: Nat,
+}
+
+impl AcceptedWithdrawal {
+    pub(crate) fn net(&self) -> Nat {
+        nat_saturating_sub(&self.amount, &self.budgeted_fees)
+    }
+
+    pub(crate) fn uses_subaccount(ledger: Principal) -> bool {
+        ledger.to_text() != crate::utils::ICP_LEDGER_PRINCIPAL
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShareHolding {
     /// The lending profile that holds the shares.
@@ -73,9 +95,52 @@ pub struct ShareHolding {
     pub share_event_cursor: Option<u128>,
     #[serde(default)]
     pub unresolved_payouts: Vec<ClosedPayout>,
+    #[serde(default)]
+    pub withdrawals: Vec<AcceptedWithdrawal>,
 }
 
 impl ShareHolding {
+    /// Records one slice against the saved request before any payout or swap work.
+    pub(crate) fn record_withdrawal(
+        &mut self,
+        accepted: &crate::liquidation::share_position_adapter::WithdrawAccepted,
+        token: &liquidium_pipeline_core::tokens::chain_token::ChainToken,
+        destination: Principal,
+        now: i64,
+    ) -> Result<(), String> {
+        let Some(OpenWithdraw::Submitting { amount, .. }) = &self.open else {
+            return Err("missing submitted withdrawal".into());
+        };
+        if accepted.amount == 0u8
+            || accepted.amount > *amount
+            || accepted.outflow_id.is_empty()
+            || self
+                .withdrawals
+                .iter()
+                .any(|slice| slice.outflow_id == accepted.outflow_id)
+        {
+            return Err("withdrawal conflicts with the saved holding".into());
+        }
+        let ledger = crate::liquidation::share_position_adapter::ledger_of(token)?;
+        let fees = if AcceptedWithdrawal::uses_subaccount(ledger) {
+            2u8
+        } else {
+            1u8
+        };
+        self.withdrawals.push(AcceptedWithdrawal {
+            outflow_id: accepted.outflow_id.clone(),
+            pool: self.pool,
+            ledger,
+            destination,
+            amount: accepted.amount.clone(),
+            // Uses observation time when the certified reply carries no event time.
+            accepted_at: accepted.accepted_at.unwrap_or(now),
+            budgeted_fees: token.fee() * fees,
+        });
+        self.accept_debit(&accepted.amount);
+        Ok(())
+    }
+
     /// Retires only the accepted slice of this holding.
     pub(crate) fn accept_debit(&mut self, amount: &Nat) {
         self.withdrawn += amount.clone();
@@ -115,6 +180,7 @@ impl ShareHolding {
             withdrawal_index: None,
             share_event_cursor: None,
             unresolved_payouts: Vec::new(),
+            withdrawals: Vec::new(),
         }
     }
 

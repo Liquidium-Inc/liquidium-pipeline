@@ -175,6 +175,7 @@ async fn certified_withdrawal_outcomes_take_precedence_before_expiry() {
     assert_eq!(
         recover_with_baseline(&wal, accepted, u64::MAX, None).await,
         Some(Ok(WithdrawAccepted {
+            accepted_at: None,
             outflow_id: "paid".into(),
             amount: 30u8.into(),
         }))
@@ -408,6 +409,7 @@ async fn operator_landed_requires_the_verified_capped_outflow_and_restarts_revie
         .landed(&agent_with_history(events), lending, &wal, "capped")
         .await
         .unwrap();
+    assert_eq!(accepted.accepted_at, Some(960));
     super::super::SupplyOperations::apply_withdrawal(&mut op, 5, Ok(accepted));
     assert!(!op.review_due());
     assert!(

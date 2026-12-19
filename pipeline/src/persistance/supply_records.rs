@@ -126,6 +126,27 @@ impl SqliteWalStore {
         record_attempt(&mut *self.get_conn()?, id, profile, pool, destination, expiry)
     }
 
+    /// Checks the original signed recipient before interpreting a reply or an empty history.
+    pub(crate) fn matches_withdrawal(
+        &self,
+        id: &ic_agent::RequestId,
+        key: SupplyPositionKey,
+        destination: Principal,
+        expiry: u64,
+    ) -> Result<bool> {
+        let row = diesel::sql_query(
+            "SELECT COUNT(*) AS count FROM withdrawal_attempts
+            WHERE request_id = ? AND profile = ? AND pool = ? AND destination = ? AND expiry = ?",
+        )
+        .bind::<Text, _>(id.to_string())
+        .bind::<Text, _>(key.profile.to_text())
+        .bind::<Text, _>(key.pool.to_text())
+        .bind::<Text, _>(destination.to_text())
+        .bind::<BigInt, _>(i64::try_from(expiry)?)
+        .get_result::<CountRow>(&mut self.get_conn()?)?;
+        Ok(row.count == 1)
+    }
+
     /// Rejects event attribution when another request could have produced the same outflow.
     pub(crate) fn unique_withdrawal(
         &self,

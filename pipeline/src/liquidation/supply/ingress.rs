@@ -61,6 +61,9 @@ impl SupplyOperations {
         &self,
         attempt: WithdrawalAttempt<'_>,
     ) -> Result<Option<Result<WithdrawAccepted, WithdrawFailure>>, String> {
+        if !attempt.matches_scope(&self.wal)? {
+            return Ok(None);
+        }
         attempt
             .recover(self.ctx.agent.as_ref(), self.ctx.config.lending_canister, &self.wal)
             .await
@@ -72,6 +75,9 @@ impl SupplyOperations {
         attempt: WithdrawalAttempt<'_>,
         receipt: &str,
     ) -> Result<WithdrawAccepted, String> {
+        if !attempt.matches_scope(&self.wal)? {
+            return Err("withdrawal scope differs from the signed request".into());
+        }
         tokio::time::timeout(
             super::OPERATION_STEP_TIMEOUT,
             attempt.landed(
@@ -97,6 +103,12 @@ pub(crate) struct WithdrawalAttempt<'a> {
 }
 
 impl WithdrawalAttempt<'_> {
+    fn matches_scope(&self, wal: &SqliteWalStore) -> Result<bool, String> {
+        let Some(expiry) = self.expiry else { return Ok(false) };
+        wal.matches_withdrawal(self.id, self.key, self.destination, expiry)
+            .map_err(|e| e.to_string())
+    }
+
     /// Recovers a signed withdrawal without ever sending it again.
     pub(super) async fn recover<A: PipelineAgent>(
         &self,
@@ -181,6 +193,7 @@ impl WithdrawalAttempt<'_> {
                 return Ok(None);
             }
             matched = Some(WithdrawAccepted {
+                accepted_at: Some(i64::try_from(event.timestamp).map_err(|e| e.to_string())?),
                 amount: details.amount.clone(),
                 outflow_id: details.id.clone(),
             });

@@ -93,6 +93,7 @@ fn watcher(fixture: &Fixture, calls: Arc<AtomicUsize>, liquid: bool) -> ShareWit
         chain.set(target, chain.balance(target) - CREDIT);
         let id = calls.fetch_add(1, Ordering::SeqCst);
         Ok(WithdrawAccepted {
+            accepted_at: None,
             outflow_id: format!("watch-{id}"),
             amount,
         })

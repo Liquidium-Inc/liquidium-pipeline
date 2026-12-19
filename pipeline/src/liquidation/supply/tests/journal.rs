@@ -733,6 +733,9 @@ fn an_earlier_withdrawal_cannot_prove_a_later_attempt() {
         .unwrap();
     wal.track_withdrawal(second, key.profile, key.pool, owner, 2_000)
         .unwrap();
+    assert!(wal.matches_withdrawal(&first, key, owner, 1_000).unwrap());
+    assert!(!wal.matches_withdrawal(&first, key, owner, 2_000).unwrap());
+    assert!(!wal.matches_withdrawal(&first, key, pool(), 1_000).unwrap());
     assert!(wal.unique_withdrawal(&first, key, owner, 999).unwrap());
     assert!(!wal.unique_withdrawal(&second, key, owner, 999).unwrap());
     assert!(wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());

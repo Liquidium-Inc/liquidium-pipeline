@@ -595,6 +595,7 @@ async fn recovered_share_payout_waits_for_supply_reservations_then_withdraws_onc
                 (expected_profile, collateral_pool, &expected_amount)
             );
             Ok(WithdrawAccepted {
+                accepted_at: None,
                 outflow_id: "supply-withdrawal".into(),
                 amount,
             })

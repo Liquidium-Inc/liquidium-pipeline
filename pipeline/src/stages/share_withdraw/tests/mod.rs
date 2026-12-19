@@ -220,6 +220,7 @@ fn accept(positions: &mut MockSharePositions, expected_ask: u64, amount: u64, ou
             assert_eq!(ask, Nat::from(expected_ask));
             assert_eq!(destination, trader());
             Ok(WithdrawAccepted {
+                accepted_at: None,
                 outflow_id: outflow_id.to_string(),
                 amount: Nat::from(amount),
             })

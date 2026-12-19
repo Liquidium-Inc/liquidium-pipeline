@@ -235,7 +235,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         accepted: WithdrawAccepted,
         intent: &SavedIntent,
     ) -> Result<(), String> {
-        entry.holding.accept_debit(&accepted.amount);
+        entry.holding.record_withdrawal(
+            &accepted,
+            &entry.wrapper.receipt.request.collateral_asset,
+            intent.destination,
+            now_ts(),
+        )?;
         entry.holding.open = Some(OpenWithdraw::Accepted {
             outflow_id: accepted.outflow_id.clone(),
             amount: accepted.amount.clone(),

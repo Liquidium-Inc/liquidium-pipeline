@@ -22,6 +22,7 @@ pub(crate) const WITHDRAW_EXPIRY_SECS: i64 = 60;
 /// A withdraw that the canister accepted. The tokens arrive later, in a transfer that the pool sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WithdrawAccepted {
+    pub accepted_at: Option<i64>,
     pub outflow_id: String,
     /// The amount that left the position. The destination receives this amount minus the ledger fees of the pool.
     pub amount: Nat,
@@ -64,6 +65,7 @@ pub(crate) fn withdrawal_args(
 pub(crate) fn decode_withdrawal(reply: &[u8]) -> Result<WithdrawAccepted, WithdrawFailure> {
     match Decode!(reply, Result<LendingOutflow, ProtocolError>) {
         Ok(Ok(outflow)) => Ok(WithdrawAccepted {
+            accepted_at: None,
             outflow_id: outflow.id,
             amount: outflow.amount,
         }),

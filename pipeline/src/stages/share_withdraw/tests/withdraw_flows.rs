@@ -421,6 +421,7 @@ async fn a_row_without_a_swap_withdraws_to_the_main_account() {
         assert_eq!(destination, liquidator());
         seen.fetch_add(1, Ordering::SeqCst);
         Ok(WithdrawAccepted {
+            accepted_at: None,
             outflow_id: "withdraw_1".to_string(),
             amount: Nat::from(SEIZED),
         })
@@ -656,6 +657,20 @@ async fn capped_partial_withdrawals_use_only_the_remaining_earmark_after_restart
     }
     let holding = fixture.holding("7").await;
     assert_eq!(holding.withdrawn, 598u64);
+    assert_eq!(holding.withdrawals.len(), 3);
+    for (slice, (id, amount)) in holding
+        .withdrawals
+        .iter()
+        .zip([("first", 200u64), ("second", 200), ("last", 198)])
+    {
+        assert_eq!(slice.outflow_id, id);
+        assert_eq!(slice.amount, amount);
+        assert_eq!(slice.destination, trader());
+        assert_eq!(slice.pool, pool());
+        assert_eq!(slice.ledger, ledger_of(&token("ckBTC", 10)).unwrap());
+        assert_eq!(slice.net(), amount - 20);
+        assert!(slice.accepted_at > 0);
+    }
     assert_eq!(holding.arrived, 568u64);
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
 }
@@ -721,4 +736,35 @@ async fn dust_after_an_unpaid_closed_withdrawal_does_not_count_as_success() {
     fixture.tick(indexed_pool(1_000, 1_000, Some(index))).await;
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::FailedPermanent);
     assert_eq!(fixture.holding("7").await.arrived, 0u8);
+}
+
+#[test]
+fn a_recovered_capped_icp_withdrawal_debits_once_at_event_time() {
+    let row = held_record("7", 600, 1, true);
+    let mut holding = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding.unwrap();
+    holding.open = Some(OpenWithdraw::Submitting {
+        amount: 600u16.into(),
+        shares_before: 600u16.into(),
+        expiry_timestamp: Some(200),
+        after_index: 42,
+        at: 140,
+    });
+    let accepted = WithdrawAccepted {
+        accepted_at: Some(165),
+        outflow_id: "capped".into(),
+        amount: 500u16.into(),
+    };
+    let icp = ChainToken::Icp {
+        ledger: p(crate::utils::ICP_LEDGER_PRINCIPAL),
+        symbol: "ICP".into(),
+        decimals: 8,
+        fee: 10u8.into(),
+    };
+    holding.record_withdrawal(&accepted, &icp, trader(), 800).unwrap();
+    assert_eq!(holding.withdrawals[0].accepted_at, 165);
+    assert_eq!(holding.withdrawals[0].net(), 490u16);
+    let saved = holding.clone();
+    assert!(holding.record_withdrawal(&accepted, &icp, trader(), 900).is_err());
+    assert_eq!(holding, saved);
+    assert_eq!(holding.withdrawn, 500u16);
 }
