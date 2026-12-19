@@ -7,7 +7,7 @@ use candid::{CandidType, Encode, Nat, Principal, Reserved};
 use icrc_ledger_types::icrc1::account::Account;
 use serde::Deserialize;
 
-use super::bridge_backend::{account_transactions, ledger_index};
+use super::bridge_backend::{account_transactions, account_transactions_page, ledger_index};
 use crate::pipeline_agent::PipelineAgent;
 
 /// The ICP ledger and its index canister. The ICP ledger does not give its index (no ICRC-106).
@@ -71,10 +71,15 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
         Ok(index)
     }
 
-    async fn icp_transactions(&self, account: Account, max_results: u64) -> Result<Vec<IcpIndexedTransaction>, String> {
+    async fn icp_transactions(
+        &self,
+        account: Account,
+        before: Option<u64>,
+        max_results: u64,
+    ) -> Result<Vec<IcpIndexedTransaction>, String> {
         let request = IcpAccountTransactionsArgs {
             account,
-            start: None,
+            start: before.map(Nat::from),
             max_results: Nat::from(max_results),
         };
         let arg = Encode!(&request).map_err(|error| error.to_string())?;
@@ -144,17 +149,18 @@ enum IcpOperation {
     },
 }
 
-#[async_trait]
-impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
-    async fn recent_transfers(
+impl<A: PipelineAgent> IndexLedgerHistory<A> {
+    /// Returns transfers before the given block, newest first.
+    pub async fn transfers_before(
         &self,
         ledger: Principal,
         account: Account,
+        before: Option<u64>,
         max_results: u64,
     ) -> Result<Vec<LedgerTransfer>, String> {
         if is_icp_ledger(ledger) {
-            let transactions = self.icp_transactions(account, max_results).await?;
-            return Ok(transactions
+            let transactions = self.icp_transactions(account, before, max_results).await?;
+            let transfers = transactions
                 .into_iter()
                 .filter_map(|entry| match entry.transaction.operation {
                     IcpOperation::Transfer { to, from, amount } => Some(LedgerTransfer {
@@ -167,11 +173,12 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
                     }),
                     _ => None,
                 })
-                .collect());
+                .collect();
+            return Ok(transfers);
         }
         let index = self.index_of(ledger).await?;
-        let transactions = account_transactions(self.agent.as_ref(), index, &account, max_results).await?;
-        Ok(transactions
+        let transactions = account_transactions_page(self.agent.as_ref(), index, &account, before, max_results).await?;
+        let transfers = transactions
             .into_iter()
             .filter_map(|(id, transaction)| {
                 let timestamp_nanos = Some(transaction.timestamp);
@@ -184,12 +191,25 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
                     timestamp_nanos,
                 })
             })
-            .collect())
+            .collect();
+        Ok(transfers)
+    }
+}
+
+#[async_trait]
+impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
+    async fn recent_transfers(
+        &self,
+        ledger: Principal,
+        account: Account,
+        max_results: u64,
+    ) -> Result<Vec<LedgerTransfer>, String> {
+        self.transfers_before(ledger, account, None, max_results).await
     }
 
     async fn newest_index(&self, ledger: Principal, account: Account) -> Result<u64, String> {
         if is_icp_ledger(ledger) {
-            let transactions = self.icp_transactions(account, 1).await?;
+            let transactions = self.icp_transactions(account, None, 1).await?;
             return Ok(transactions.iter().map(|entry| entry.id).max().unwrap_or(0));
         }
         let index = self.index_of(ledger).await?;

@@ -11,24 +11,17 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         at: i64,
     ) -> Result<(), String> {
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
-        let fees = token.fee() * Nat::from(MAX_PAYOUT_FEES);
-        let min_amount = if amount > fees {
-            amount.clone() - fees
-        } else {
-            Nat::from(1u8)
-        };
         let overdue = now_ts() - at > PAYOUT_PARK_SECS;
         let lookup = self
             .positions
-            .arrived(PayoutQuery {
+            .arrived(PayoutQuery::for_withdrawal(
                 token,
-                pool: entry.holding.pool,
-                destination: self.destination(entry),
-                outflow_id: outflow_id.clone(),
+                entry.holding.pool,
+                self.destination(entry),
+                outflow_id.clone(),
                 after_index,
-                min_amount,
-                max_amount: amount.clone(),
-            })
+                &amount,
+            ))
             .await;
         let found = match lookup {
             Ok(found) => found,

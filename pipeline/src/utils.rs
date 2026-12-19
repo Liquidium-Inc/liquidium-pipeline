@@ -1,3 +1,6 @@
+#[path = "keyed_lock.rs"]
+pub mod keyed_lock;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use candid::{Nat, Principal};

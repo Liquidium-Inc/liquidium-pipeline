@@ -179,6 +179,11 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         if request.liquidation.collateral_share_receiver.is_some() {
             profile_recheck.await;
         }
+        let _supply_guard = if request.liquidation.collateral_share_receiver.is_some() {
+            Some(crate::liquidation::supply_lock::acquire(request.liquidation.collateral_pool_id).await)
+        } else {
+            None
+        };
         let summary = request_summary(&request);
         info!("[executor] ⚡ liquidation req | {summary}");
         let args = Encode!(&request.liquidation, &request.min_collateral_amount).map_err(|e| e.to_string())?;
