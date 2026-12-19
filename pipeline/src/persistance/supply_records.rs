@@ -7,7 +7,7 @@ use crate::accounting::wallet::Wallet;
 use crate::liquidation::{
     share_position_adapter::ledger_of,
     supply_reservations::SupplyPositionKey,
-    supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
+    supply_service::{SupplyAction, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
 };
 use crate::{executors::executor::ExecutorRequest, stages::executor::ExecutionReceipt};
 use anyhow::Result;
@@ -179,12 +179,7 @@ impl SqliteWalStore {
 
     /// Returns the saved operation for an exact request id.
     pub fn supply_operation(&self, id: &str) -> Result<Option<SupplyOperation>> {
-        diesel::sql_query("SELECT state_json FROM supply_operations WHERE operation_id = ?")
-            .bind::<Text, _>(id)
-            .get_result::<JsonRow>(&mut self.get_conn()?)
-            .optional()?
-            .map(JsonRow::operation)
-            .transpose()
+        load_operation(&mut *self.get_conn()?, id)
     }
 
     /// Returns refills that incurred a transfer fee, including deposits later refunded.
@@ -229,22 +224,19 @@ impl SqliteWalStore {
     ) -> Result<SupplyOperation> {
         self.ensure_writable()?;
         let operation = SupplyOperation::new(request, owner, lending_canister, ic_url);
-        // Lets the unique indexes refuse duplicate ids and concurrent reservations of the same pool.
-        diesel::sql_query(
-            "INSERT OR IGNORE INTO supply_operations(operation_id, pool, active, state_json) VALUES (?, ?, 1, ?)",
-        )
-        .bind::<Text, _>(&operation.request.id)
-        .bind::<Text, _>(operation.request.pool.to_text())
-        .bind::<Text, _>(serde_json::to_string(&operation)?)
-        .execute(&mut self.get_conn()?)?;
-        let saved = self
-            .supply_operation(&operation.request.id)?
-            .ok_or_else(|| anyhow::anyhow!("operation was not saved"))?;
-        anyhow::ensure!(
-            saved.request == operation.request,
-            "operation id already belongs to a different request"
-        );
-        Ok(saved)
+        self.get_conn()?.immediate_transaction(|conn| {
+            if let Some(saved) = load_operation(conn, &operation.request.id)? {
+                if saved.request != operation.request {
+                    return Err(SupplyError::Invalid("operation id belongs to another request".into()).into());
+                }
+                return Ok(saved);
+            }
+            if supply_pool_is_owned(conn, operation.request.pool)? {
+                return Err(SupplyError::Busy.into());
+            }
+            insert_operation(conn, &operation)?;
+            Ok(operation)
+        })
     }
 
     /// Saves the current phase and updates pool reservation through the journal index.
@@ -357,6 +349,24 @@ pub(super) fn pending_deposits(
         }
     }
     Ok(pending)
+}
+
+fn load_operation(conn: &mut SqliteConnection, id: &str) -> Result<Option<SupplyOperation>> {
+    diesel::sql_query("SELECT state_json FROM supply_operations WHERE operation_id = ?")
+        .bind::<Text, _>(id)
+        .get_result::<JsonRow>(conn)
+        .optional()?
+        .map(JsonRow::operation)
+        .transpose()
+}
+
+pub(super) fn insert_operation(conn: &mut SqliteConnection, operation: &SupplyOperation) -> Result<()> {
+    diesel::sql_query("INSERT INTO supply_operations(operation_id, pool, active, state_json) VALUES (?, ?, 1, ?)")
+        .bind::<Text, _>(&operation.request.id)
+        .bind::<Text, _>(operation.request.pool.to_text())
+        .bind::<Text, _>(serde_json::to_string(operation)?)
+        .execute(conn)?;
+    Ok(())
 }
 
 pub(super) fn supply_pool_is_owned(conn: &mut SqliteConnection, pool: Principal) -> Result<bool> {

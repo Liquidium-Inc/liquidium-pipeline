@@ -1,11 +1,10 @@
 //! Saves an automatic deposit only after validating its exact debit against current claims.
 use anyhow::{Result, ensure};
-use diesel::{prelude::*, sql_types::Text};
 
 use crate::liquidation::supply_service::{SupplyOperation, SupplyPhase};
 use super::{
     sqlite::SqliteWalStore,
-    supply_records::{check_deposit, supply_pool_is_owned},
+    supply_records::{check_deposit, insert_operation, supply_pool_is_owned},
 };
 
 #[cfg(test)]
@@ -25,14 +24,7 @@ impl SqliteWalStore {
                 return Ok(());
             }
             check_deposit(conn, &operation)?;
-            diesel::sql_query(
-                "INSERT INTO supply_operations(operation_id, pool, active, state_json) VALUES (?, ?, 1, ?)",
-            )
-            .bind::<Text, _>(&operation.request.id)
-            .bind::<Text, _>(operation.request.pool.to_text())
-            .bind::<Text, _>(serde_json::to_string(&operation)?)
-            .execute(conn)?;
-            Ok(())
+            insert_operation(conn, &operation)
         })
     }
 }

@@ -8,7 +8,7 @@ use crate::{
     liquidation::{
         share_position_adapter::ledger_of,
         supply_service::{
-            SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet, send_deposit_funding,
+            SupplyAction, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet, send_deposit_funding,
         },
     },
     persistance::{
@@ -560,4 +560,52 @@ async fn a_refill_invalidates_only_the_resupply_balance_read_started_before_its_
     let current = store.obligations(wallet, ledger).unwrap();
     assert!(refill.check(wallet, ledger, &current, &1u8.into()).is_err());
     assert_eq!(refill_funds(&store, &proceeds, 100_000).await.available(), 100_000u64);
+}
+
+#[tokio::test]
+async fn manual_and_automatic_deposits_admit_one_winner_and_replay_its_id() {
+    let file = NamedTempFile::new().unwrap();
+    let db = store(&file);
+    let route = destination();
+    let refill = candidate(&db, &route, 40_000, 100_000).await;
+    let manual = SupplyRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        action: SupplyAction::Deposit {
+            source: SupplyWallet::Main,
+        },
+        ..refill.request.clone()
+    };
+    let submit =
+        |request| db.insert_supply_operation(request, refill.owner, refill.lending_canister, refill.ic_url.clone());
+    let barrier = std::sync::Barrier::new(2);
+    let result = std::thread::scope(|scope| {
+        let automatic = scope.spawn(|| {
+            barrier.wait();
+            db.start_resupply(refill.clone()).unwrap();
+        });
+        barrier.wait();
+        let result = submit(manual.clone());
+        automatic.join().unwrap();
+        result
+    });
+    let saved = db.active_supply_operations().unwrap();
+    assert_eq!(saved.len(), 1);
+    match result {
+        Ok(_) => {
+            assert_eq!(saved[0].request, manual);
+            assert_eq!(submit(manual.clone()).unwrap().request, manual);
+        }
+        Err(error) => {
+            assert_eq!(saved[0].request, refill.request);
+            assert!(matches!(error.downcast_ref::<SupplyError>(), Some(SupplyError::Busy)));
+        }
+    }
+    let other = SupplyRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        ..manual
+    };
+    assert!(matches!(
+        submit(other).unwrap_err().downcast_ref::<SupplyError>(),
+        Some(SupplyError::Busy)
+    ));
 }

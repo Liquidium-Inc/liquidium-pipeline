@@ -422,16 +422,20 @@ fn a_pool_accepts_a_second_request_only_after_the_first_operation_is_terminal() 
     let mut first = save_new(&wal, request());
     let second = request();
 
-    // Checks the database constraint directly instead of relying on the command's busy check.
-    assert!(
-        wal.insert_supply_operation(
+    use super::super::commands::storage_error;
+    let error = wal
+        .insert_supply_operation(
             second.clone(),
             first.owner,
             first.lending_canister,
             first.ic_url.clone(),
         )
-        .is_err()
-    );
+        .unwrap_err();
+    assert!(matches!(storage_error(error), SupplyError::Busy));
+    assert!(matches!(
+        storage_error(anyhow::anyhow!("disk full")),
+        SupplyError::Storage(_)
+    ));
     assert_eq!(wal.active_supply_operations().unwrap().len(), 1);
 
     first.phase = SupplyPhase::Completed {

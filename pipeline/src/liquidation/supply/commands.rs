@@ -17,7 +17,10 @@ enum SupplyUpdate {
     Resolve { decision: OperatorDecision },
 }
 
-fn storage_error(error: anyhow::Error) -> SupplyError {
+pub(super) fn storage_error(error: anyhow::Error) -> SupplyError {
+    if let Some(error) = error.downcast_ref::<SupplyError>() {
+        return error.clone();
+    }
     if let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() {
         return SupplyError::Invalid(conflict.to_string());
     }
@@ -48,19 +51,8 @@ impl SupplyOperations {
             return Err(SupplyError::Invalid("only automatic refills can spend Resupply".into()));
         }
         let _guard = supply_lock::acquire(request.pool).await;
-        // Returns the original intent for repeated submissions of the same request.
-        if let Some(saved) = self.wal.supply_operation(&request.id).map_err(storage_error)? {
-            return if saved.request == request {
-                Ok(saved)
-            } else {
-                Err(SupplyError::Invalid("operation id belongs to another request".into()))
-            };
-        }
         if request.amount.len() > MAX_AMOUNT_TEXT_LEN {
             return Err(SupplyError::Invalid("amount is too long".into()));
-        }
-        if self.wal.supply_pool_busy(request.pool).map_err(storage_error)? {
-            return Err(SupplyError::Busy);
         }
         self.wal
             .insert_supply_operation(
