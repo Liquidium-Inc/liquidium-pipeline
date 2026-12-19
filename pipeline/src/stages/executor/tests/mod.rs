@@ -5,17 +5,18 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use candid::{Decode, Nat, Principal};
+use candid::{Decode, Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use liquidium_pipeline_core::types::protocol_types::{
-    AssetType, LiquidationAmounts, LiquidationInflowRecord, LiquidationRequest, LiquidationStatus, TxStatus,
+    AssetType, LiquidationAmounts, LiquidationInflowRecord, LiquidationRequest, LiquidationStatus, ProtocolError,
+    TxStatus,
 };
 
 use crate::{
-    approval_state::ApprovalState, persistance::MockLiquidationIntentStore, stage::PipelineStage,
-    swappers::model::SwapRequest,
+    approval_state::ApprovalState, liquidation::funding_policy::FundingConfig, persistance::MockLiquidationIntentStore,
+    stage::PipelineStage, swappers::model::SwapRequest, watchdog::WatchdogEvent,
 };
 
 fn p(text: &str) -> Principal {
@@ -24,6 +25,7 @@ fn p(text: &str) -> Principal {
 
 fn make_request(borrower: Principal, debt_asset: ChainToken) -> ExecutorRequest {
     ExecutorRequest {
+        funding: Default::default(),
         liquidation: LiquidationRequest {
             borrower,
             debt_pool_id: p("hkmli-faaaa-aaaar-qb4ba-cai"),
@@ -57,6 +59,7 @@ fn make_request(borrower: Principal, debt_asset: ChainToken) -> ExecutorRequest 
 
 fn make_liquidation_result(id: u128) -> LiquidationResult {
     LiquidationResult {
+        supply_funding: None,
         amounts: LiquidationAmounts {
             collateral_received: Nat::from(0u8),
             debt_repaid: Nat::from(0u8),
@@ -95,8 +98,9 @@ fn lending_canister() -> Principal {
 
 fn test_executor<A: PipelineAgent>(
     agent: A,
-    intents: MockLiquidationIntentStore,
+    mut intents: MockLiquidationIntentStore,
 ) -> BasicExecutor<A, MockLiquidationIntentStore> {
+    intents.expect_manual_supply_busy().returning(|_| Ok(false));
     BasicExecutor::new(
         Arc::new(agent),
         Account {
@@ -106,6 +110,7 @@ fn test_executor<A: PipelineAgent>(
         lending_canister(),
         Arc::new(intents),
         Arc::new(ApprovalState::new()),
+        FundingConfig::parse(None, None, None, None).unwrap(),
     )
 }
 
@@ -153,5 +158,8 @@ impl crate::watchdog::Watchdog for RecordingWatchdog {
 }
 
 mod execution_flows;
+mod funding;
 mod profile_errors;
 mod receipts;
+mod supply_authorization;
+mod supply_submission;

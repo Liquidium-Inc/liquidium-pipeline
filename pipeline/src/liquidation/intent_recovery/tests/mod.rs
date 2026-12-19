@@ -12,6 +12,7 @@ use crate::swappers::model::SwapRequest;
 
 mod offer_matching;
 mod recovery_flows;
+mod supply_ingress;
 
 pub(super) const OFFER: u64 = 7_179_194;
 pub(super) const CREATED_AT: i64 = 1_795_101_146;
@@ -50,6 +51,7 @@ pub(super) fn request(collateral_share_receiver: bool) -> ExecutorRequest {
     let debt = token(debt_ledger(), "ckUSDT", 6);
     let collateral = token(collateral_ledger(), "ckETH", 18);
     ExecutorRequest {
+        funding: Default::default(),
         liquidation: LiquidationRequest {
             borrower: p("mfddq-cyaaa-aaaaa-aaaaa-aaaaa-aaaaa-pbai"),
             debt_pool_id: debt_pool(),
@@ -89,6 +91,7 @@ pub(super) fn result(id: u128, share_receiver: Option<Principal>) -> Liquidation
         status: TransferStatus::Success,
     };
     LiquidationResult {
+        supply_funding: None,
         amounts: LiquidationAmounts {
             collateral_received: Nat::from(6_554_695_335_714_284u64),
             debt_repaid: Nat::from(6_570_340u64),

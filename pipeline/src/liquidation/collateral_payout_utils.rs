@@ -58,6 +58,7 @@ mod tests {
 
     fn result(profile: Option<Principal>, amount: u64) -> LiquidationResult {
         LiquidationResult {
+            supply_funding: None,
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(amount),
                 debt_repaid: Nat::from(100u8),

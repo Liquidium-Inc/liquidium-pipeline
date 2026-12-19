@@ -3,6 +3,8 @@ use core::fmt;
 use candid::{CandidType, Nat, Principal};
 use serde::{Deserialize, Serialize};
 
+pub use super::lending_bindings::LiquidationSupplyFunding;
+
 // Max liquidation ratio
 pub const MAX_LIQUIDATION_RATIO: u64 = 500; // 50% of debt can be liquidated at once
 
@@ -14,10 +16,57 @@ pub struct LiquidationRequest {
     pub debt_amount: Nat,              // Amount of debt to repay
     pub receiver_address: Principal,   // Account that receives collateral and change
     pub buy_bad_debt: bool,
-    /// Credits collateral supply shares to this existing profile of the caller’s default ICP account.
+    /// Credits collateral supply shares to the authorized funding profile, or the default ICP profile for wallet funding.
     /// Pays underlying tokens to `receiver_address` when absent.
     #[serde(default)]
     pub collateral_share_receiver: Option<Principal>,
+}
+
+/// Authorizes the funding profile's supplied assets for the exact liquidation terms until expiry.
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct LiquidateFromSupplyRequest {
+    pub funding_profile: Principal,
+    pub liquidation: LiquidationRequest,
+    pub min_collateral_amount: Nat,
+    pub expiry_timestamp: u64,
+}
+
+impl LiquidateFromSupplyRequest {
+    /// Returns the canister's exact wallet-signing message using the current wallet nonce.
+    pub fn signing_message(&self, nonce: u128) -> String {
+        let payout = match self.liquidation.collateral_share_receiver {
+            Some(profile) => format!("Supply shares to {profile}"),
+            None => "Underlying tokens".to_string(),
+        };
+        format!(
+            "Liquidium: Liquidate From Supply\n\nFunding Profile: {}\nBorrower: {}\nDebt Pool: {}\nCollateral Pool: {}\nMaximum Repayment: {}\nReceiver: {}\nCollateral Payout: {}\nBuy Bad Debt: {}\nMinimum Gross Collateral: {}\nExpires: {}\nNonce: {}",
+            self.funding_profile,
+            self.liquidation.borrower,
+            self.liquidation.debt_pool_id,
+            self.liquidation.collateral_pool_id,
+            self.liquidation.debt_amount,
+            self.liquidation.receiver_address,
+            payout,
+            self.liquidation.buy_bad_debt,
+            self.min_collateral_amount,
+            self.expiry_timestamp,
+            nonce,
+        )
+    }
+}
+
+/// Binds supply funding to the authenticated caller without an external wallet signature.
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct SignedLiquidateFromSupplyRequest {
+    pub data: LiquidateFromSupplyRequest,
+    pub signature_info: LendingSignature,
+}
+
+/// Returns actual liquidation amounts together with the exact supply shares burned.
+#[derive(Debug, CandidType, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct SupplyFundedLiquidationResult {
+    pub liquidation: LiquidationResult,
+    pub funding: LiquidationSupplyFunding,
 }
 
 pub trait Asset {
@@ -118,6 +167,9 @@ pub struct LiquidationResult {
     /// Identifies the profile credited with collateral shares, or `None` when no shares were seized.
     #[serde(default)]
     pub collateral_share_receiver: Option<Principal>,
+    /// Records supply funding when repayment burned shares instead of taking a wallet transfer.
+    #[serde(default)]
+    pub supply_funding: Option<LiquidationSupplyFunding>,
 }
 
 /// The destination of a lending `withdraw`. The bot uses only the `Native` kind of the canister.
@@ -168,6 +220,9 @@ pub struct LendingPositionView {
     pub deposited_native_now: Nat,
     /// The supply shares. Interest does not change this number.
     pub deposit_scaled: Nat,
+    /// Returns the current lending index when present in the canister response.
+    #[serde(default)]
+    pub lending_index_now: Option<Nat>,
 }
 
 #[derive(Debug, CandidType, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -231,6 +286,7 @@ pub struct TxStatus {
 
 #[derive(Debug, CandidType, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub enum LiquidationStatus {
+    Pending,
     Success,
     FailedLiquidation(String),
     CollateralTransferFailed(String),

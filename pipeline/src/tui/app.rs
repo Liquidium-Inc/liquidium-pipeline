@@ -157,23 +157,9 @@ pub(super) struct BalanceRowData {
     pub(super) bridge: String,
 }
 
-#[derive(Clone, Debug, thiserror::Error)]
-pub(super) enum SupplySnapshotError {
-    #[error("supply lookup timed out")]
-    Timeout,
-    #[error("pool discovery failed: {0}")]
-    Pools(String),
-    #[error("profile lookup failed: {0}")]
-    Profile(String),
-}
-
-#[derive(Clone, Debug, thiserror::Error)]
-pub(super) enum SupplyQueryError {
-    #[error("lookup timed out")]
-    Timeout,
-    #[error("{0}")]
-    Query(String),
-}
+pub(super) use crate::liquidation::supply_adapter::{
+    SupplyAccountError as SupplySnapshotError, SupplyQueryError,
+};
 
 #[derive(Clone, Debug)]
 pub(super) enum SupplyDepositAddress {

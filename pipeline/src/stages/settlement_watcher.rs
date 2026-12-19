@@ -4,7 +4,7 @@ use candid::Principal;
 use tracing::instrument;
 use tracing::{info, warn};
 
-use crate::liquidation::lending_queries::get_liquidation;
+use crate::liquidation::lending_queries::refresh_liquidation_receipt;
 use crate::persistance::{LiqResultRecord, ResultStatus, WalStore};
 use crate::stages::executor::ExecutionReceipt;
 use crate::wal::{decode_receipt_wrapper, wal_save_receipt};
@@ -92,15 +92,16 @@ where
             .ok_or_else(|| format!("missing liquidation_result for WAL id {}", row.id))?
             .id;
 
-        let fresh = match get_liquidation(self.agent.as_ref(), &self.lending_canister, liq_id).await {
-            Ok(liq) => liq,
+        let changed = match refresh_liquidation_receipt(self.agent.as_ref(), &self.lending_canister, &mut receipt).await
+        {
+            Ok(changed) => changed,
             Err(err) => {
-                warn!("[settlement] get_liquidation failed liq_id={} err={}", liq_id, err);
+                warn!("[settlement] liquidation refresh failed liq_id={} err={}", liq_id, err);
                 return Ok(());
             }
         };
 
-        if receipt.apply_pool_view(fresh) {
+        if changed {
             let touch_meta = row.status != ResultStatus::WaitingProfit;
             self.update_receipt_meta(&row, &receipt, touch_meta).await?;
         }
@@ -145,6 +146,7 @@ mod tests {
     use super::*;
 
     use crate::executors::executor::ExecutorRequest;
+    use crate::liquidation::funding_policy::SelectedFunding;
     use crate::persistance::{
         FinalizerDecisionSnapshot, LiqMetaWrapper, MockWalStore, ResultStatus, WalProfitSnapshot,
     };
@@ -157,9 +159,12 @@ mod tests {
     use liquidium_pipeline_core::tokens::asset_id::AssetId;
     use liquidium_pipeline_core::tokens::chain_token::ChainToken;
     use liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount;
-    use liquidium_pipeline_core::types::protocol_types::{
-        AssetType, LiquidationAmounts, LiquidationRequest, LiquidationResult, LiquidationStatus, ProtocolError,
-        TransferStatus, TxStatus,
+    use liquidium_pipeline_core::types::{
+        lending_bindings::ProtocolError as SupplyProtocolError,
+        protocol_types::{
+            AssetType, LiquidationAmounts, LiquidationRequest, LiquidationResult, LiquidationStatus,
+            LiquidationSupplyFunding, ProtocolError, SupplyFundedLiquidationResult, TransferStatus, TxStatus,
+        },
     };
     use mockall::predicate::eq;
 
@@ -177,6 +182,7 @@ mod tests {
             fee: Nat::from(1_000u64),
         };
         ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),
@@ -222,6 +228,7 @@ mod tests {
 
     fn make_liq_result(liq_id: u128, collateral_status: TransferStatus) -> LiquidationResult {
         LiquidationResult {
+            supply_funding: None,
             id: liq_id,
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(0u32),
@@ -271,6 +278,130 @@ mod tests {
         let wrapper = LiqMetaWrapper::new(receipt);
         encode_meta(&mut row, &wrapper).expect("encode_meta should succeed");
         row
+    }
+
+    fn supply_receipt(status: TransferStatus) -> ExecutionReceipt {
+        let profile = Principal::self_authenticating(b"supply funding profile");
+        let mut request = make_request(false, None);
+        request.funding = SelectedFunding::Supply { profile };
+        request.liquidation.debt_amount = Nat::from(1_500_000u64);
+        let mut liquidation = make_liq_result(42, status);
+        liquidation.status = LiquidationStatus::CoreExecuted;
+        liquidation.amounts.collateral_received = Nat::from(2_000_000u64);
+        liquidation.supply_funding = Some(LiquidationSupplyFunding {
+            funding_profile: profile,
+            burned_supply_shares: Nat::from(850u64),
+        });
+        ExecutionReceipt::from_result(request, liquidation)
+    }
+
+    #[tokio::test]
+    async fn supply_payout_refresh_enqueues_settled_receipts_with_their_funding_details() {
+        for (use_fallback, old_status) in [
+            (false, TransferStatus::Pending),
+            (true, TransferStatus::Failed("delivery delayed".into())),
+        ] {
+            let receipt = supply_receipt(old_status);
+            let mut fresh = receipt.liquidation_result.clone().unwrap();
+            let funding = fresh.supply_funding.take().unwrap();
+            let repayment = fresh.amounts.debt_repaid.clone();
+            fresh.collateral_tx.status = TransferStatus::Success;
+            fresh.status = LiquidationStatus::Success;
+            let row = make_row(ResultStatus::WaitingCollateral, receipt);
+            let mut wal = MockWalStore::new();
+            expect_pages(&mut wal, vec![row], vec![]);
+            let saved_funding = funding.clone();
+            wal.expect_upsert_result().once().returning(move |row| {
+                let receipt = decode_receipt_wrapper(&row).unwrap().unwrap().receipt;
+                let liquidation = receipt.liquidation_result.unwrap();
+                assert_eq!(liquidation.supply_funding.as_ref(), Some(&saved_funding));
+                assert_eq!(liquidation.amounts.debt_repaid, repayment);
+                assert_eq!(liquidation.collateral_tx.status, TransferStatus::Success);
+                assert!(matches!(receipt.status, ExecutionStatus::Success));
+                Ok(())
+            });
+            wal.expect_update_status()
+                .with(eq("42"), eq(ResultStatus::Enqueued), eq(true))
+                .once()
+                .returning(|_, _, _| Ok(()));
+
+            let mut agent = MockPipelineAgent::new();
+            let args = Encode!(&42u128).unwrap();
+            let result = SupplyFundedLiquidationResult {
+                liquidation: fresh.clone(),
+                funding,
+            };
+            agent
+                .expect_call_query::<Result<SupplyFundedLiquidationResult, SupplyProtocolError>>()
+                .with(
+                    eq(Principal::anonymous()),
+                    eq("get_supply_funded_liquidation"),
+                    eq(args.clone()),
+                )
+                .once()
+                .returning(move |_, _, _| {
+                    if use_fallback {
+                        Err("supply lookup unavailable".into())
+                    } else {
+                        Ok(Ok(result.clone()))
+                    }
+                });
+            if use_fallback {
+                agent
+                    .expect_call_query::<Result<LiquidationResult, ProtocolError>>()
+                    .with(eq(Principal::anonymous()), eq("get_liquidation"), eq(args))
+                    .once()
+                    .returning(move |_, _, _| Ok(Ok(fresh.clone())));
+            }
+            let watcher = SettlementWatcher::new(Arc::new(wal), Arc::new(agent), Principal::anonymous());
+            watcher.tick().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn supply_payout_waits_when_the_transfer_failed_or_the_refreshed_funding_conflicts() {
+        for conflicts in [false, true] {
+            let receipt = supply_receipt(TransferStatus::Pending);
+            let mut fresh = receipt.liquidation_result.clone().unwrap();
+            let mut funding = fresh.supply_funding.take().unwrap();
+            if conflicts {
+                funding.burned_supply_shares += Nat::from(1u8);
+                fresh.collateral_tx.status = TransferStatus::Success;
+                fresh.status = LiquidationStatus::Success;
+            } else {
+                fresh.collateral_tx.status = TransferStatus::Failed("delivery delayed".into());
+                fresh.status = LiquidationStatus::CollateralTransferFailed("delivery delayed".into());
+            }
+            let result = SupplyFundedLiquidationResult {
+                liquidation: fresh,
+                funding,
+            };
+            let mut agent = MockPipelineAgent::new();
+            agent
+                .expect_call_query::<Result<SupplyFundedLiquidationResult, SupplyProtocolError>>()
+                .once()
+                .returning(move |_, _, _| Ok(Ok(result.clone())));
+
+            let mut wal = MockWalStore::new();
+            expect_pages(
+                &mut wal,
+                vec![make_row(ResultStatus::WaitingCollateral, receipt)],
+                vec![],
+            );
+            wal.expect_update_status().never();
+            if !conflicts {
+                wal.expect_upsert_result().once().returning(|row| {
+                    let receipt = decode_receipt_wrapper(&row).unwrap().unwrap().receipt;
+                    let liquidation = receipt.liquidation_result.unwrap();
+                    assert_eq!(row.status, ResultStatus::WaitingCollateral);
+                    assert!(matches!(liquidation.collateral_tx.status, TransferStatus::Failed(_)));
+                    assert_eq!(liquidation.amounts.debt_repaid, Nat::from(1_000_000u64));
+                    Ok(())
+                });
+            }
+            let watcher = SettlementWatcher::new(Arc::new(wal), Arc::new(agent), Principal::anonymous());
+            watcher.tick().await.unwrap();
+        }
     }
 
     #[tokio::test]

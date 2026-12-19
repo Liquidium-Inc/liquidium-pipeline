@@ -172,6 +172,10 @@ impl WalStore for TestWal {
         Ok(false)
     }
 
+    async fn pending_supply_share_change(&self, _pool: Principal) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn upsert_result(&self, row: LiqResultRecord) -> anyhow::Result<()> {
         *self.row.lock().expect("WAL lock") = Some(row);
         Ok(())
@@ -286,6 +290,10 @@ impl BatchWal {
 #[async_trait]
 impl WalStore for BatchWal {
     async fn manual_supply_busy(&self, _pool: Principal) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn pending_supply_share_change(&self, _pool: Principal) -> anyhow::Result<bool> {
         Ok(false)
     }
 
@@ -684,6 +692,7 @@ fn receipt_with_id(liquidation_id: u128) -> ExecutionReceipt {
     let debt = debt_token();
     ExecutionReceipt {
         request: ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),
@@ -711,6 +720,7 @@ fn receipt_with_id(liquidation_id: u128) -> ExecutionReceipt {
             min_collateral_amount: Nat::from(0u8),
         },
         liquidation_result: Some(LiquidationResult {
+            supply_funding: None,
             id: liquidation_id,
             timestamp: 0,
             amounts: LiquidationAmounts {

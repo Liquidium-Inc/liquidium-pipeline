@@ -1,8 +1,7 @@
 //! One withdrawal, shared by the CLI and the TUI: where it leaves from, where
 //! it goes, and how much it sends. "all" sends the balance less what the source
 //! must keep to pay for the send.
-use std::str::FromStr;
-use std::sync::Arc;
+use std::{path::Path, str::FromStr, sync::Arc};
 
 use alloy::network::AnyNetwork;
 use alloy::primitives::Address as EvmAddress;
@@ -22,7 +21,7 @@ use solana_sdk::{message::Message, pubkey::Pubkey, signature::Keypair, signer::S
 use solana_system_interface::instruction as system_instruction;
 
 use crate::config::{Config, ConfigTrait};
-use crate::context::PipelineContext;
+use crate::{context::PipelineContext, persistance::sqlite::SqliteWalStore};
 
 /// The least ETH kept for gas, whatever the gas price.
 const EVM_NATIVE_GAS_BUFFER_WEI: u128 = 200_000_000_000_000;
@@ -210,12 +209,26 @@ pub(crate) async fn withdraw_amount(
     let all = text.trim().eq_ignore_ascii_case("all");
     let exact = || ChainTokenAmount::from_decimal_str(token.clone(), text);
     let units = match token {
-        ChainToken::Icp { fee, .. } => {
+        ChainToken::Icp { ledger, fee, .. } => {
             if !all {
                 return exact();
             }
             let balance = balance_units(ctx, source, asset).await?;
-            balance_after(balance, to_units(fee, "ledger fee")?, "the ledger fee")?
+            let reserved = if source == WithdrawSource::Main && Path::new(&ctx.config.db_path).exists() {
+                let store = SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 5_000)
+                    .map_err(|error| error.to_string())?;
+                let reserved = store
+                    .reserved_resupply_proceeds(*ledger, ctx.config.liquidator_principal, None)
+                    .map_err(|error| error.to_string())?;
+                to_units(&reserved, "reserved resupply proceeds")?
+            } else {
+                0
+            };
+            balance_after(
+                balance,
+                reserved.saturating_add(to_units(fee, "ledger fee")?),
+                "the ledger fee and reserved proceeds",
+            )?
         }
         ChainToken::EvmNative { .. } => {
             if !all {
@@ -268,6 +281,23 @@ pub(crate) async fn withdraw_amount(
         return Err(format!("no {} to send", asset.symbol));
     }
     Ok(ChainTokenAmount::from_raw(token.clone(), Nat::from(units)))
+}
+
+/// Uses the shared journal guard when a Main ICP send could spend resupply proceeds.
+pub(crate) async fn send_withdrawal(
+    ctx: &PipelineContext,
+    source: WithdrawSource,
+    asset: &AssetId,
+    to: ChainAccount,
+    amount: ChainTokenAmount,
+) -> Result<String, String> {
+    if source == WithdrawSource::Main && matches!(amount.token, ChainToken::Icp { .. }) {
+        return crate::outbound::main_wallet::withdraw(ctx, amount.token, to, amount.value).await;
+    }
+    source
+        .transfers(ctx)
+        .transfer_by_asset_id(asset, to, amount.value)
+        .await
 }
 
 /// What is left to send after keeping `keep` back. Refused when nothing is left.

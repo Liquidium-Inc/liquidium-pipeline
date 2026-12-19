@@ -6,6 +6,7 @@ use crate::{
         supply_records::{HoldingScope, SupplyPayoutConflict},
     },
 };
+use crate::outbound::driver::LedgerTransferAttempt;
 use diesel::{
     Connection, RunQueryDsl,
     connection::SimpleConnection,
@@ -70,6 +71,14 @@ fn payout_claim(op: &mut SupplyOperation, block: u64, memo: &[u8]) {
     op.phase = SupplyPhase::Completed {
         receipt: block.to_string(),
     };
+}
+
+#[test]
+fn a_legacy_funding_operation_resumes_as_a_replay() {
+    let mut saved = serde_json::to_value(operation(funding())).unwrap();
+    saved.as_object_mut().unwrap().remove("funding_attempt");
+    let restored: SupplyOperation = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.funding_attempt, LedgerTransferAttempt::Replay);
 }
 
 #[test]
@@ -544,5 +553,34 @@ fn history_includes_a_tracked_operation_that_finishes_outside_the_recent_window(
         history
             .iter()
             .any(|op| op.request.id == tracked.request.id && !op.active())
+    );
+}
+
+#[test]
+fn refill_limits_the_transfer_to_cap_room_after_both_fees() {
+    use crate::liquidation::supply_service::deposit::resupply_transfer_amount;
+    use liquidium_pipeline_core::ray_math::RAY;
+
+    let received = Nat::from(120u8);
+    let fee = Nat::from(5u8);
+    let index = Nat::from(RAY);
+    let supply = Nat::from(910u32);
+    let capped = resupply_transfer_amount(&received, &fee, &index, &supply, Some(&1000u32.into()));
+    assert_eq!(capped, Some(95u8.into()));
+    let uncapped = resupply_transfer_amount(&received, &fee, &index, &supply, None);
+    assert_eq!(uncapped, Some(115u8.into()));
+    assert_eq!(
+        resupply_transfer_amount(&received, &fee, &index, &supply, Some(&supply)),
+        None
+    );
+    assert_eq!(
+        resupply_transfer_amount(
+            &received,
+            &fee,
+            &Nat::from(RAY * 2),
+            &455u32.into(),
+            Some(&911u32.into())
+        ),
+        None
     );
 }

@@ -36,6 +36,11 @@ pub struct SqliteWalStore {
 }
 
 impl SqliteWalStore {
+    /// Returns true for a journal opened without schema initialization.
+    pub(in crate::persistance) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn new(path: &str) -> Result<Self> {
         Self::new_with_busy_timeout(path, 5_000)
     }
@@ -94,7 +99,7 @@ impl SqliteWalStore {
             apply_read_only_pragmas(&mut conn, self.busy_timeout_ms)
                 .with_context(|| format!("apply sqlite pragmas (mode=ro path={})", self.db_path))?;
         } else {
-            apply_pragmas(&mut conn, self.busy_timeout_ms)
+            apply_connection_pragmas(&mut conn, self.busy_timeout_ms)
                 .with_context(|| format!("apply sqlite pragmas (mode=rw path={})", self.db_path))?;
         }
         Ok(conn)
@@ -179,7 +184,11 @@ impl SqliteWalStore {
 #[async_trait]
 impl WalStore for SqliteWalStore {
     async fn manual_supply_busy(&self, pool: candid::Principal) -> anyhow::Result<bool> {
-        self.supply_pool_busy(pool)
+        self.supply_mutation_pending(pool)
+    }
+
+    async fn pending_supply_share_change(&self, pool: candid::Principal) -> anyhow::Result<bool> {
+        SqliteWalStore::pending_supply_share_change(self, pool)
     }
 
     async fn get_pending(&self, limit: usize) -> Result<Vec<LiqResultRecord>> {
@@ -305,6 +314,10 @@ impl WalStore for SqliteWalStore {
                 .execute(&mut conn)?;
         }
         Ok(())
+    }
+
+    async fn finish_with_resupply(&self, liq_id: &str, proceeds: super::super::resupply::DebtProceeds) -> Result<()> {
+        self.finish_and_enqueue_resupply(liq_id, proceeds)
     }
 
     async fn update_failure(
@@ -519,6 +532,9 @@ pub fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
     restart_open_attempt_counts_once(conn)?;
     super::super::liquidation_intake::initialize_schema(conn)?;
     super::super::supply_records::initialize_supply_records(conn)?;
+    super::super::resupply::initialize_schema(conn)?;
+    super::super::main_wallet::initialize_schema(conn)?;
+    super::super::supply_records::initialize_holding_index(conn)?;
     Ok(())
 }
 
@@ -544,17 +560,21 @@ fn restart_open_attempt_counts_once(conn: &mut SqliteConnection) -> Result<()> {
 }
 
 pub fn apply_pragmas(conn: &mut SqliteConnection, busy_timeout_ms: i64) -> Result<()> {
+    // Sets database-wide pragmas at open so competing checkouts can enter their transactions.
+    conn.batch_execute("PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=FULL;")?;
+    apply_connection_pragmas(conn, busy_timeout_ms)
+}
+
+fn apply_connection_pragmas(conn: &mut SqliteConnection, busy_timeout_ms: i64) -> Result<()> {
     conn.batch_execute(&format!(
         r#"
-        PRAGMA journal_mode=DELETE;
+        PRAGMA busy_timeout={};
         PRAGMA synchronous=FULL;
         PRAGMA fullfsync=ON;
         PRAGMA temp_store=FILE;
         PRAGMA cache_size=1000;
         PRAGMA mmap_size=0;
-        PRAGMA auto_vacuum=FULL;
         PRAGMA secure_delete=ON;
-        PRAGMA busy_timeout={};
     "#,
         busy_timeout_ms
     ))?;

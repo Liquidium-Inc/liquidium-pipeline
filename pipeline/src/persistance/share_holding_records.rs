@@ -11,8 +11,7 @@ pub enum OpenWithdraw {
     Submitting {
         /// The amount that the call asks for.
         amount: Nat,
-        /// The share count of the position before the call.
-        /// The same count after the expiry proves that the call did not run.
+        /// Records the position's share count before the call for review.
         shares_before: Nat,
         /// The expiry of the signed request, in Unix seconds. None for an intent saved before this field.
         #[serde(default)]
@@ -174,6 +173,7 @@ mod tests {
             status: TransferStatus::Success,
         };
         let result = LiquidationResult {
+            supply_funding: None,
             amounts: LiquidationAmounts {
                 collateral_received: Nat::from(5u8),
                 debt_repaid: Nat::from(4u8),
@@ -190,7 +190,9 @@ mod tests {
         };
         let mut json = serde_json::to_value(&result).unwrap();
         json.as_object_mut().unwrap().remove("collateral_share_receiver");
+        json.as_object_mut().unwrap().remove("supply_funding");
         let read: LiquidationResult = serde_json::from_value(json).unwrap();
         assert_eq!(read.collateral_share_receiver, None);
+        assert_eq!(read.supply_funding, None);
     }
 }

@@ -158,6 +158,7 @@ fn receipt() -> ExecutionReceipt {
     let debt = token(p(2), "OUT", 5);
     ExecutionReceipt {
         request: ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: p(6),
                 debt_pool_id: p(7),
@@ -185,6 +186,7 @@ fn receipt() -> ExecutionReceipt {
             min_collateral_amount: Nat::from(0u8),
         },
         liquidation_result: Some(LiquidationResult {
+            supply_funding: None,
             id: 42,
             timestamp: 0,
             amounts: LiquidationAmounts {
