@@ -139,6 +139,34 @@ fn fee_rows(file: &NamedTempFile) -> Vec<csv::StringRecord> {
 }
 
 #[tokio::test]
+async fn refill_export_reloads_after_truncation_or_replacement() {
+    let file = NamedTempFile::new().unwrap();
+    let db = store(&file);
+    prepared_resupply(&db).await;
+    complete(&db);
+    let csv = NamedTempFile::new().unwrap();
+    let exporter = crate::stages::export::ExportStage {
+        path: csv.path().to_str().unwrap().into(),
+    };
+    exporter.export_refill_fees(&db).unwrap();
+    let expected = std::fs::read_to_string(csv.path()).unwrap();
+    assert_eq!(expected.lines().count(), 3);
+    csv.as_file().set_len(0).unwrap();
+    exporter.export_refill_fees(&db).unwrap();
+    assert_eq!(std::fs::read_to_string(csv.path()).unwrap(), expected);
+
+    let replacement = NamedTempFile::new().unwrap();
+    let other = expected.replace("resupply:", "external:");
+    std::fs::write(replacement.path(), &other).unwrap();
+    replacement.persist(csv.path()).unwrap();
+    exporter.export_refill_fees(&store(&file)).unwrap();
+    exporter.export_refill_fees(&db).unwrap();
+    let rows = std::fs::read_to_string(csv.path()).unwrap();
+    assert!(rows.starts_with(&other));
+    assert_eq!(rows.lines().count(), 5);
+}
+
+#[tokio::test]
 async fn a_partial_refill_and_late_top_up_use_only_the_live_balance_after_restart() {
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
