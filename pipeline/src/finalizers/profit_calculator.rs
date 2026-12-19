@@ -65,13 +65,13 @@ impl ProfitCalculator for SimpleProfitCalculator {
         // traded amount, so the receive amount already reflects them.
         let fee = fee_total.0.to_i128();
 
-        match (recv, debt, fee) {
-            (Some(r), Some(d), Some(f)) => r - d - f,
-            _ => {
-                warn!("Profit calc overflow: receive or debt too large for i128");
-                0i128
-            }
-        }
+        recv.zip(debt)
+            .and_then(|(received, repaid)| received.checked_sub(repaid))
+            .and_then(|net| net.checked_sub(fee?))
+            .unwrap_or_else(|| {
+                warn!("Realized profit or its inputs exceed the i128 range");
+                0
+            })
     }
 }
 
@@ -144,6 +144,27 @@ mod tests {
             },
             collateral_share_receiver: None,
         }
+    }
+
+    #[test]
+    fn realized_keeps_the_largest_loss_and_handles_underflow() {
+        let token = icp_token("ICP", 8, 2, Principal::anonymous());
+        let req = request(token.clone(), token);
+        let mut liq = liquidation(1, 0);
+        liq.amounts.debt_repaid = Nat::from(i128::MAX as u128);
+        assert_eq!(SimpleProfitCalculator.realized(&req, &liq, None), i128::MIN);
+        liq.amounts.collateral_received = Nat::from(0u8);
+        assert_eq!(SimpleProfitCalculator.realized(&req, &liq, None), 0);
+    }
+
+    #[test]
+    fn realized_uses_net_withdrawal_proceeds_instead_of_the_gross_share_credit() {
+        let token = icp_token("ICP", 8, 2, Principal::anonymous());
+        let req = request(token.clone(), token);
+        let mut liq = liquidation(95, 100);
+        liq.collateral_share_receiver = Some(Principal::anonymous());
+        liq.amounts.collateral_received_as_shares_native = Some(Nat::from(105u8));
+        assert_eq!(SimpleProfitCalculator.realized(&req, &liq, None), -7);
     }
 
     #[test]
