@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub enum RecoverySweepStatus {
     ReadyToSubmit,
     Completed,
+    /// Records a confirmed refusal that left Trader funds available.
+    Rejected,
     OperatorRequired,
 }
 
@@ -42,6 +44,11 @@ impl RecoverySweepState {
             RecoverySweepStatus::Completed => {
                 if self.amount.value != 0u8 && self.txid.as_deref().is_none_or(str::is_empty) {
                     return Err("completed non-zero recovery sweep requires a transaction ID".to_string());
+                }
+            }
+            RecoverySweepStatus::Rejected => {
+                if self.txid.is_some() || self.last_error.as_deref().is_none_or(str::is_empty) {
+                    return Err("a rejected sweep requires a reason and no transaction ID".to_string());
                 }
             }
             RecoverySweepStatus::OperatorRequired => {

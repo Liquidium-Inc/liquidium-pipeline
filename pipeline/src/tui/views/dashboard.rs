@@ -396,6 +396,7 @@ fn multi_venue_fork_rows(meta: Option<&ParsedExecutionMeta>) -> Vec<VenueForkRow
             let (stage, color) = match state.status {
                 crate::persistance::RecoverySweepStatus::ReadyToSubmit => ("ready", Color::Yellow),
                 crate::persistance::RecoverySweepStatus::Completed => ("completed", Color::Green),
+                crate::persistance::RecoverySweepStatus::Rejected => ("rejected", Color::Red),
                 crate::persistance::RecoverySweepStatus::OperatorRequired => ("operator required", Color::Red),
             };
             vec![VenueForkRow {

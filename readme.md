@@ -305,6 +305,10 @@ Token payouts and accepted share withdrawals use one swap queue for both funding
 
 The finalizer requests quotes sequentially. Once a route is ready, it reads Trader’s balance again and checks the journal in the same transaction that saves the route and commits the debit. If the balance falls short, the worker discards the quote and leaves the swap queued without charging a retry. The venue can move funds only after the transaction succeeds.
 
+An intermediate ICPSwap payment belongs to the committed route once the worker records the credit. Before the next hop, the worker checks that Trader can cover that debit alongside any competing deposits.
+
+If a transfer to Recovery fails, the worker alerts the operator and parks the row. A confirmed rejection frees the funds. A lost reply or interrupted submission keeps the amount and fee reserved. The worker never resends that transfer automatically. Ordinary wallet withdrawals from Trader bypass these checks, so check outstanding debits before sending funds manually.
+
 Each cycle checks the first 100 rows and rotates through additional pages of queued and retryable work. Within that window, each ledger offers its largest affordable swap first, breaking ties by age. Already committed venue legs can resume independently of the current balance. After 30 minutes of insufficient funds the worker parks that swap and alerts the operator.
 
 For pool subaccounts the recovery worker calls `check_subaccount` one minute after acceptance. It retries errors at 5, 15 and 30 minutes from acceptance, even after the swap finishes. The first success ends those checks. An empty subaccount can return success before funding, so the response never confirms delivery or clears a shortfall.

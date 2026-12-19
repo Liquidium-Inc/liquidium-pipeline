@@ -74,10 +74,17 @@ pub(crate) fn debit(meta: &LiqMetaWrapper, ledger: Principal) -> Option<Nat> {
             }
             total
         }
-        Some(FinalizerMetaPayload::RecoverySweep(sweep)) if original => Some(match sweep.status {
-            RecoverySweepStatus::Completed => Nat::default(),
-            _ => sweep.amount.value.clone() + sweep.amount.token.fee(),
-        }),
+        Some(FinalizerMetaPayload::RecoverySweep(sweep)) if original => {
+            let settled = matches!(
+                sweep.status,
+                RecoverySweepStatus::Completed | RecoverySweepStatus::Rejected
+            ) && meta.meta_v2.as_ref().is_some_and(|saved| saved.validate().is_ok());
+            Some(if settled {
+                Nat::default()
+            } else {
+                sweep.amount.value.clone() + sweep.amount.token.fee()
+            })
+        }
         None if original && request.swap_args.is_some() && committed(meta) => {
             Some(meta.receipt.liquidation_result.as_ref()?.amounts.collateral_received.clone())
         }

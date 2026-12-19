@@ -451,7 +451,9 @@ impl MultiVenueFinalizer {
                     &mut row,
                     &mut wrapper,
                     &mut state,
-                    "recovery transfer was loaded from the WAL instead of being submitted by the invocation that planned it; verify the trader and recovery ledger balances before requeueing".to_string(),
+                    TransferFailure::Ambiguous(
+                        "recovery transfer was loaded from the journal after an interruption".into(),
+                    ),
                 )
                 .await;
         }
@@ -470,36 +472,37 @@ impl MultiVenueFinalizer {
                 self.persist_state(wal, &mut row, &mut wrapper, state.clone()).await?;
                 Ok(recovery_result(&state))
             }
-            // A refusal and a lost answer both stop the sweep, but they cost an
-            // operator very different amounts of work, so say which happened.
-            // Never automatically repeat a transfer that may already have been
-            // applied.
             Err(failure) => {
-                let reason = match &failure {
-                    TransferFailure::Rejected(error) => format!(
-                        "the ledger refused the recovery transfer and moved nothing, so the trader balance is intact: {error}"
-                    ),
-                    TransferFailure::Ambiguous(error) => format!(
-                        "the recovery transfer got no decided answer and may already have been applied: {error}; compare the trader and recovery ledger balances before requeueing"
-                    ),
-                };
-                self.park_recovery_sweep(wal, &mut row, &mut wrapper, &mut state, reason)
+                self.park_recovery_sweep(wal, &mut row, &mut wrapper, &mut state, failure)
                     .await
             }
         }
     }
 
-    /// Records why a sweep cannot proceed automatically and escalates it. The
-    /// transfer is never retried from this state without an operator.
+    /// Parks both outcomes for review and keeps the debit only when the transfer might have landed.
     async fn park_recovery_sweep(
         &self,
         wal: &dyn WalStore,
         row: &mut crate::persistance::LiqResultRecord,
         wrapper: &mut LiqMetaWrapper,
         state: &mut RecoverySweepState,
-        reason: String,
+        failure: TransferFailure,
     ) -> Result<FinalizerResult, FinalizerError> {
-        state.status = RecoverySweepStatus::OperatorRequired;
+        let (status, reason) = match failure {
+            TransferFailure::Rejected(error) => (
+                RecoverySweepStatus::Rejected,
+                format!(
+                    "The ledger refused the recovery transfer and moved nothing. Trader funds remain available. {error}"
+                ),
+            ),
+            TransferFailure::Ambiguous(error) => (
+                RecoverySweepStatus::OperatorRequired,
+                format!(
+                    "The recovery transfer may already have been applied. Check the Trader and Recovery ledgers. {error}"
+                ),
+            ),
+        };
+        state.status = status;
         state.last_error = Some(reason);
         self.persist_state(wal, row, wrapper, state.clone()).await?;
         self.notify_recovery_operator_required(state).await;
@@ -752,7 +755,10 @@ fn recovery_result(state: &RecoverySweepState) -> FinalizerResult {
     FinalizerResult {
         swap_result: None,
         finalized: state.status == RecoverySweepStatus::Completed,
-        operator_required: state.status == RecoverySweepStatus::OperatorRequired,
+        operator_required: matches!(
+            state.status,
+            RecoverySweepStatus::OperatorRequired | RecoverySweepStatus::Rejected
+        ),
         swapper: Some(RECOVERY_SWAPPER.to_string()),
         reason: Some(match (state.status, state.txid.as_ref()) {
             (RecoverySweepStatus::Completed, Some(txid)) => {
@@ -765,7 +771,7 @@ fn recovery_result(state: &RecoverySweepState) -> FinalizerResult {
                     state.reason
                 )
             }
-            (RecoverySweepStatus::OperatorRequired, _) => state
+            (RecoverySweepStatus::OperatorRequired | RecoverySweepStatus::Rejected, _) => state
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "recovery sweep requires operator reconciliation".to_string()),

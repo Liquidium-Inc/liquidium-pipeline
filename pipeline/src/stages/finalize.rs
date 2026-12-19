@@ -89,6 +89,17 @@ fn retry_delay_secs(base: u64, max: u64, error_count: i32) -> u64 {
 /// A liquidation the stage finished, with the receipt its outcome reports.
 type Finished = (FinalizerResult, ExecutionReceipt);
 
+/// Keeps the claim when a failed journal read or write leaves the sweep outcome uncertain.
+fn may_have_recovery_sweep(row: &LiqResultRecord) -> bool {
+    match decode_receipt_wrapper(row) {
+        Ok(Some(meta)) => matches!(
+            meta.meta_v2.map(|saved| saved.payload),
+            Some(crate::persistance::FinalizerMetaPayload::RecoverySweep(_))
+        ),
+        _ => true,
+    }
+}
+
 /// An outcome is published only after its terminal status is durable. A failed
 /// write leaves the row to run again, so it is reported once (audit L18).
 fn published(
@@ -592,16 +603,23 @@ where
         error: FinalizerError,
         receipt: ExecutionReceipt,
     ) -> Option<Finished> {
-        let mut strikes = row.error_count;
-        // A plan committed in this call drops the route-search strikes, so a
-        // row that would end or park reads its stored count again.
-        if strikes + 1 >= MAX_FINALIZER_ERRORS
-            && let Ok(Some(stored)) = self.wal.get_result(&row.id).await
-        {
-            strikes = stored.error_count;
-        }
-        let attempt = strikes + 1;
+        // Rechecks the saved plan because a new commitment resets the route-search strikes.
+        let stored = if row.error_count + 1 >= MAX_FINALIZER_ERRORS {
+            self.wal.get_result(&row.id).await.ok().flatten()
+        } else {
+            None
+        };
+        let attempt = stored.as_ref().unwrap_or(row).error_count + 1;
         let exhausted = attempt >= MAX_FINALIZER_ERRORS;
+        let error = match error {
+            FinalizerError::Retryable(reason)
+                if exhausted
+                    && (stored.as_ref().is_none_or(may_have_recovery_sweep) || may_have_recovery_sweep(row)) =>
+            {
+                FinalizerError::VenueCustody(reason)
+            }
+            other => other,
+        };
         let err_msg = error.message().to_string();
         warn!(
             "[finalize] finalization failed liq_id={} kind={} attempt={} err={}",

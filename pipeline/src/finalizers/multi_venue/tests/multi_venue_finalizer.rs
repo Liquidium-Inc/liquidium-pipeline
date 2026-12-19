@@ -236,6 +236,7 @@ impl WalStore for TestWal {
 struct BatchWal {
     rows: Mutex<Vec<LiqResultRecord>>,
     recovery_writes_to_fail: AtomicUsize,
+    fail_reads: bool,
 }
 
 impl BatchWal {
@@ -243,6 +244,7 @@ impl BatchWal {
         Self {
             rows: Mutex::new(receipts.into_iter().map(row_for_receipt).collect()),
             recovery_writes_to_fail: AtomicUsize::new(0),
+            fail_reads: false,
         }
     }
 
@@ -315,7 +317,7 @@ impl WalStore for BatchWal {
                 matches!(
                     meta.payload,
                     FinalizerMetaPayload::RecoverySweep(RecoverySweepState {
-                        status: RecoverySweepStatus::ReadyToSubmit,
+                        status: RecoverySweepStatus::ReadyToSubmit | RecoverySweepStatus::OperatorRequired,
                         ..
                     })
                 )
@@ -338,6 +340,7 @@ impl WalStore for BatchWal {
     }
 
     async fn get_result(&self, liq_id: &str) -> anyhow::Result<Option<LiqResultRecord>> {
+        anyhow::ensure!(!self.fail_reads, "injected journal read failure");
         Ok(self
             .rows
             .lock()
@@ -1679,6 +1682,13 @@ async fn ambiguous_recovery_transfer_error_parks_the_sweep() {
     assert!(!result.finalized);
     let state = committed_recovery_state(&wal);
     assert_eq!(state.status, RecoverySweepStatus::OperatorRequired);
+    let meta = wal.wrapper();
+    let ledger = crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset).unwrap();
+    assert_eq!(
+        crate::accounting::trader::debit(&meta, ledger),
+        Some(Nat::from(TOTAL_PAY))
+    );
+    assert!(finalizer.finalize(&wal, meta.receipt).await.unwrap().operator_required);
     assert!(
         state
             .last_error
@@ -1696,6 +1706,39 @@ async fn ambiguous_recovery_transfer_error_parks_the_sweep() {
         state.last_error
     );
     assert_eq!(watchdog.alerts().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_journal_reads_and_writes_at_retry_exhaustion_preserve_an_uncertain_sweep() {
+    for fail_reads in [false, true] {
+        let saved = TestWal::with_recovery_sweep(&receipt(), RecoverySweepStatus::ReadyToSubmit).wrapper();
+        let wal = Arc::new(BatchWal {
+            fail_reads,
+            ..BatchWal::new([receipt()])
+        });
+        wal.update_row(7, |row| {
+            row.error_count = MAX_FINALIZER_ERRORS - 1;
+            encode_meta(row, &saved).unwrap();
+        });
+        wal.recovery_writes_to_fail
+            .store(usize::from(!fail_reads), Ordering::SeqCst);
+        let stage = recovery_retry_stage(
+            wal.clone(),
+            Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, vec![])),
+            Arc::new(MockTransferActions::new()),
+            Arc::new(RecordingWatchdog::default()),
+        );
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        assert_eq!(wal.recovery_writes_to_fail.load(Ordering::SeqCst), 0);
+        assert_eq!(wal.status(7), ResultStatus::OperatorRequired);
+        let meta = decode_receipt_wrapper(&wal.row(7)).unwrap().unwrap();
+        let ledger =
+            crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset).unwrap();
+        assert_eq!(
+            crate::accounting::trader::debit(&meta, ledger),
+            Some(Nat::from(TOTAL_PAY))
+        );
+    }
 }
 
 /// A refusal the ledger decided is not ambiguous: nothing moved, and the
@@ -1722,7 +1765,17 @@ async fn rejected_recovery_transfer_is_parked_as_having_moved_nothing() {
 
     assert!(result.operator_required);
     let state = committed_recovery_state(&wal);
-    assert_eq!(state.status, RecoverySweepStatus::OperatorRequired);
+    assert_eq!(state.status, RecoverySweepStatus::Rejected);
+    let meta = wal.wrapper();
+    let ledger = crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset).unwrap();
+    assert_eq!(crate::accounting::trader::debit(&meta, ledger), Some(Nat::from(0u8)));
+    let mut invalid = meta.clone();
+    invalid.meta_v2.as_mut().unwrap().version += 1;
+    assert_eq!(
+        crate::accounting::trader::debit(&invalid, ledger),
+        Some(Nat::from(TOTAL_PAY))
+    );
+    assert!(finalizer.finalize(&wal, meta.receipt).await.unwrap().operator_required);
     assert!(state.txid.is_none());
     let reported = state.last_error.expect("refusal must be recorded");
     assert!(
