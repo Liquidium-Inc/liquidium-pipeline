@@ -3094,6 +3094,29 @@ mod share_row_reconcile {
         assert_eq!(wal.wrapper().share_holding.expect("share holding").next_try_at, 0);
     }
 
+    #[tokio::test]
+    async fn release_restarts_only_an_unattributed_initial_share_lookup() {
+        for (withdrawn, shares, expected) in [(0u8, None, None), (1, None, Some(99)), (0, Some(50u8), Some(99))] {
+            let (receipt, wal) = parked_holding(None);
+            let mut wrapper = wal.wrapper();
+            let holding = wrapper.share_holding.as_mut().unwrap();
+            holding.share_event_cursor = Some(99);
+            holding.withdrawn = withdrawn.into();
+            holding.earmarked_shares = shares.map(Nat::from);
+            wal.replace_wrapper(&wrapper);
+            one_venue_finalizer()
+                .reconcile(&wal, &request(&receipt, ReconcileAction::Release))
+                .await
+                .unwrap();
+            let holding = wal.wrapper().share_holding.unwrap();
+            assert_eq!(holding.share_event_cursor, expected);
+            assert_eq!(holding.held_since, 1);
+            assert_eq!(holding.withdrawn, withdrawn);
+            assert_eq!(holding.earmarked_shares, shares.map(Nat::from));
+            assert_eq!(status(&wal), ResultStatus::HeldAsShares);
+        }
+    }
+
     /// A share row parked after failed recovery writes keeps an old deadline. The release must clear it,
     /// or the next finalize run would sweep the row without a new route search.
     #[tokio::test]

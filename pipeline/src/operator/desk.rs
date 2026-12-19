@@ -341,6 +341,14 @@ impl MultiVenueFinalizer {
                     let rest = holding.remaining();
                     holding.written_off += rest;
                 }
+                if matches!(request.action, ReconcileAction::Release)
+                    && holding.open.is_none()
+                    && holding.earmarked_shares.is_none()
+                    && holding.withdrawn == 0u8
+                {
+                    // Restarts attribution at the liquidation timestamp without changing the holding age.
+                    holding.share_event_cursor = None;
+                }
                 holding.open = release.open;
                 if release.newly_withdrawn != 0u8 {
                     holding.accept_debit(&release.newly_withdrawn);
