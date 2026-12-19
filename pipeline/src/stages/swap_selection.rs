@@ -1,6 +1,10 @@
 //! Orders swaps by available Trader funds and commits each route after quoting.
 use crate::{
-    accounting::trader::{self, Shortfall, TraderJournal},
+    accounting::{
+        trader::{self, AdmissionError, Shortfall, TraderJournal},
+        wallet::WalletHold,
+    },
+    finalizers::finalizer::FinalizerError,
     liquidation::share_position_adapter::ledger_of,
     persistance::{LiqMetaWrapper, LiqResultRecord, ResultStatus, WalStore},
     stages::executor::ExecutionReceipt,
@@ -32,6 +36,16 @@ pub(super) struct Selection {
 pub(super) struct SwapBatch {
     // Reuses a shortfall only to skip a larger request. Every admission reads again.
     limits: HashMap<Principal, Option<Nat>>,
+}
+
+/// Defers capacity races without spending the retry budget for journal failures.
+fn admission_error(error: anyhow::Error) -> FinalizerError {
+    match error.downcast_ref::<AdmissionError>() {
+        Some(AdmissionError::Invalid(reason)) => FinalizerError::InvalidRoute(reason.clone()),
+        Some(AdmissionError::Changed) => FinalizerError::TraderUnavailable(error.to_string()),
+        None if error.is::<WalletHold>() => FinalizerError::TraderUnavailable(error.to_string()),
+        None => FinalizerError::RoutePersistence(error.to_string()),
+    }
 }
 
 impl Selection {
@@ -100,12 +114,12 @@ impl Selection {
         meta: &LiqMetaWrapper,
         missing: Nat,
         now: i64,
-    ) -> Result<Admission, String> {
+    ) -> Result<Admission, FinalizerError> {
         match meta.shortfall_since {
             None => self
                 .journal
                 .shortfall(row, Shortfall::Waiting(now))
-                .map_err(|e| e.to_string())?,
+                .map_err(admission_error)?,
             Some(since) if now.saturating_sub(since) >= 1800 => {
                 let amount = liquidium_pipeline_core::tokens::chain_token_amount::ChainTokenAmount::from_raw(
                     receipt.request.collateral_asset.clone(),
@@ -135,7 +149,7 @@ impl Selection {
                 );
                 self.journal
                     .shortfall(row, Shortfall::Park(details.clone()))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(admission_error)?;
                 return Ok(Admission::Parked(details));
             }
             Some(_) => {}
@@ -150,12 +164,12 @@ impl Selection {
         receipt: &ExecutionReceipt,
         meta: &LiqMetaWrapper,
         batch: &mut SwapBatch,
-    ) -> Result<Admission, String> {
-        let ledger = ledger_of(&receipt.request.collateral_asset)?;
+    ) -> Result<Admission, FinalizerError> {
+        let ledger = ledger_of(&receipt.request.collateral_asset).map_err(FinalizerError::InvalidRoute)?;
         let budget = &receipt
             .liquidation_result
             .as_ref()
-            .ok_or("missing liquidation")?
+            .ok_or_else(|| FinalizerError::InvalidRoute("missing liquidation".into()))?
             .amounts
             .collateral_received;
         let now = crate::utils::now_ts();
@@ -184,14 +198,14 @@ impl Selection {
         &self,
         agent: &A,
         ledger: Principal,
-    ) -> Result<crate::accounting::wallet::WalletFunds, String> {
+    ) -> Result<crate::accounting::wallet::WalletFunds, FinalizerError> {
         tokio::time::timeout(
             Duration::from_secs(10),
             trader::funds(self.journal.as_ref(), agent, self.trader, ledger),
         )
         .await
-        .map_err(|_| "Trader balance timed out")?
-        .map_err(|error| error.to_string())
+        .map_err(|_| FinalizerError::TraderUnavailable("Trader balance timed out".into()))?
+        .map_err(admission_error)
     }
 
     pub(super) async fn commit<A: PipelineAgent>(
@@ -199,19 +213,21 @@ impl Selection {
         agent: &A,
         row: &mut LiqResultRecord,
         plan: &LiqMetaWrapper,
-    ) -> Result<Admission, String> {
-        let ledger = ledger_of(&plan.receipt.request.collateral_asset)?;
+    ) -> Result<Admission, FinalizerError> {
+        let ledger = ledger_of(&plan.receipt.request.collateral_asset).map_err(FinalizerError::InvalidRoute)?;
         let funds = self.funds(agent, ledger).await?;
         let budget = &plan
             .receipt
             .liquidation_result
             .as_ref()
-            .ok_or("missing liquidation")?
+            .ok_or_else(|| FinalizerError::InvalidRoute("missing liquidation".into()))?
             .amounts
             .collateral_received;
         let available = funds.available();
         if available < *budget {
-            let previous = crate::wal::decode_receipt_wrapper(row)?.ok_or("missing swap receipt")?;
+            let previous = crate::wal::decode_receipt_wrapper(row)
+                .map_err(FinalizerError::InvalidRoute)?
+                .ok_or_else(|| FinalizerError::InvalidRoute("missing swap receipt".into()))?;
             return self.shortfall(
                 row,
                 &plan.receipt,
@@ -222,7 +238,7 @@ impl Selection {
         }
         self.journal
             .commit_swap(row, plan, self.trader, &funds)
-            .map_err(|e| e.to_string())?;
+            .map_err(admission_error)?;
         Ok(Admission::Affordable)
     }
 }

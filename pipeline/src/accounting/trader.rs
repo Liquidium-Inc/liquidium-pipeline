@@ -7,6 +7,14 @@ use anyhow::{Result, ensure};
 use candid::{Nat, Principal};
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AdmissionError {
+    #[error("swap changed during admission")]
+    Changed,
+    #[error("{0}")]
+    Invalid(String),
+}
+
 pub(crate) enum Shortfall {
     Waiting(i64),
     Park(String),

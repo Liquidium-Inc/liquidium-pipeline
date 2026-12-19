@@ -2,7 +2,7 @@
 use super::{SqliteWalStore, models::LiquidationResultRow as Row, schema::liquidation_results as tbl};
 use crate::{
     accounting::{
-        trader::{Shortfall, TraderJournal, committed, debit},
+        trader::{AdmissionError, Shortfall, TraderJournal, committed, debit},
         wallet::{Debit, DebitId, Wallet, WalletFunds, WalletHold},
     },
     executors::executor::ExecutorRequest,
@@ -166,11 +166,11 @@ impl TraderJournal for SqliteWalStore {
     fn shortfall(&self, row: &LiqResultRecord, state: Shortfall) -> Result<()> {
         self.ensure_writable()?;
         let mut meta = decode_receipt_wrapper(row)
-            .map_err(anyhow::Error::msg)?
-            .ok_or_else(|| anyhow::anyhow!("missing swap receipt"))?;
+            .map_err(AdmissionError::Invalid)?
+            .ok_or_else(|| AdmissionError::Invalid("missing swap receipt".into()))?;
         ensure!(
             !committed(&meta) && matches!(row.status, ResultStatus::Enqueued | ResultStatus::FailedRetryable),
-            "swap is no longer waiting"
+            AdmissionError::Changed
         );
         let (status, error, updated) = match state {
             Shortfall::Waiting(at) => {
@@ -192,7 +192,7 @@ impl TraderJournal for SqliteWalStore {
             tbl::updated_at.eq(updated),
         ))
         .execute(&mut self.get_conn()?)?;
-        ensure!(changed == 1, "swap changed during shortfall check");
+        ensure!(changed == 1, AdmissionError::Changed);
         Ok(())
     }
 
@@ -205,15 +205,15 @@ impl TraderJournal for SqliteWalStore {
     ) -> Result<()> {
         self.ensure_writable()?;
         let meta = decode_receipt_wrapper(row)
-            .map_err(anyhow::Error::msg)?
-            .ok_or_else(|| anyhow::anyhow!("missing swap receipt"))?;
+            .map_err(AdmissionError::Invalid)?
+            .ok_or_else(|| AdmissionError::Invalid("missing swap receipt".into()))?;
         let ledger = crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset)
-            .map_err(anyhow::Error::msg)?;
+            .map_err(AdmissionError::Invalid)?;
         let result = meta
             .receipt
             .liquidation_result
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing liquidation"))?;
+            .ok_or_else(|| AdmissionError::Invalid("missing liquidation".into()))?;
         let budget = &result.amounts.collateral_received;
         let token = &meta.receipt.request.collateral_asset;
         let matches_budget = match plan.meta_v2.as_ref().map(|saved| &saved.payload) {
@@ -248,7 +248,7 @@ impl TraderJournal for SqliteWalStore {
                     }))
                 && *budget != 0u8
                 && debit(plan, ledger).is_some_and(|amount| amount <= *budget),
-            "swap budget differs from receipt"
+            AdmissionError::Invalid("swap budget differs from receipt".into())
         );
         let encoded = serde_json::to_string(plan)?;
         let now = now_secs();
@@ -270,7 +270,7 @@ impl TraderJournal for SqliteWalStore {
                 tbl::updated_at.eq(now),
             ))
             .execute(conn)?;
-            ensure!(changed == 1, "swap changed during admission");
+            ensure!(changed == 1, AdmissionError::Changed);
             Ok(())
         })?;
         row.meta_json = encoded;

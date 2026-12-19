@@ -86,6 +86,11 @@ fn retry_delay_secs(base: u64, max: u64, error_count: i32) -> u64 {
     base.saturating_mul(multiplier).min(capped_max)
 }
 
+enum Preparation {
+    Swap,
+    Recovery,
+}
+
 /// A liquidation the stage finished, with the receipt its outcome reports.
 type Finished = (FinalizerResult, ExecutionReceipt);
 
@@ -152,7 +157,10 @@ where
 impl<F: Finalizer, D: WalStore, P: ProfitCalculator, A: PipelineAgent> RouteCommit for FinalizeStage<F, D, P, A> {
     async fn check_hop(&self, id: &str, ledger: Principal, amount: &candid::Nat) -> Result<(), String> {
         let selection = self.selection.as_ref().ok_or("Trader accounting unavailable")?;
-        let funds = selection.funds(self.agent.as_ref(), ledger).await?;
+        let funds = selection
+            .funds(self.agent.as_ref(), ledger)
+            .await
+            .map_err(|e| e.to_string())?;
         if funds.covers_hop(id, amount) {
             Ok(())
         } else {
@@ -169,11 +177,7 @@ impl<F: Finalizer, D: WalStore, P: ProfitCalculator, A: PipelineAgent> RouteComm
                 "Trader accounting unavailable".into(),
             ));
         };
-        match selection
-            .commit(self.agent.as_ref(), row, plan)
-            .await
-            .map_err(FinalizerError::TraderUnavailable)?
-        {
+        match selection.commit(self.agent.as_ref(), row, plan).await? {
             Admission::Affordable => Ok(()),
             Admission::Waiting => Err(FinalizerError::TraderUnavailable(
                 "Trader balance changed while quoting".into(),
@@ -453,15 +457,17 @@ where
         {
             match selection
                 .preflight(self.agent.as_ref(), row, &receipt, meta, batch)
-                .await?
+                .await
             {
-                Admission::Affordable => {}
-                Admission::Waiting => return Ok(None),
-                Admission::Parked(details) => {
+                Ok(Admission::Affordable) => {}
+                Ok(Admission::Waiting) => return Ok(None),
+                Ok(Admission::Parked(details)) => {
                     warn!(%liq_id, "{details}");
                     self.alert_operator(&receipt, liq_id, "Trader shortfall", details).await;
                     return Ok(None);
                 }
+                Err(FinalizerError::TraderUnavailable(reason)) => return Err(reason),
+                Err(error) => return Ok(self.handle_error(row, liq_id, error, receipt).await),
             }
         } else {
             wal_mark_inflight(&*self.wal, &row.id).await?;
@@ -630,6 +636,13 @@ where
         );
 
         match error {
+            FinalizerError::InvalidRoute(_) => {
+                match wal_mark_operator_required_with_error(&*self.wal, &row.id, err_msg.clone()).await {
+                    Ok(()) => self.alert_operator(&receipt, liq_id, "route_admission", err_msg).await,
+                    Err(failure) => self.alert_journal_failure(&receipt, liq_id, &failure).await,
+                }
+                None
+            }
             FinalizerError::Unresumable(_) => {
                 // This build cannot read the committed row. The
                 // liquidation is not wrong, so it must not be failed:
@@ -661,9 +674,14 @@ where
                 self.retry_no_route(row, liq_id, attempt, &receipt, &err_msg).await;
                 None
             }
-            FinalizerError::RecoveryPreparation(_) => {
-                if let Err(error) = self.retry_recovery_preparation(row, liq_id, &receipt, &err_msg).await {
-                    warn!("Failed to save recovery preparation retry for {}: {error}", row.id);
+            FinalizerError::RoutePersistence(_) | FinalizerError::RecoveryPreparation(_) => {
+                let step = if matches!(error, FinalizerError::RecoveryPreparation(_)) {
+                    Preparation::Recovery
+                } else {
+                    Preparation::Swap
+                };
+                if let Err(failure) = self.retry_preparation(row, liq_id, &receipt, &err_msg, step).await {
+                    self.alert_journal_failure(&receipt, liq_id, &failure).await;
                 }
                 None
             }
@@ -709,13 +727,22 @@ where
         self.escalate_custody_park(receipt, liq_id, reason, err_msg).await;
     }
 
-    /// Saves a recovery-preparation failure separately from route misses and parks after its budget is spent.
-    async fn retry_recovery_preparation(
+    /// Alerts immediately when the journal cannot even save the retry or parking decision.
+    async fn alert_journal_failure(&self, receipt: &ExecutionReceipt, liq_id: u128, failure: &str) {
+        let details = format!("Could not save the retry or park liquidation {liq_id}. Check the journal. {failure}");
+        warn!("{details}");
+        self.alert_operator(receipt, liq_id, "route_journal_unavailable", details)
+            .await;
+    }
+
+    /// Counts preparation failures separately from unsuccessful route searches.
+    async fn retry_preparation(
         &self,
         row: &LiqResultRecord,
         liq_id: u128,
         receipt: &ExecutionReceipt,
         error: &str,
+        step: Preparation,
     ) -> Result<(), String> {
         let mut stored = self
             .wal
@@ -725,14 +752,39 @@ where
             .ok_or_else(|| format!("missing WAL row {}", row.id))?;
         let mut wrapper =
             decode_receipt_wrapper(&stored)?.ok_or_else(|| format!("missing receipt wrapper for {}", row.id))?;
-        wrapper.recovery_preparation_failures = wrapper.recovery_preparation_failures.saturating_add(1);
-        wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation);
-        let exhausted = wrapper.recovery_preparation_failures >= MAX_RECOVERY_PREPARATION_FAILURES;
+        if !Selection::needs_budget(&wrapper)
+            || !matches!(
+                stored.status,
+                ResultStatus::Enqueued | ResultStatus::FailedRetryable | ResultStatus::InFlight
+            )
+        {
+            return Ok(());
+        }
+        let (exhausted, alert, operation) = match step {
+            Preparation::Swap => {
+                if wrapper.last_retry_reason.take().is_some() {
+                    stored.error_count = 0;
+                }
+                stored.error_count = stored.error_count.saturating_add(1);
+                (
+                    stored.error_count >= MAX_FINALIZER_ERRORS,
+                    "route_admission",
+                    "save its swap route",
+                )
+            }
+            Preparation::Recovery => {
+                wrapper.recovery_preparation_failures = wrapper.recovery_preparation_failures.saturating_add(1);
+                wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation);
+                (
+                    wrapper.recovery_preparation_failures >= MAX_RECOVERY_PREPARATION_FAILURES,
+                    "recovery_preparation_exhausted",
+                    "prepare its recovery transfer",
+                )
+            }
+        };
         let details = if exhausted {
             format!(
-                "Liquidation {liq_id} could not prepare its recovery transfer in \
-                 {MAX_RECOVERY_PREPARATION_FAILURES} attempts and was parked for an operator. \
-                 No transfer was submitted; collateral remains in the settlement account. Last error: {error}"
+                "Liquidation {liq_id} could not {operation} and was parked for an operator. No transfer was submitted. Last error: {error}"
             )
         } else {
             error.to_string()
@@ -750,7 +802,7 @@ where
             .await
             .map_err(|error| error.to_string())?;
         if exhausted {
-            self.alert_operator(receipt, liq_id, "recovery_preparation_exhausted", details)
+            self.alert_operator(receipt, liq_id, alert, details)
                 .await;
         }
         Ok(())
@@ -1467,7 +1519,7 @@ mod tests {
             row.error_count = error_count;
             wal.upsert_result(row.clone()).await.unwrap();
             stage
-                .retry_recovery_preparation(&row, 930, &receipt, "WAL unavailable")
+                .retry_preparation(&row, 930, &receipt, "WAL unavailable", Preparation::Recovery)
                 .await
                 .unwrap();
             row = wal.get_result("930").await.unwrap().unwrap();

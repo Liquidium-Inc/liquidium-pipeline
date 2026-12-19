@@ -237,14 +237,18 @@ impl MultiVenueFinalizer {
             FinalizerMetaPayload::MultiVenueSwap(state) => decision_snapshot(state),
             FinalizerMetaPayload::RecoverySweep(state) => recovery_decision_snapshot(state),
         });
-        Self::prepare_state(&mut wrapper, payload.clone())?;
+        Self::prepare_state(&mut wrapper, payload.clone()).map_err(|error| match error {
+            FinalizerError::Permanent(reason) => FinalizerError::InvalidRoute(reason),
+            other => other,
+        })?;
         routes
             .commit(&mut row, &wrapper)
             .await
             .map_err(|error| match (&payload, error) {
-                (FinalizerMetaPayload::RecoverySweep(_), FinalizerError::Retryable(reason)) => {
-                    FinalizerError::RecoveryPreparation(reason)
-                }
+                (
+                    FinalizerMetaPayload::RecoverySweep(_),
+                    FinalizerError::Retryable(reason) | FinalizerError::RoutePersistence(reason),
+                ) => FinalizerError::RecoveryPreparation(reason),
                 (_, error) => error,
             })?;
 

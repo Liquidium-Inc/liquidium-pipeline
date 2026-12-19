@@ -41,6 +41,10 @@ fn commit(
     amount: u64,
     funds: &crate::accounting::wallet::WalletFunds,
 ) -> anyhow::Result<()> {
+    wal.commit_swap(&mut row.clone(), &recovery_plan(row, amount), trader(), funds)
+}
+
+fn recovery_plan(row: &LiqResultRecord, amount: u64) -> crate::persistance::LiqMetaWrapper {
     use crate::persistance::{FINALIZER_META_V2_VERSION, FinalizerMetaV2, RecoverySweepState, RecoverySweepStatus};
     let mut plan = decode_receipt_wrapper(row).unwrap().unwrap();
     plan.meta_v2 = Some(FinalizerMetaV2 {
@@ -56,7 +60,7 @@ fn commit(
         }
         .into(),
     });
-    wal.commit_swap(&mut row.clone(), &plan, trader(), funds)
+    plan
 }
 
 fn balance(value: u64) -> MockPipelineAgent {
@@ -296,6 +300,25 @@ async fn admission_checks_the_exact_budget_ledger_and_saved_receipt() {
     );
     wal.upsert_result(queued("7", 30)).await.unwrap();
     assert!(commit(wal, &row, 20, &before).is_err());
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
+}
+
+#[tokio::test]
+async fn stale_routes_defer_but_invalid_budgets_are_reported() {
+    let mut row = direct("7", 20);
+    let fixture = Fixture::with_rows(vec![row.clone()]).await;
+    let stage = stage(&fixture, vec![50, 50]);
+    let invalid = recovery_plan(&row, 30);
+    assert!(matches!(
+        stage.commit(&mut row, &invalid).await,
+        Err(FinalizerError::InvalidRoute(_))
+    ));
+    let valid = recovery_plan(&row, 20);
+    fixture.wal.upsert_result(direct("7", 30)).await.unwrap();
+    assert!(matches!(
+        stage.commit(&mut row, &valid).await,
+        Err(FinalizerError::TraderUnavailable(_))
+    ));
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
 }
 

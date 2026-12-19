@@ -20,6 +20,12 @@ pub enum FinalizerError {
     /// Defers a quote when Trader can no longer fund it.
     #[error("{0}")]
     TraderUnavailable(String),
+    /// Retries a journal failure before any route has started.
+    #[error("{0}")]
+    RoutePersistence(String),
+    /// Parks invalid swap inputs before committing any funds.
+    #[error("{0}")]
+    InvalidRoute(String),
     /// A transient failure. Retry until the budget runs out.
     #[error("{0}")]
     Retryable(String),
@@ -110,6 +116,8 @@ impl FinalizerError {
     /// The variant name alone, for logs that already print the message.
     pub fn kind(&self) -> &'static str {
         match self {
+            FinalizerError::RoutePersistence(_) => "RoutePersistence",
+            FinalizerError::InvalidRoute(_) => "InvalidRoute",
             FinalizerError::TraderUnavailable(_) => "TraderUnavailable",
             FinalizerError::Retryable(_) => "Retryable",
             FinalizerError::VenueCustody(_) => "VenueCustody",
@@ -123,7 +131,9 @@ impl FinalizerError {
 
     pub fn message(&self) -> &str {
         match self {
-            FinalizerError::TraderUnavailable(message)
+            FinalizerError::RoutePersistence(message)
+            | FinalizerError::InvalidRoute(message)
+            | FinalizerError::TraderUnavailable(message)
             | FinalizerError::Retryable(message)
             | FinalizerError::VenueCustody(message)
             | FinalizerError::NoRoute(message)

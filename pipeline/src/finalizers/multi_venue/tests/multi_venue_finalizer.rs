@@ -1199,6 +1199,92 @@ mod cketh_bridge_minimum {
 }
 
 #[tokio::test]
+async fn sqlite_route_write_failures_retry_and_alert_without_submitting() {
+    use diesel::{Connection, SqliteConnection, connection::SimpleConnection};
+    for recovery in [false, true] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let wal = Arc::new(crate::persistance::sqlite::SqliteWalStore::new(path).unwrap());
+        let mut initial = row_for_receipt(receipt());
+        initial.error_count = MAX_FINALIZER_ERRORS;
+        initial.status = ResultStatus::FailedRetryable;
+        let mut wrapper = decode_receipt_wrapper(&initial).unwrap().unwrap();
+        wrapper.no_route_since = Some(crate::utils::now_ts() - 10);
+        wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::NoRoute);
+        encode_meta(&mut initial, &wrapper).unwrap();
+        wal.upsert_result(initial).await.unwrap();
+        let mut conn = SqliteConnection::establish(path).unwrap();
+        conn.batch_execute(
+            "CREATE TRIGGER reject_all BEFORE UPDATE ON liquidation_results
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;
+                 CREATE TRIGGER reject_plan BEFORE UPDATE ON liquidation_results
+                 WHEN json_extract(NEW.meta_json, '$.meta_v2') IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'route write unavailable'); END;",
+        )
+        .unwrap();
+        let adapter = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+        let (config, limit, alert) = if recovery {
+            (
+                below_mexc_minimum_config(),
+                MAX_RECOVERY_PREPARATION_FAILURES,
+                "recovery_preparation_exhausted",
+            )
+        } else {
+            (planner_config(), MAX_FINALIZER_ERRORS as u32, "route_admission")
+        };
+        let finalizer = MultiVenueFinalizer::new(vec![adapter.clone()], config)
+            .unwrap()
+            .with_recovery_sweep(Arc::new(MockTransferActions::new()), recovery_account());
+        let watchdog = Arc::new(RecordingWatchdog::default());
+        let mut agent = MockPipelineAgent::new();
+        agent.expect_call_update::<Nat>().returning(|_, method, _| {
+            assert_eq!(method, "icrc1_balance_of");
+            Ok(TOTAL_PAY.into())
+        });
+        let stage = FinalizeStage::new(
+            wal.clone(),
+            Arc::new(finalizer),
+            Arc::new(SimpleProfitCalculator),
+            Arc::new(agent),
+            Principal::anonymous(),
+            0,
+            0,
+        )
+        .with_trader(Principal::anonymous())
+        .with_watchdog(watchdog.clone());
+        assert!(stage.process(&()).await.unwrap().is_empty());
+        assert_eq!(
+            watchdog.alerts(),
+            vec![("7".into(), "route_journal_unavailable".into())]
+        );
+        watchdog.0.lock().unwrap().clear();
+        conn.batch_execute("DROP TRIGGER reject_all").unwrap();
+        for attempt in 1..=limit {
+            assert!(stage.process(&()).await.unwrap().is_empty());
+            let mut row = wal.get_result("7").await.unwrap().unwrap();
+            let meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+            assert!(meta.meta_v2.is_none());
+            assert_eq!(meta.no_route_since, wrapper.no_route_since);
+            assert_eq!(adapter.calls(), 0);
+            if attempt < limit {
+                assert_eq!(row.status, ResultStatus::FailedRetryable);
+                assert!(watchdog.alerts().is_empty());
+                if recovery {
+                    assert_eq!(meta.recovery_preparation_failures, attempt);
+                    row.updated_at = 0;
+                    wal.upsert_result(row).await.unwrap();
+                } else {
+                    assert_eq!(row.error_count, attempt as i32);
+                }
+            } else {
+                assert_eq!(row.status, ResultStatus::OperatorRequired);
+                assert_eq!(watchdog.alerts(), vec![("7".into(), alert.into())]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn recovery_preparation_failure_waits_across_restart_then_sweeps_once() {
     for expired in [false, true] {
         let wal = recovery_retry_wal(expired);
