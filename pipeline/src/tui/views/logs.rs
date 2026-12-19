@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use super::super::app::{App, UiFocus};
 
@@ -438,7 +438,7 @@ pub(super) fn draw_logs(f: &mut Frame<'_>, area: Rect, app: &App) {
         (max_scroll.saturating_sub(app.logs_scroll), "Logs (scroll)")
     };
 
-    let mut block = Block::default().borders(Borders::ALL).title(title);
+    let mut block = super::panel_block(title);
     if matches!(app.ui_focus, UiFocus::Logs) {
         block = block.border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
     }

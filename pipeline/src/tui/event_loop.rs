@@ -23,13 +23,15 @@ use super::app::{
 use super::events::UiEvent;
 use super::log_source::{describe_log_source, start_log_source};
 use super::logging::TerminalGuard;
-use super::snapshots::{compute_profits_snapshot, fetch_balances_snapshot, fetch_share_profile};
+use super::snapshots::{compute_profits_snapshot, fetch_balances_snapshot, fetch_share_profile, refresh_supplies};
 use super::views::draw_ui;
 use super::withdraw::build_withdrawable_assets;
 use super::{input, withdraw};
 
 pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
-    let sock_path = opts.sock_path;
+    use crate::control_plane::SupplyBackend;
+    let explicit_socket = opts.sock_path.is_some();
+    let sock_path = opts.sock_path.unwrap_or_else(crate::control_plane::default_sock_path);
     let unit_name = opts.unit_name;
     let log_file = opts.log_file;
 
@@ -40,6 +42,17 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("init context failed: {e}"))?;
     let ctx = Arc::new(ctx);
+
+    let supply_backend = if explicit_socket {
+        SupplyBackend::Daemon
+    } else {
+        super::supply_runtime::initialize(&ctx, &sock_path)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!("manual supply journal initialization failed: {error}");
+                SupplyBackend::Daemon
+            })
+    };
 
     let _terminal_guard = TerminalGuard::enter()?;
     // Opened before the keyboard thread starts, so a hangup right after startup is still seen on the same terminal.
@@ -68,6 +81,16 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let _stop_on_exit = StopOnDrop(stop.clone());
 
+    let (tracked_supply, supply_ids) = tokio::sync::watch::channel(Vec::new());
+    tokio::spawn(super::supply_runtime::poll_history(
+        ctx.clone(),
+        sock_path.clone(),
+        supply_backend,
+        ui_tx.clone(),
+        stop.clone(),
+        supply_ids,
+    ));
+
     // WAL polling (read-only).
     {
         let ui_tx = ui_tx.clone();
@@ -83,6 +106,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
             };
 
             let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 if stop.load(Ordering::Relaxed) {
@@ -259,6 +283,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         share_profile: ShareProfileStatus::Loading,
         low_balance_thresholds: std::env::var("LOW_BALANCE_THRESHOLDS").unwrap_or_default(),
         opportunity_filter: cfg.opportunity_account_filter.iter().map(|p| p.to_text()).collect(),
+        supply_backend,
         control_socket: sock_path.display().to_string(),
         log_source: describe_log_source(&unit_name, log_file.as_deref()),
         db_path: cfg.db_path.clone(),
@@ -266,6 +291,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     };
 
     let mut app = App::new(withdraw_assets, config);
+    refresh_supplies(&mut app, ctx.clone(), &ui_tx);
     if let Ok(size) = terminal.size() {
         app.update_log_viewport_widths(size);
     }
@@ -295,6 +321,14 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         match ev {
             UiEvent::Tick => {
                 app.last_tick = Instant::now();
+                let ids = app.tracked_supply_ids();
+                tracked_supply.send_if_modified(|tracked| {
+                    if *tracked == ids {
+                        return false;
+                    }
+                    *tracked = ids;
+                    true
+                });
             }
             UiEvent::AppendLogLines(lines) => app.append_logs(lines),
             UiEvent::PrependLogLines(lines) => app.prepend_logs(lines),
@@ -325,6 +359,8 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                     app.wal_error = Some(err);
                 }
             },
+            UiEvent::Supplies(result) => app.apply_supplies(result),
+            UiEvent::SupplyHistory { started_at, result } => app.apply_supply_history(started_at, result),
             UiEvent::Balances(res) => match res {
                 Ok(snapshot) => {
                     app.balances = Some(snapshot);
@@ -354,6 +390,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                     app.executions_error = Some(err);
                 }
             },
+            UiEvent::SupplyReply { id, result } => app.apply_supply_reply(&id, result),
             UiEvent::Withdraw(res) => {
                 app.withdraw.in_flight = false;
                 match &res {

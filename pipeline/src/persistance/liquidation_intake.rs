@@ -37,6 +37,36 @@ fn first_status(receipt: &ExecutionReceipt, liquidation: &LiquidationResult) -> 
 }
 
 impl SqliteWalStore {
+    /// Records the operator's two evidence references only for a stale wallet call without a receipt.
+    pub(crate) fn record_wallet_absence(&self, id: &str, lending: &str, ledger: &str) -> Result<()> {
+        self.ensure_writable()?;
+        anyhow::ensure!(
+            !lending.trim().is_empty() && !ledger.trim().is_empty(),
+            "both Lending and ledger evidence are required"
+        );
+        // Allows time for ingress expiry and clock skew before considering operator evidence.
+        const QUIET_SECS: i64 = 15 * 60;
+        let now = now_secs();
+        let changed = diesel::sql_query(
+            "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
+             WHERE intent_id = ? AND status IN (?, ?) AND updated_at < ?
+               AND liquidation_id IS NULL AND receipt_json IS NULL",
+        )
+        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
+        .bind::<Text, _>(format!("operator verified absence, Lending {lending}, ledger {ledger}"))
+        .bind::<BigInt, _>(now)
+        .bind::<Text, _>(id)
+        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+        .bind::<BigInt, _>(now.saturating_sub(QUIET_SECS))
+        .execute(&mut self.get_conn()?)?;
+        anyhow::ensure!(
+            changed == 1,
+            "expected an open wallet intent without an acceptance and unchanged for 15 minutes"
+        );
+        Ok(())
+    }
+
     pub fn set_daemon_paused(&self, paused: bool) -> Result<()> {
         self.ensure_writable()?;
         let mut conn = self.get_conn()?;
@@ -104,6 +134,10 @@ impl TryFrom<IntentSqlRow> for LiquidationIntentRecord {
 
 #[async_trait]
 impl LiquidationIntentStore for SqliteWalStore {
+    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool> {
+        self.supply_pool_busy(pool)
+    }
+
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()> {
         self.ensure_writable()?;
         let request_json = serde_json::to_string(request).context("encode liquidation intent request")?;
@@ -179,6 +213,16 @@ impl LiquidationIntentStore for SqliteWalStore {
                 .bind::<Nullable<Text>, _>(&last_error)
                 .bind::<Text, _>(intent_id)
                 .execute(conn)?;
+            let scope = liquidation
+                .collateral_share_receiver
+                .or(receipt.request.liquidation.collateral_share_receiver)
+                .map_or(super::supply_records::HoldingScope::NoShares, |profile| {
+                    super::supply_records::HoldingScope::Shares {
+                        pool: receipt.request.liquidation.collateral_pool_id,
+                        profile,
+                    }
+                });
+            super::supply_records::record_holding_scope(conn, liquidation_id, scope)?;
             Ok(())
         })
     }
@@ -424,6 +468,37 @@ mod tests {
         store.create_submitting("intent-1", &receipt.request).await.unwrap();
         store.mark_accepted("intent-1", "42", &receipt).await.unwrap();
         store.get_result("42").await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn verified_wallet_absence_releases_only_an_old_unanswered_offer() {
+        use diesel::RunQueryDsl;
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
+        let mut offer = request();
+        offer.liquidation.collateral_share_receiver = Some(principal("2vxsx-fae"));
+        let pool = offer.liquidation.collateral_pool_id;
+        store.create_submitting("lost", &offer).await.unwrap();
+        store.mark_ambiguous("lost", "timeout", None).await.unwrap();
+        assert!(store.liquidation_supply_busy(pool, false).unwrap());
+        let reconcile = |id| store.record_wallet_absence(id, "events 1-30", "blocks 4-28");
+        assert!(reconcile("lost").is_err());
+        store.create_submitting("saved", &request()).await.unwrap();
+        store.mark_ambiguous("saved", "write failed", Some(receipt(42))).await.unwrap();
+        diesel::sql_query("UPDATE liquidation_intents SET updated_at = 0")
+            .execute(&mut store.get_conn().unwrap())
+            .unwrap();
+        assert!(reconcile("saved").is_err());
+        assert!(store.record_wallet_absence("lost", "", "blocks").is_err());
+        assert!(store.record_wallet_absence("lost", "events", " ").is_err());
+        reconcile("lost").unwrap();
+        assert!(reconcile("lost").is_err());
+        assert!(!store.liquidation_supply_busy(pool, false).unwrap());
+        let saved = store.get_intent("lost").await.unwrap().unwrap();
+        assert_eq!(saved.status, LiquidationIntentStatus::Failed);
+        let evidence = saved.last_error.unwrap();
+        assert!(evidence.contains("events 1-30") && evidence.contains("blocks 4-28"));
     }
 
     #[tokio::test]

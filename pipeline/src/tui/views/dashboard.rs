@@ -2,8 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
-use unicode_width::UnicodeWidthStr;
+use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, Wrap};
 
 use crate::finalizers::cex::profile::CexVenueProfile;
 use crate::finalizers::multi_venue::{ICPSWAP_VENUE_ID, RIFT_VENUE_ID};
@@ -25,7 +24,7 @@ pub(super) fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &App) {
         .split(chunks[0]);
 
     draw_recent_logs(f, top[0], app);
-    // 13 rows hold the borders and 11 lines, down to `DB:`.
+    // Reserves room for the compact settings, network, and database path.
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(13)])
@@ -66,7 +65,7 @@ fn draw_recent_logs(f: &mut Frame<'_>, area: Rect, app: &App) {
         format!("{title} (scroll)")
     };
 
-    let mut block = Block::default().borders(Borders::ALL).title(title);
+    let mut block = super::panel_block(title);
     if matches!(app.ui_focus, UiFocus::Logs) {
         block = block.border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
     }
@@ -81,20 +80,20 @@ fn draw_recent_logs(f: &mut Frame<'_>, area: Rect, app: &App) {
 fn draw_balances_compact(f: &mut Frame<'_>, area: Rect, app: &App) {
     let Some(b) = &app.balances else {
         let w = Paragraph::new("No balances yet (press 'b' to refresh).")
-            .block(Block::default().borders(Borders::ALL).title("Balances"));
+            .block(super::panel_block("Balances"));
         f.render_widget(w, area);
         return;
     };
 
     if b.rows.is_empty() {
-        let w = Paragraph::new("No assets.").block(Block::default().borders(Borders::ALL).title("Balances"));
+        let w = Paragraph::new("No assets.").block(super::panel_block("Balances"));
         f.render_widget(w, area);
         return;
     }
 
     let title = format!("Balances (@ {})", b.at.format("%H:%M:%S"));
     let header = Row::new(vec![Cell::new("Asset"), Cell::new("Main"), Cell::new("Recovery")])
-        .style(Style::default().add_modifier(Modifier::BOLD));
+        .style(super::table_header_style());
 
     let max_rows = area.height.saturating_sub(3) as usize;
     let max_rows = max_rows.max(1).min(b.rows.len());
@@ -112,7 +111,7 @@ fn draw_balances_compact(f: &mut Frame<'_>, area: Rect, app: &App) {
             Cell::new(r.recovery.clone()),
         ]);
         if idx == app.balances_selected {
-            row = row.style(Style::default().bg(Color::DarkGray));
+            row = row.style(super::selection_style());
         }
         row
     });
@@ -126,52 +125,30 @@ fn draw_balances_compact(f: &mut Frame<'_>, area: Rect, app: &App) {
         ],
     )
     .header(header)
-    .block(Block::default().borders(Borders::ALL).title(title));
+    .block(super::panel_block(title));
 
     f.render_widget(table, area);
 }
 
 fn draw_configuration(f: &mut Frame<'_>, area: Rect, app: &App) {
-    let buy_bad_debt = if app.config.buy_bad_debt {
-        Span::styled("true", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
-    } else {
-        Span::styled("false", Style::default().fg(Color::Green))
-    };
+    use super::configuration::{configuration_field, trading_lines};
 
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("Venues: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(app.config.enabled_swap_venues.clone()),
-            Span::raw(" · "),
-            Span::styled("DEX/CEX: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!(
-                "{}/{} bps",
-                app.config.max_dex_slippage_bps, app.config.max_cex_slippage_bps
-            )),
-            Span::raw(" · "),
-            Span::styled("Bad Debt: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!("{} bps", app.config.bad_debt_collateral_slippage_bps)),
-        ]),
-        Line::from(vec![
-            Span::styled("BUY_BAD_DEBT: ", Style::default().add_modifier(Modifier::BOLD)),
-            buy_bad_debt,
-        ]),
-        super::configuration::share_payout_line(&app.config, Some(area.width.saturating_sub(30) as usize)),
-        Line::from(format!("Control socket: {}", app.config.control_socket)),
-        Line::from(app.config.log_source.clone()),
-        Line::from(format!("Liq ICP: {}", truncate(&app.config.liquidator_principal, 44))),
-        Line::from(format!("Trader ICP: {}", truncate(&app.config.trader_principal, 44))),
-        Line::from(format!("Liq EVM: {}", truncate(&app.config.evm_address, 44))),
-        Line::from(format!("Liq SOL: {}", truncate(&app.config.solana_address, 44))),
-        Line::from(format!("IC: {}", truncate(&app.config.ic_url, 44))),
-        Line::from(format!("DB: {}", truncate_start(&app.config.db_path, 44))),
-        Line::from(format!("Export: {}", truncate_start(&app.config.export_path, 44))),
-    ];
-
-    let w = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("Configuration"))
-        .wrap(Wrap { trim: false });
-    f.render_widget(w, area);
+    let mut lines = trading_lines(&app.config, Some(area.width.saturating_sub(30) as usize));
+    lines.extend([
+        Line::from(""),
+        configuration_field("IC endpoint", app.config.ic_url.clone()),
+        Line::from(format!("DB: {}", app.config.db_path)),
+        Line::from(Span::styled(
+            "c · Open full configuration",
+            Style::default().fg(Color::Cyan),
+        )),
+    ]);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(super::panel_block(" Configuration "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn draw_profits_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -198,7 +175,7 @@ fn draw_profits_panel(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let title = truncate(&format!("{profits_hint} · {wal_hint}"), 96);
 
-    let block = Block::default().borders(Borders::ALL).title(title);
+    let block = super::panel_block(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -219,7 +196,7 @@ fn draw_profits_table(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
 
     let header = Row::new(vec![Cell::new("Sym"), Cell::new("Realized"), Cell::new("Δ")])
-        .style(Style::default().add_modifier(Modifier::BOLD));
+        .style(super::table_header_style());
 
     let max_rows = area.height.saturating_sub(1) as usize;
     let rows = p.rows.iter().take(max_rows.max(1)).map(|r| {
@@ -229,11 +206,7 @@ fn draw_profits_table(f: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             format_i128_amount(delta, r.decimals)
         };
-        let delta_style = match delta.cmp(&0) {
-            std::cmp::Ordering::Greater => Style::default().fg(Color::Green),
-            std::cmp::Ordering::Less => Style::default().fg(Color::Red),
-            std::cmp::Ordering::Equal => Style::default(),
-        };
+        let delta_style = super::profit_style(delta);
 
         Row::new(vec![
             Cell::new(r.symbol.clone()),
@@ -256,6 +229,9 @@ fn draw_profits_table(f: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
+    const AT_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+    const AT_WIDTH: Constraint = Constraint::Length(19);
+
     // WAL rows are the stable view for multi-venue progress and history. Keep
     // using them after completion so persisted venue branches never collapse
     // merely because the parent status changed.
@@ -275,7 +251,7 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
                 Cell::new("Liq"),
                 Cell::new("Try"),
             ])
-            .style(Style::default().add_modifier(Modifier::BOLD));
+            .style(super::table_header_style());
 
             let max_rows = area.height.saturating_sub(1) as usize;
             let max_rows = max_rows.max(1);
@@ -298,7 +274,7 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
                 }
 
                 let at = chrono::DateTime::<chrono::Utc>::from_timestamp(r.updated_at, 0)
-                    .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+                    .map(|dt| dt.with_timezone(&chrono::Local).format(AT_FORMAT).to_string())
                     .unwrap_or_else(|| "-".to_string());
                 let status = status_short(r.status);
                 let status_style = status_style(r.status);
@@ -328,10 +304,10 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
             let table = Table::new(
                 rows,
                 [
-                    Constraint::Length(8),
+                    AT_WIDTH,
                     Constraint::Length(14),
-                    Constraint::Length(17),
-                    Constraint::Length(21),
+                    Constraint::Fill(17),
+                    Constraint::Fill(21),
                     Constraint::Min(8),
                     Constraint::Length(4),
                 ],
@@ -357,7 +333,7 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
         Cell::new("Expected"),
         Cell::new("Status"),
     ])
-    .style(Style::default().add_modifier(Modifier::BOLD));
+    .style(super::table_header_style());
 
     let max_rows = area.height.saturating_sub(1) as usize;
     let rows = app.recent_outcomes.iter().rev().take(max_rows.max(1)).map(|r| {
@@ -377,7 +353,7 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
         let status = truncate(&r.outcome.status.description(), 28);
 
         Row::new(vec![
-            Cell::new(r.at.format("%H:%M:%S").to_string()),
+            Cell::new(r.at.format(AT_FORMAT).to_string()),
             Cell::from(Span::styled(realized, profit_style)),
             Cell::new(expected),
             Cell::new(status),
@@ -387,10 +363,10 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(8),
-            Constraint::Percentage(35),
-            Constraint::Percentage(25),
-            Constraint::Percentage(40),
+            AT_WIDTH,
+            Constraint::Fill(35),
+            Constraint::Fill(25),
+            Constraint::Fill(40),
         ],
     )
     .header(header);
@@ -552,27 +528,6 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-fn truncate_start(s: &str, max: usize) -> String {
-    if max <= 1 {
-        return "…".to_string();
-    }
-
-    let len = s.width();
-    if len <= max {
-        return s.to_string();
-    }
-
-    let tail: String = s
-        .chars()
-        .rev()
-        .take(max - 1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("…{}", tail)
-}
-
 fn status_short(status: ResultStatus) -> &'static str {
     match status {
         ResultStatus::Enqueued => "enqueued",
@@ -714,7 +669,7 @@ fn draw_bad_debt_confirm(f: &mut Frame<'_>, area: Rect, app: &App) {
     ];
 
     let w = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("Confirm BAD DEBT"))
+        .block(super::panel_block("Confirm BAD DEBT"))
         .wrap(Wrap { trim: false });
     f.render_widget(w, popup);
 }
@@ -801,6 +756,39 @@ pub(in crate::tui::views) mod tests {
             result: None,
             last_error: last_error.map(str::to_string),
             failure: None,
+        }
+    }
+
+    #[test]
+    fn recent_executions_show_local_date_and_time_next_to_status() {
+        use crate::tui::app::{ExecutionRowData, ExecutionsSnapshot};
+        use chrono::{Local, TimeZone};
+
+        let at = Local.with_ymd_and_hms(2026, 12, 19, 17, 46, 5).single().unwrap();
+        let mut app = crate::tui::app::test_app();
+        app.executions = Some(ExecutionsSnapshot {
+            at,
+            rows: vec![ExecutionRowData {
+                liq_id: "1898".into(),
+                status: super::ResultStatus::Succeeded,
+                attempt: 1,
+                error_count: 0,
+                last_error: None,
+                created_at: at.timestamp() - 60,
+                updated_at: at.timestamp(),
+                meta_json: "{}".into(),
+            }],
+        });
+
+        for width in [65, 110] {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 2)).unwrap();
+            terminal
+                .draw(|f| super::draw_recent_outcomes_table(f, f.size(), &app))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (0..width).map(|x| buffer.get(x, 1).symbol()).collect();
+            assert!(row.starts_with("2026-12-19 17:46:05 succeeded"), "{row}");
+            assert!(row.contains("1898"), "{row}");
         }
     }
 

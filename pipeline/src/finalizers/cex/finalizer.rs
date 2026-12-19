@@ -19,7 +19,7 @@ use liquidium_pipeline_core::{
     transfer::actions::TransferActions,
 };
 use log::{debug, info, warn};
-use tokio::sync::Mutex as TokioMutex;
+use crate::utils::keyed_lock::KeyedLocks;
 use tokio::time::sleep;
 
 use super::profile::CexVenueProfile;
@@ -96,8 +96,8 @@ where
     pub token_registry: Option<Arc<dyn TokenRegistryTrait>>,
     /// `approve_bumps` is only touched in short synchronous sections.
     approve_bumps: Mutex<HashMap<String, u8>>,
-    /// `market_locks` is acquired/held in async trade flow, so it uses Tokio's async mutex.
-    market_locks: TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>,
+    /// Serializes trade execution for each market within this venue.
+    market_locks: KeyedLocks<String>,
     /// Process-local proof that a persisted multi-venue intent came from this
     /// live adapter. Missing proof after restart means the external call may
     /// already have happened, so the leg is parked instead of repeated.
@@ -242,7 +242,7 @@ where
             bridge: None,
             token_registry: None,
             approve_bumps: Mutex::new(HashMap::new()),
-            market_locks: TokioMutex::new(HashMap::new()),
+            market_locks: KeyedLocks::default(),
             multi_venue_armed_intents: Mutex::new(HashSet::new()),
         }
     }

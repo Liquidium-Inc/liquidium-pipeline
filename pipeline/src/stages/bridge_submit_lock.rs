@@ -1,11 +1,8 @@
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
+use tokio::sync::OwnedMutexGuard;
+use crate::utils::keyed_lock::KeyedLocks;
 
-use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard};
-
-type SubmitLockMap = HashMap<String, Arc<TokioMutex<()>>>;
-
-static BRIDGE_SUBMIT_LOCKS: OnceLock<TokioMutex<SubmitLockMap>> = OnceLock::new();
+static BRIDGE_SUBMIT_LOCKS: OnceLock<KeyedLocks<String>> = OnceLock::new();
 
 fn bridge_submit_lock_key(asset: &str, source_chain: &str, source_address: &str) -> String {
     format!(
@@ -22,18 +19,8 @@ fn bridge_submit_lock_key(asset: &str, source_chain: &str, source_address: &str)
 /// - background bridge sweepers,
 /// - liquidation-linked finalizer bridge submits.
 pub async fn acquire_bridge_submit_lock(asset: &str, source_chain: &str, source_address: &str) -> OwnedMutexGuard<()> {
-    let registry = BRIDGE_SUBMIT_LOCKS.get_or_init(|| TokioMutex::new(HashMap::new()));
     let key = bridge_submit_lock_key(asset, source_chain, source_address);
-
-    let lock = {
-        let mut guard = registry.lock().await;
-        guard
-            .entry(key)
-            .or_insert_with(|| Arc::new(TokioMutex::new(())))
-            .clone()
-    };
-
-    lock.lock_owned().await
+    BRIDGE_SUBMIT_LOCKS.get_or_init(KeyedLocks::default).acquire(key).await
 }
 
 #[cfg(test)]
