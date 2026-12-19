@@ -7,6 +7,9 @@ use crate::utils::nat_saturating_sub;
 /// A withdraw that is not finished.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum OpenWithdraw {
+    /// Reads an outflow already debited by the previous watcher.
+    #[serde(rename = "Accepted")]
+    LegacyAccepted { outflow_id: String, amount: Nat, at: i64 },
     /// The bot saves this before the call. If it stays after the call, the bot does not know the outcome.
     Submitting {
         /// The amount that the call asks for.
@@ -77,6 +80,9 @@ pub struct ShareHolding {
     pub seized: Nat,
     /// The amount that accepted withdraws took out of the position.
     pub withdrawn: Nat,
+    /// Keeps confirmed net proceeds from before the watcher started recording individual slices.
+    #[serde(default, rename = "arrived", skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_proceeds: Option<Nat>,
     /// Records the verified native value retained in the funding position.
     #[serde(default)]
     pub retained: Nat,
@@ -152,7 +158,7 @@ impl ShareHolding {
 
     /// Returns true while a withdrawal could still debit the position.
     pub(crate) fn debit_pending(&self) -> bool {
-        self.open.is_some()
+        matches!(self.open, Some(OpenWithdraw::Submitting { .. }))
     }
 
     pub fn new(profile: Principal, pool: Principal, seized: Nat, now: i64) -> Self {
@@ -161,6 +167,7 @@ impl ShareHolding {
             pool,
             seized,
             withdrawn: Nat::from(0u8),
+            previous_proceeds: None,
             retained: Nat::default(),
             open: None,
             held_since: now,
@@ -182,11 +189,13 @@ impl ShareHolding {
         nat_saturating_sub(&self.seized, &gone)
     }
 
-    /// Budgets the net accepted slices before any confirmation of delivery.
+    /// Combines previously delivered proceeds with the net budget for newer outflows.
     pub(crate) fn net_withdrawals(&self) -> Nat {
         self.withdrawals
             .iter()
-            .fold(Nat::default(), |sum, slice| sum + slice.net())
+            .fold(self.previous_proceeds.clone().unwrap_or_default(), |sum, slice| {
+                sum + slice.net()
+            })
     }
 
     /// Returns the supply interest: the amount that the withdraws took above the seized amount.

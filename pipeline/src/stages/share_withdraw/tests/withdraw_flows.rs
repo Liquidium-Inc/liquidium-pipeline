@@ -34,6 +34,123 @@ async fn with_submitting_withdraw(fixture: &Fixture, expiry_timestamp: Option<u6
     fixture.wal.upsert_result(row).await.unwrap();
 }
 
+fn previous_holding(with_swap: bool, accepted: u64) -> LiqResultRecord {
+    let mut row = held_record("7", 1_000, 100, with_swap);
+    let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+    wrapper.receipt.request.liquidation.collateral_share_receiver = Some(liquidator());
+    encode_meta(&mut row, &wrapper).unwrap();
+    let mut meta: serde_json::Value = serde_json::from_str(&row.meta_json).unwrap();
+    let holding = &mut meta["share_holding"];
+    holding["withdrawn"] = serde_json::json!(Nat::from(400 + accepted));
+    holding["arrived"] = serde_json::json!(Nat::from(385u64));
+    let fields = holding.as_object_mut().unwrap();
+    for field in [
+        "withdrawals",
+        "retained",
+        "withdrawal_index",
+        "withdrawal_ingress",
+        "earmarked_shares",
+    ] {
+        fields.remove(field);
+    }
+    if accepted != 0 {
+        holding["open"] = serde_json::json!({
+            "Accepted": {"outflow_id": "original", "amount": Nat::from(accepted), "after_index": 31, "at": 105}
+        });
+    }
+    row.meta_json = meta.to_string();
+    row
+}
+
+#[tokio::test]
+async fn previous_proceeds_survive_a_partial_withdrawal_and_restart() {
+    for accepted in [0, 200] {
+        let fixture = Fixture::with_rows(vec![previous_holding(true, accepted)]).await;
+        if accepted != 0 {
+            fixture.tick(MockSharePositions::new()).await;
+        }
+        let remaining = 600 - accepted;
+        let key = crate::liquidation::supply_reservations::SupplyPositionKey {
+            profile: liquidator(),
+            pool: pool(),
+        };
+        let before = fixture.wal.position_checkpoint(key).unwrap();
+        let capacity = fixture
+            .wal
+            .withdrawal_capacity(&before, &position(1_000, 1_000))
+            .unwrap();
+        assert_eq!(*capacity.available_shares(), 1_000 - remaining);
+        let mut positions = liquid_pool(remaining, remaining);
+        accept(&mut positions, remaining, remaining, "new");
+        fixture.tick(positions).await;
+        fixture.tick(MockSharePositions::new()).await;
+        let (row, meta) = fixture.row("7").await;
+        assert_eq!(row.status, ResultStatus::Enqueued);
+        let holding = meta.share_holding.unwrap();
+        assert_eq!(holding.withdrawn, 1_000u64);
+        let budget = if accepted == 0 { 965u64 } else { 945 };
+        assert_eq!(holding.net_withdrawals(), budget);
+        assert_eq!(
+            meta.receipt.liquidation_result.unwrap().amounts.collateral_received,
+            budget
+        );
+    }
+}
+
+#[tokio::test]
+async fn imported_outflow_schedules_one_check_and_cannot_prove_a_later_debit() {
+    use crate::liquidation::supply_reservations::SupplyPositionKey;
+    use crate::persistance::{HoldingAttempt, WithdrawalNetwork, supply_records::WithdrawalAttribution};
+
+    let row = previous_holding(true, 600);
+    let fixture = Fixture::with_rows(vec![row.clone()]).await;
+    let mut next = row.clone();
+    let mut meta = decode_receipt_wrapper(&next).unwrap().unwrap();
+    let holding = meta.share_holding.as_mut().unwrap();
+    holding.open = None;
+    accepted_slice(holding, 105);
+    holding.withdrawn = 1_000u64.into();
+    holding.withdrawals[0].amount = 600u64.into();
+    holding.withdrawals[0].outflow_id = "original".into();
+    encode_meta(&mut next, &meta).unwrap();
+    let network = WithdrawalNetwork::test();
+    let import = HoldingAttempt::Imported(network.clone());
+    fixture.wal.save_holding(&row, &next, Some(import)).await.unwrap();
+    let wal = SqliteWalStore::new(fixture._file.path().to_str().unwrap()).unwrap();
+    assert_eq!(wal.due_checks(&network, 165).unwrap().len(), 1);
+    let key = SupplyPositionKey {
+        profile: liquidator(),
+        pool: pool(),
+    };
+    let id = ic_agent::RequestId::new(&[8; 32]);
+    wal.track_withdrawal(id, liquidator(), pool(), trader(), 200).unwrap();
+    assert_eq!(
+        wal.withdrawal_attribution(&id, key, trader(), 105, "original").unwrap(),
+        WithdrawalAttribution::AssignedElsewhere
+    );
+}
+
+#[tokio::test]
+async fn previously_accepted_outflow_is_never_withdrawn_again() {
+    for with_swap in [false, true] {
+        let fixture = Fixture::with_rows(vec![previous_holding(with_swap, 600)]).await;
+        assert!(!fixture.holding("7").await.debit_pending());
+        fixture.tick(MockSharePositions::new()).await;
+        fixture.tick(MockSharePositions::new()).await;
+        let (row, meta) = fixture.row("7").await;
+        assert_eq!(row.status, ResultStatus::Enqueued);
+        let holding = meta.share_holding.unwrap();
+        assert_eq!(holding.withdrawn, 1_000u64);
+        assert_eq!(holding.net_withdrawals(), 965u64);
+        assert_eq!(holding.withdrawals.len(), 1);
+        assert_eq!(holding.withdrawals[0].outflow_id, "original");
+        assert_eq!(
+            holding.withdrawals[0].destination,
+            if with_swap { trader() } else { liquidator() }
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_held_row_is_enqueued_at_acceptance_without_claiming_delivery() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
@@ -587,9 +704,10 @@ async fn a_duplicate_signed_attempt_rolls_back_the_holding_update() {
 
     let row = held_record("7", SEIZED, 1, true);
     let fixture = Fixture::with_rows(vec![row.clone()]).await;
-    let attempt = HoldingAttempt {
+    let id = ic_agent::RequestId::new(&[5; 32]);
+    let attempt = HoldingAttempt::Signed {
         network: crate::persistance::WithdrawalNetwork::test(),
-        id: ic_agent::RequestId::new(&[5; 32]),
+        id,
         profile: liquidator(),
         pool: pool(),
         destination: trader(),
@@ -597,17 +715,11 @@ async fn a_duplicate_signed_attempt_rolls_back_the_holding_update() {
     };
     fixture
         .wal
-        .track_withdrawal(
-            attempt.id,
-            attempt.profile,
-            attempt.pool,
-            attempt.destination,
-            attempt.expiry,
-        )
+        .track_withdrawal(id, liquidator(), pool(), trader(), 1_000)
         .unwrap();
     let mut next = row.clone();
     let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
-    meta.share_holding.as_mut().unwrap().withdrawal_ingress = Some(attempt.id);
+    meta.share_holding.as_mut().unwrap().withdrawal_ingress = Some(id);
     encode_meta(&mut next, &meta).unwrap();
     assert!(fixture.wal.save_holding(&row, &next, Some(attempt)).await.is_err());
     assert_eq!(fixture.row("7").await.0.meta_json, row.meta_json);

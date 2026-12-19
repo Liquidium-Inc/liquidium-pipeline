@@ -161,6 +161,7 @@ impl Fixture {
     async fn age_open_withdraw(&self, id: &str, secs: i64) {
         let (mut row, mut wrapper) = self.row(id).await;
         match wrapper.share_holding.as_mut().unwrap().open.as_mut().unwrap() {
+            OpenWithdraw::LegacyAccepted { .. } => panic!("expected a pending withdrawal"),
             OpenWithdraw::Submitting {
                 at, expiry_timestamp, ..
             } => {

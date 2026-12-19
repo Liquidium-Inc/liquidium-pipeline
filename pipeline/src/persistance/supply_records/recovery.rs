@@ -40,6 +40,38 @@ pub(in crate::persistance) fn record_holding(
     Ok(())
 }
 
+/// Reserves a previous watcher's outflow ID without inventing a signed ingress.
+pub(in crate::persistance) fn record_import(
+    conn: &mut SqliteConnection,
+    next: &LiqResultRecord,
+    network: &WithdrawalNetwork,
+) -> Result<()> {
+    let holding = decode_receipt_wrapper(next)
+        .map_err(anyhow::Error::msg)?
+        .and_then(|meta| meta.share_holding)
+        .ok_or_else(|| anyhow::anyhow!("missing imported holding"))?;
+    let [slice] = holding.withdrawals.as_slice() else {
+        anyhow::bail!("expected one imported outflow");
+    };
+    anyhow::ensure!(
+        holding.previous_proceeds.is_some() && holding.withdrawal_ingress.is_none() && holding.open.is_none(),
+        "invalid withdrawal import"
+    );
+    let id = format!("legacy/{}", next.id);
+    record_attempt(
+        conn,
+        &id,
+        SupplyPositionKey {
+            profile: holding.profile,
+            pool: holding.pool,
+        },
+        slice.destination,
+        u64::try_from(slice.accepted_at)?,
+        network,
+    )?;
+    schedule(conn, id, slice)
+}
+
 /// Excludes a rejected or confirmed absent request from future outflow matches.
 pub(super) fn record_absence(conn: &mut SqliteConnection, id: ic_agent::RequestId) -> Result<()> {
     let changed = diesel::sql_query(
@@ -81,7 +113,7 @@ pub(super) fn record_manual(
     schedule(conn, id, withdrawal)
 }
 
-fn schedule(conn: &mut SqliteConnection, id: ic_agent::RequestId, slice: &AcceptedWithdrawal) -> Result<()> {
+fn schedule(conn: &mut SqliteConnection, id: impl std::fmt::Display, slice: &AcceptedWithdrawal) -> Result<()> {
     let first = AcceptedWithdrawal::uses_subaccount(slice.ledger).then(|| slice.accepted_at.saturating_add(60));
     let changed = diesel::sql_query(
         "UPDATE withdrawal_attempts SET outflow_id = ?, accepted_at = ?, check_after = ?
@@ -124,7 +156,8 @@ impl SqliteWalStore {
     pub(crate) fn due_checks(&self, network: &WithdrawalNetwork, now: i64) -> Result<Vec<DueCheck>> {
         Ok(diesel::sql_query(
             "SELECT request_id, outflow_id, pool, destination, accepted_at, check_after
-            FROM withdrawal_attempts WHERE ic_url = ? AND lending_canister = ? AND check_after <= ?
+            FROM withdrawal_attempts
+            WHERE rtrim(ic_url, '/') = rtrim(?, '/') AND lending_canister = ? AND check_after <= ?
             ORDER BY check_after, request_id LIMIT 32",
         )
         .bind::<Text, _>(&network.ic_url)

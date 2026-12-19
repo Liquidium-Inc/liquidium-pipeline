@@ -53,10 +53,13 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
                 absent INTEGER NOT NULL DEFAULT 0,
                 outflow_id TEXT, accepted_at BIGINT, check_after BIGINT, check_failed INTEGER NOT NULL DEFAULT 0
              );
-             CREATE UNIQUE INDEX IF NOT EXISTS idx_withdrawal_outflow ON withdrawal_attempts(pool, outflow_id)
+             DROP INDEX IF EXISTS idx_withdrawal_outflow;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_network_withdrawal_outflow
+                ON withdrawal_attempts(rtrim(ic_url, '/'), lending_canister, pool, outflow_id)
                 WHERE outflow_id IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS idx_withdrawal_checks
-                ON withdrawal_attempts(ic_url, lending_canister, check_after, request_id)
+             DROP INDEX IF EXISTS idx_withdrawal_checks;
+             CREATE INDEX IF NOT EXISTS idx_network_withdrawal_checks
+                ON withdrawal_attempts(rtrim(ic_url, '/'), lending_canister, check_after, request_id)
                 WHERE check_after IS NOT NULL;
              CREATE TABLE IF NOT EXISTS liquidation_holding_scope (
                 liq_id TEXT PRIMARY KEY NOT NULL,
@@ -92,7 +95,7 @@ struct CountRow {
 
 pub(super) fn record_attempt(
     conn: &mut SqliteConnection,
-    id: ic_agent::RequestId,
+    id: impl std::fmt::Display,
     key: SupplyPositionKey,
     destination: Principal,
     expiry: u64,
@@ -160,7 +163,7 @@ impl SqliteWalStore {
         }
 
         let scope = diesel::sql_query(
-            "SELECT ic_url = ? AND lending_canister = ? AS same_network,
+            "SELECT rtrim(ic_url, '/') = rtrim(?, '/') AND lending_canister = ? AS same_network,
                     profile = ? AND pool = ? AND destination = ? AND expiry = ? AS same_request
              FROM withdrawal_attempts WHERE request_id = ? AND absent = 0",
         )
@@ -200,13 +203,17 @@ impl SqliteWalStore {
         let at = i64::try_from(at)?;
         let attempts = diesel::sql_query(
             "SELECT request_id, outflow_id FROM withdrawal_attempts
-             WHERE absent = 0 AND profile = ? AND pool = ? AND destination = ? AND expiry BETWEEN ? AND ?",
+             WHERE absent = 0 AND profile = ? AND pool = ? AND destination = ? AND expiry BETWEEN ? AND ?
+             AND (rtrim(ic_url, '/'), lending_canister) = (
+                 SELECT rtrim(ic_url, '/'), lending_canister FROM withdrawal_attempts WHERE request_id = ?
+             )",
         )
         .bind::<Text, _>(key.profile.to_text())
         .bind::<Text, _>(key.pool.to_text())
         .bind::<Text, _>(destination.to_text())
         .bind::<BigInt, _>(at.saturating_sub(crate::liquidation::supply_service::CLOCK_MARGIN_SECS))
         .bind::<BigInt, _>(at.saturating_add(crate::liquidation::supply_service::WITHDRAW_LOOKBACK_SECS))
+        .bind::<Text, _>(id.to_string())
         .load::<Attempt>(&mut self.get_conn()?)?;
         let id = id.to_string();
         if attempts
@@ -683,7 +690,7 @@ const INTAKE_SHARE_PROFILE: &str = "COALESCE(
         THEN json_extract(intent.request_json, '$.liquidation.collateral_share_receiver') END
 )";
 
-/// Reserves the exact shares when known, otherwise the receipt value before the first withdrawal.
+/// Reserves exact shares when known or bounds the remaining value of an earlier holding.
 /// Bounds shares by their rounded-down native value because Lending's index starts at one and never decreases.
 fn reserved_collateral(holding: ShareHolding, receipt: &ExecutionReceipt) -> Option<Nat> {
     if let Some(shares) = holding.earmarked_shares {
@@ -691,14 +698,23 @@ fn reserved_collateral(holding: ShareHolding, receipt: &ExecutionReceipt) -> Opt
     }
     let request = &receipt.request.liquidation;
     let result = receipt.liquidation_result.as_ref()?;
-    let value = result.amounts.collateral_received_as_shares_native.as_ref()?;
-    (holding.open.is_none()
-        && holding.withdrawn == 0u8
-        && request.collateral_pool_id == holding.pool
-        && request.collateral_share_receiver == Some(holding.profile)
-        && result.collateral_share_receiver == Some(holding.profile)
-        && *value == holding.seized)
-        .then_some(holding.seized)
+    let value = if holding.previous_proceeds.is_some() {
+        result.amounts.share_payout_native()
+    } else {
+        result.amounts.collateral_received_as_shares_native.clone()?
+    };
+    if request.collateral_pool_id != holding.pool
+        || request.collateral_share_receiver != Some(holding.profile)
+        || result.collateral_share_receiver != Some(holding.profile)
+        || value != holding.seized
+        || holding.debit_pending()
+    {
+        return None;
+    }
+    if holding.previous_proceeds.is_some() && holding.withdrawn != 0u8 {
+        return Some(holding.remaining());
+    }
+    (holding.open.is_none() && holding.withdrawn == 0u8).then_some(holding.seized)
 }
 
 /// Guards collateral in this position even if the remaining execution metadata is unreadable.

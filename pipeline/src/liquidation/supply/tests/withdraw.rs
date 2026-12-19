@@ -161,6 +161,21 @@ async fn recover_with_baseline(
 }
 
 #[test]
+fn previous_submission_requires_the_exact_outflow_in_its_own_window() {
+    use super::super::ingress::previous_outflow;
+    let lookup = |events: &[ProtocolEvent], receiver| {
+        previous_outflow(events, 880..=1120, key(), receiver, &100u8.into(), "paid")
+    };
+    let valid = outflow(2, 960, "paid", 90);
+    let events = [outflow(1, 900, "other", 60), valid.clone()];
+    assert_eq!(lookup(&events, destination()).unwrap().amount, 90u8);
+    assert!(lookup(&events, Principal::anonymous()).is_err());
+    assert!(lookup(&[outflow(1, 1200, "paid", 90)], destination()).is_err());
+    assert!(lookup(&[outflow(1, 960, "paid", 101)], destination()).is_err());
+    assert!(lookup(&[valid.clone(), valid], destination()).is_err());
+}
+
+#[test]
 fn an_expired_withdrawal_stays_unresolved_without_its_own_receipt() {
     let mut op = operation(SupplyPhase::Withdrawing {
         profile: pool(),

@@ -272,18 +272,29 @@ impl WalStore for SqliteWalStore {
                 .execute(conn)?;
             anyhow::ensure!(changed == 1, "holding changed during recovery");
             crate::persistance::supply_records::recovery::record_holding(conn, prior, next)?;
-            if let Some(attempt) = attempt {
-                crate::persistance::supply_records::record_attempt(
-                    conn,
-                    attempt.id,
-                    crate::liquidation::supply_reservations::SupplyPositionKey {
-                        profile: attempt.profile,
-                        pool: attempt.pool,
-                    },
-                    attempt.destination,
-                    attempt.expiry,
-                    &attempt.network,
-                )?;
+            use crate::persistance::{HoldingAttempt, supply_records};
+            match attempt {
+                Some(HoldingAttempt::Signed {
+                    id,
+                    profile,
+                    pool,
+                    destination,
+                    expiry,
+                    network,
+                }) => {
+                    supply_records::record_attempt(
+                        conn,
+                        id,
+                        crate::liquidation::supply_reservations::SupplyPositionKey { profile, pool },
+                        destination,
+                        expiry,
+                        &network,
+                    )?;
+                }
+                Some(HoldingAttempt::Imported(network)) => {
+                    supply_records::recovery::record_import(conn, next, &network)?
+                }
+                None => {}
             }
             Ok(())
         })

@@ -164,14 +164,15 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     async fn step(&self, entry: &mut HeldRow, busy: &mut HashSet<Principal>) -> Result<(), String> {
         let pool = entry.holding.pool;
         match entry.holding.open.clone() {
+            Some(OpenWithdraw::LegacyAccepted { outflow_id, amount, at }) => {
+                self.resume_accepted(entry, outflow_id, amount, at).await
+            }
             Some(OpenWithdraw::Submitting {
                 amount,
                 expiry_timestamp,
                 ..
             }) => self.review_unknown_withdraw(entry, amount, expiry_timestamp).await,
-            None if !entry.holding.withdrawals.is_empty()
-                && entry.holding.remaining() <= Self::min_withdraw(entry) =>
-            {
+            None if entry.holding.withdrawn != 0u8 && entry.holding.remaining() <= Self::min_withdraw(entry) => {
                 self.release(entry).await
             }
             None if busy.contains(&pool) => Ok(()),

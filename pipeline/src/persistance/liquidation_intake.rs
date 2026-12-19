@@ -678,7 +678,10 @@ impl LiquidationIntentStore for SqliteWalStore {
             "UPDATE liquidation_intents SET liquidation_id = ?, status = ?, receipt_json = ?, \
              last_error = ?, updated_at = ? WHERE intent_id = ? AND status IN (?, ?) \
              AND (liquidation_id IS NULL OR liquidation_id = ?)
-             AND CASE WHEN json_valid(scope_json) IS NOT 1 THEN 0
+             AND CASE WHEN scope_json IS NOT NULL AND json_valid(scope_json) IS NOT 1 THEN 0
+                      WHEN scope_json IS NULL AND json_valid(request_json) IS NOT 1 THEN 0
+                      WHEN scope_json IS NULL AND json_type(request_json, '$.funding') IS NOT NULL
+                           AND json_extract(request_json, '$.funding') IS NOT 'Wallet' THEN 0
                       WHEN ? THEN liquidation_id IS NULL AND receipt_json IS NULL
                       ELSE json_type(scope_json, '$.supply_claim') IS NULL END",
             )
@@ -1002,6 +1005,39 @@ pub(in crate::persistance) mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].intent_id, "cancelled");
         assert!(store.list_ambiguous_supply().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_wallet_recovery_accepts_missing_scope_but_preserves_unverified_claims() {
+        use diesel::connection::SimpleConnection;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
+        store.create_submitting("old", &request()).await.unwrap();
+        let mut conn = store.get_conn().unwrap();
+        conn.batch_execute("UPDATE liquidation_intents SET scope_json = '{'")
+            .unwrap();
+        assert!(store.mark_failed("old", None, None, "refused").await.is_err());
+        conn.batch_execute(
+            "UPDATE liquidation_intents SET scope_json = NULL,
+             request_json = json_set(request_json, '$.funding', json_object('Supply', json_object()))",
+        )
+        .unwrap();
+        assert!(store.mark_failed("old", None, None, "refused").await.is_err());
+        conn.batch_execute(
+            "UPDATE liquidation_intents SET request_json = json_remove(request_json, '$.funding'),
+             liquidation_id = '42', status = 3",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(store.mark_failed("old", None, None, "missing").await.is_err());
+        let mut failed = receipt(42);
+        failed.liquidation_result.as_mut().unwrap().status = LiquidationStatus::FailedLiquidation("refused".into());
+        store
+            .mark_failed("old", Some("42".into()), Some(failed), "failed on Lending")
+            .await
+            .unwrap();
+        assert!(store.pending_debts().unwrap().is_empty());
+        store.create_submitting("next", &request()).await.unwrap();
     }
 
     #[tokio::test]

@@ -124,7 +124,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 destination,
                 expiry_timestamp,
             )?;
-            let attempt = crate::persistance::HoldingAttempt {
+            let attempt = crate::persistance::HoldingAttempt::Signed {
                 network: service.withdrawal_network(),
                 id: signed.request_id,
                 profile: entry.holding.profile,
@@ -219,6 +219,48 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         Ok(true)
     }
 
+    /// Imports a previous watcher's accepted outflow without debiting its shares again.
+    pub(super) async fn resume_accepted(
+        &self,
+        entry: &mut HeldRow,
+        outflow_id: String,
+        amount: Nat,
+        at: i64,
+    ) -> Result<(), String> {
+        if amount == 0u8
+            || amount > entry.holding.withdrawn
+            || outflow_id.trim().is_empty()
+            || entry.holding.previous_proceeds.is_none()
+            || !entry.holding.withdrawals.is_empty()
+            || entry.holding.withdrawal_ingress.is_some()
+        {
+            return self.park(entry, "withdraw", "inconsistent saved outflow".into()).await;
+        }
+        let slice = crate::persistance::AcceptedWithdrawal::new(
+            &WithdrawAccepted {
+                outflow_id,
+                amount,
+                accepted_at: Some(at),
+            },
+            &entry.wrapper.receipt.request.collateral_asset,
+            entry.holding.pool,
+            self.destination(entry),
+            now_ts(),
+        )?;
+        entry.holding.withdrawals.push(slice);
+        entry.holding.open = None;
+        entry.holding.last_note = None;
+        if let Some(service) = &self.supply {
+            let import = crate::persistance::HoldingAttempt::Imported(service.withdrawal_network());
+            self.persist_holding(entry, ResultStatus::HeldAsShares, None, Some(import))
+                .await?;
+            if entry.holding.remaining() > Self::min_withdraw(entry) {
+                return Ok(());
+            }
+        }
+        self.finish_debit(entry).await
+    }
+
     /// Saves the verified debit and releases a finished swap budget.
     async fn record_accepted(
         &self,
@@ -232,8 +274,6 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             intent.destination,
             now_ts(),
         )?;
-        entry.holding.open = None;
-        entry.holding.last_note = None;
         info!(
             event = "share_withdraw_accepted",
             liq_id = %entry.row.id,
@@ -243,6 +283,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             destination = %intent.destination,
             "[shares] 📤 withdraw accepted"
         );
+        self.finish_debit(entry).await
+    }
+
+    async fn finish_debit(&self, entry: &mut HeldRow) -> Result<(), String> {
+        entry.holding.open = None;
+        entry.holding.last_note = None;
         if entry.holding.remaining() <= Self::min_withdraw(entry) {
             return self.release(entry).await;
         }

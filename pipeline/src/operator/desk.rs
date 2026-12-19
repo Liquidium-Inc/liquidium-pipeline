@@ -238,6 +238,7 @@ impl MultiVenueFinalizer {
             return Err(format!("row {} is {:?}, not parked", row.id, row.status));
         }
         let prior = row.clone();
+        let mut import = None;
         let released_to = match wrapper.share_holding.as_mut() {
             Some(holding) => {
                 if let (
@@ -250,23 +251,30 @@ impl MultiVenueFinalizer {
                 ) = (&holding.open, &request.action)
                 {
                     let service = supply.ok_or("withdrawal verification unavailable")?;
-                    let attempt = crate::liquidation::supply_service::WithdrawalAttempt {
-                        id: holding
-                            .withdrawal_ingress
-                            .as_ref()
-                            .ok_or("missing withdrawal request ID")?,
-                        key: crate::liquidation::supply_reservations::SupplyPositionKey {
-                            profile: holding.profile,
-                            pool: holding.pool,
-                        },
-                        destination: service.payout_destination(&wrapper.receipt.request),
-                        amount,
-                        shares_before: None,
-                        token: None,
-                        expiry: *expiry_timestamp,
+                    let destination = service.payout_destination(&wrapper.receipt.request);
+                    let verified = if let Some(id) = &holding.withdrawal_ingress {
+                        let attempt = crate::liquidation::supply_service::WithdrawalAttempt {
+                            id,
+                            key: crate::liquidation::supply_reservations::SupplyPositionKey {
+                                profile: holding.profile,
+                                pool: holding.pool,
+                            },
+                            destination,
+                            amount,
+                            shares_before: None,
+                            token: None,
+                            expiry: *expiry_timestamp,
+                        };
+                        service.landed_withdrawal(attempt, receipt).await?
+                    } else {
+                        let verified = service
+                            .landed_previous_withdrawal(holding, destination, receipt)
+                            .await?;
+                        import = Some(crate::persistance::HoldingAttempt::Imported(
+                            service.withdrawal_network(),
+                        ));
+                        verified
                     };
-                    let destination = attempt.destination;
-                    let verified = service.landed_withdrawal(attempt, receipt).await?;
                     holding.record_withdrawal(
                         &verified,
                         &wrapper.receipt.request.collateral_asset,
@@ -289,7 +297,9 @@ impl MultiVenueFinalizer {
                     // Restarts attribution at the liquidation timestamp without changing the holding age.
                     holding.share_event_cursor = None;
                 }
-                holding.open = None;
+                if holding.debit_pending() {
+                    holding.open = None;
+                }
                 holding.next_try_at = 0;
                 holding.last_note = None;
                 row.status = ResultStatus::HeldAsShares;
@@ -307,7 +317,7 @@ impl MultiVenueFinalizer {
         row.last_error = None;
         row.updated_at = crate::utils::now_ts();
         crate::wal::encode_meta(row, wrapper)?;
-        wal.save_holding(&prior, row, None)
+        wal.save_holding(&prior, row, import)
             .await
             .map_err(|error| error.to_string())?;
         info!(liquidation_id = %row.id, action = ?request.action, "Operator released a parked share row");
@@ -407,6 +417,9 @@ fn share_row_report(row: &LiqResultRecord, wrapper: &LiqMetaWrapper) -> String {
                 shown(&holding.remaining())
             ));
             lines.push(match &holding.open {
+                Some(OpenWithdraw::LegacyAccepted { outflow_id, .. }) => {
+                    format!("  --release resumes settlement of accepted withdrawal {outflow_id}")
+                }
                 Some(OpenWithdraw::Submitting { amount, .. }) => format!(
                     "  a withdraw of {} has an unknown outcome: answer --landed <withdraw id> if it ran, or --absent if it did not",
                     shown(amount)
@@ -445,8 +458,10 @@ fn share_release(
     action: &ReconcileAction,
 ) -> Result<ShareRelease, String> {
     match (open, action) {
-        (Some(_), ReconcileAction::Answer(OperatorDecision::Absent)) | (None, ReconcileAction::Release) => {
-            Ok(ShareRelease::Resume)
+        (Some(OpenWithdraw::Submitting { .. }), ReconcileAction::Answer(OperatorDecision::Absent))
+        | (Some(OpenWithdraw::LegacyAccepted { .. }) | None, ReconcileAction::Release) => Ok(ShareRelease::Resume),
+        (Some(OpenWithdraw::LegacyAccepted { .. }), _) => {
+            Err(format!("row {row_id} has an accepted withdrawal; use --release"))
         }
         (Some(_), _) => Err(format!(
             "row {row_id} has a withdraw with an unknown outcome; answer --landed <withdraw id> or --absent"
@@ -519,6 +534,21 @@ mod tests {
         ReconcileAction::Answer(OperatorDecision::Landed {
             receipt: "withdraw_9".to_string(),
         })
+    }
+
+    #[test]
+    fn previously_accepted_outflow_can_only_resume_settlement() {
+        let open = OpenWithdraw::LegacyAccepted {
+            outflow_id: "withdraw_9".into(),
+            amount: 40_000u64.into(),
+            at: 1,
+        };
+        assert!(matches!(
+            share_release("7", Some(&open), &ReconcileAction::Release),
+            Ok(ShareRelease::Resume)
+        ));
+        assert!(share_release("7", Some(&open), &landed()).is_err());
+        assert!(share_release("7", Some(&open), &ReconcileAction::Answer(OperatorDecision::Absent)).is_err());
     }
 
     /// Each kind of mismatch names its own place to look, and a successful receipt has no refusal.

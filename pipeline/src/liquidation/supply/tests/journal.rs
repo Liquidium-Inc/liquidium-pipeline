@@ -544,6 +544,55 @@ fn fresh_positions_reflect_external_deposits_and_withdrawals_while_a_claim_is_pe
 }
 
 #[test]
+fn outflows_are_unique_only_within_the_saved_network_and_lending_canister() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    let mut conn = diesel::SqliteConnection::establish(path).unwrap();
+    let key = key(pool());
+    let owner = Principal::anonymous();
+    let first = ic_agent::RequestId::new(&[1; 32]);
+    wal.track_withdrawal(first, key.profile, key.pool, owner, 1_000)
+        .unwrap();
+    conn.batch_execute(
+        "DROP INDEX idx_network_withdrawal_outflow;
+         CREATE UNIQUE INDEX idx_withdrawal_outflow ON withdrawal_attempts(pool, outflow_id);
+         UPDATE withdrawal_attempts SET outflow_id = 'paid';",
+    )
+    .unwrap();
+    drop(wal);
+    let wal = SqliteWalStore::new(path).unwrap();
+    let network = crate::persistance::WithdrawalNetwork::test();
+    let lending = network.lending_canister.to_text();
+    let url = network.ic_url.as_str();
+    let alias = format!("{url}/");
+    for (n, ic_url, canister, same_network) in [
+        (2, "https://other.invalid", lending.as_str(), false),
+        (3, url, "aaaaa-aa", false),
+        (4, alias.as_str(), lending.as_str(), true),
+    ] {
+        let id = ic_agent::RequestId::new(&[n; 32]);
+        wal.track_withdrawal(id, key.profile, key.pool, owner, 1_000).unwrap();
+        diesel::sql_query("UPDATE withdrawal_attempts SET ic_url = ?, lending_canister = ? WHERE request_id = ?")
+            .bind::<Text, _>(ic_url)
+            .bind::<Text, _>(canister)
+            .bind::<Text, _>(id.to_string())
+            .execute(&mut conn)
+            .unwrap();
+        let attribution = wal.withdrawal_attribution(&id, key, owner, 999, "paid").unwrap();
+        let saved = diesel::sql_query("UPDATE withdrawal_attempts SET outflow_id = 'paid' WHERE request_id = ?")
+            .bind::<Text, _>(id.to_string())
+            .execute(&mut conn);
+        if same_network {
+            assert_eq!(attribution, WithdrawalAttribution::AssignedElsewhere);
+            assert!(saved.is_err());
+        } else {
+            assert_eq!(attribution, WithdrawalAttribution::Unique);
+            assert_eq!(saved.unwrap(), 1);
+        }
+    }
+}
+
+#[test]
 fn an_earlier_withdrawal_cannot_prove_a_later_attempt() {
     use crate::liquidation::supply_reservations::SupplyPositionKey;
     let (_file, wal) = journal();
@@ -658,7 +707,12 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
     assert!(wal.due_checks(&network, 1058).unwrap().is_empty());
     assert!(wal.due_checks(&other_url, i64::MAX).unwrap().is_empty());
     assert!(wal.due_checks(&other_lending, i64::MAX).unwrap().is_empty());
-    let checks = wal.due_checks(&network, 1059).unwrap();
+    let alias = crate::persistance::WithdrawalNetwork {
+        ic_url: format!("{}/", network.ic_url),
+        ..network.clone()
+    };
+    assert!(wal.matches_withdrawal(&first, key, op.owner, 1_000, &alias).unwrap());
+    let checks = wal.due_checks(&alias, 1059).unwrap();
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].outflow_id, "paid");
     assert!(

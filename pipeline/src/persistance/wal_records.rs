@@ -205,14 +205,17 @@ impl WithdrawalNetwork {
     }
 }
 
-/// Identifies a signed watcher request saved with its share claim.
-pub struct HoldingAttempt {
-    pub network: WithdrawalNetwork,
-    pub id: ic_agent::RequestId,
-    pub profile: candid::Principal,
-    pub pool: candid::Principal,
-    pub destination: candid::Principal,
-    pub expiry: u64,
+/// Saves a signed watcher request or imports a verified outflow that predates request IDs.
+pub enum HoldingAttempt {
+    Signed {
+        network: WithdrawalNetwork,
+        id: ic_agent::RequestId,
+        profile: candid::Principal,
+        pool: candid::Principal,
+        destination: candid::Principal,
+        expiry: u64,
+    },
+    Imported(WithdrawalNetwork),
 }
 
 #[allow(dead_code)]
