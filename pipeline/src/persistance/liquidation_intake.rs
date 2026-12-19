@@ -598,6 +598,7 @@ impl LiquidationIntentStore for SqliteWalStore {
             profit_snapshot: Some(WalProfitSnapshot {
                 expected_profit_raw: receipt.request.expected_profit.to_string(),
                 realized_profit_raw: None,
+                estimated_profit_raw: None,
                 debt_symbol: receipt.request.debt_asset.symbol().to_string(),
                 debt_decimals: receipt.request.debt_asset.decimals(),
                 updated_at: now,

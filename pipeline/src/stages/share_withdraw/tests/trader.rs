@@ -356,6 +356,80 @@ async fn a_changed_trader_parks_only_the_original_token_payout_before_quoting() 
 }
 
 #[tokio::test]
+async fn no_swap_profit_uses_verified_shares_or_net_accepted_slices_and_stays_provisional() {
+    use crate::{
+        finalizers::liquidation_outcome::Profit, liquidation::funding_policy::SelectedFunding,
+        stages::export::ExportStage,
+    };
+    for (funding, expected) in [
+        (SelectedFunding::Wallet, 150i128),
+        (SelectedFunding::Supply { profile: liquidator() }, 200),
+    ] {
+        let mut row = held_record("7", 1200, 100, false);
+        let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+        let req = &mut meta.receipt.request;
+        req.funding = funding;
+        req.debt_asset = req.collateral_asset.clone();
+        req.liquidation.collateral_share_receiver = Some(liquidator());
+        req.liquidation.debt_amount = 1000u32.into();
+        let amounts = &mut meta.receipt.liquidation_result.as_mut().unwrap().amounts;
+        amounts.debt_repaid = 1000u32.into();
+        amounts.collateral_received = 0u8.into();
+        amounts.collateral_received_as_shares_native = Some(1200u32.into());
+        if funding != SelectedFunding::Wallet {
+            meta.share_holding.as_mut().unwrap().earmarked_shares = Some(1100u32.into());
+        }
+        encode_meta(&mut row, &meta).unwrap();
+        let fixture = Fixture::with_rows(vec![row]).await;
+        if funding == SelectedFunding::Wallet {
+            for id in ["first", "second"] {
+                let mut positions = liquid_pool(600, 1200);
+                positions
+                    .expect_withdraw()
+                    .once()
+                    .return_once(move |_, _, amount, destination, _| {
+                        assert_eq!(destination, liquidator());
+                        assert_eq!(amount, 600u32);
+                        Ok(WithdrawAccepted {
+                            amount,
+                            outflow_id: id.into(),
+                            accepted_at: None,
+                        })
+                    });
+                fixture.tick(positions).await;
+            }
+        } else {
+            fixture.tick(MockSharePositions::new()).await;
+        }
+        let worker = stage(&fixture, vec![]);
+        let outcomes = worker.process(&()).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].profit, Profit::Estimated(expected));
+        let saved = fixture.row("7").await.1.profit_snapshot.unwrap();
+        assert_eq!(saved.realized_profit_raw, None);
+        assert_eq!(saved.estimated_profit_raw, Some(expected.to_string()));
+        assert!(worker.process(&()).await.unwrap().is_empty());
+        let csv = tempfile::NamedTempFile::new().unwrap();
+        ExportStage {
+            path: csv.path().to_str().unwrap().into(),
+        }
+        .process(&outcomes)
+        .await
+        .unwrap();
+        let record = csv::Reader::from_path(csv.path())
+            .unwrap()
+            .records()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&record[0], "Estimated");
+        assert_eq!(&record[2], expected.to_string());
+        assert_eq!(&record[3], "");
+        assert_eq!(&record[10], "ckBTC");
+    }
+}
+
+#[tokio::test]
 async fn largest_fitting_swap_wins_with_oldest_first_on_ties() {
     let mut recent = direct("3", 20);
     recent.created_at = 9;

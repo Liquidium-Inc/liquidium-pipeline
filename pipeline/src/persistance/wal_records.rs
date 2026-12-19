@@ -147,6 +147,8 @@ impl VenueExecutionState {
 pub struct WalProfitSnapshot {
     pub expected_profit_raw: String,
     pub realized_profit_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_profit_raw: Option<String>,
     pub debt_symbol: String,
     pub debt_decimals: u8,
     pub updated_at: i64,

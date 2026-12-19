@@ -186,13 +186,14 @@ struct ExecutionCsvRow {
     #[serde(default)]
     receive_symbol: Option<String>,
     expected_profit: i128,
-    realized_profit: i128,
+    realized_profit: Option<i128>,
     #[serde(default)]
     status: Option<crate::stages::export::ExportKind>,
 }
 
 pub(super) fn compute_profits_snapshot(export_path: &str, registry: &TokenRegistry) -> Result<ProfitsSnapshot, String> {
-    let mut totals: HashMap<String, (usize, i128, i128)> = HashMap::new();
+    use crate::stages::export::ExportKind;
+    let mut totals: HashMap<String, ProfitBySymbol> = HashMap::new();
 
     let mut rdr = match csv::ReaderBuilder::new().from_path(export_path) {
         Ok(r) => r,
@@ -219,28 +220,39 @@ pub(super) fn compute_profits_snapshot(export_path: &str, registry: &TokenRegist
         else {
             continue;
         };
-        let entry = totals.entry(sym).or_insert((0, 0, 0));
-        if row.status != Some(crate::stages::export::ExportKind::ResupplyFee) {
-            entry.0 += 1;
-        }
-        entry.1 += row.realized_profit;
-        entry.2 += row.expected_profit;
-    }
-
-    let mut rows: Vec<ProfitBySymbol> = totals
-        .into_iter()
-        .map(|(symbol, (count, realized, expected))| ProfitBySymbol {
+        let entry = totals.entry(sym.clone()).or_insert_with(|| ProfitBySymbol {
             decimals: registry
                 .tokens
                 .values()
-                .find(|t| t.symbol() == symbol)
+                .find(|t| t.symbol() == sym)
                 .map(|t| t.decimals()),
-            symbol,
-            count,
-            realized,
-            expected,
-        })
-        .collect();
+            symbol: sym,
+            count: 0,
+            realized: 0,
+            expected: 0,
+            estimated: 0,
+        });
+        if row.status != Some(ExportKind::ResupplyFee) {
+            entry.count += 1;
+        }
+        if row.status == Some(ExportKind::Estimated) {
+            entry.estimated = entry
+                .estimated
+                .checked_add(row.expected_profit)
+                .ok_or("estimated profit total overflow")?;
+            continue;
+        }
+        entry.realized = entry
+            .realized
+            .checked_add(row.realized_profit.ok_or("missing realized profit")?)
+            .ok_or("realized profit total overflow")?;
+        entry.expected = entry
+            .expected
+            .checked_add(row.expected_profit)
+            .ok_or("expected profit total overflow")?;
+    }
+
+    let mut rows: Vec<_> = totals.into_values().collect();
 
     rows.sort_by(|a, b| b.realized.cmp(&a.realized));
 

@@ -442,9 +442,15 @@ async fn a_row_without_a_swap_withdraws_to_the_main_account() {
     });
     fixture.tick(positions).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
-    fixture.tick(payout(Some(SEIZED - 20))).await;
-    assert_eq!(fixture.holding("7").await.arrived, SEIZED - 20);
+    let (row, meta) = fixture.row("7").await;
+    assert_eq!(row.status, ResultStatus::Enqueued);
+    let holding = meta.share_holding.unwrap();
+    assert!(holding.open.is_none());
+    assert_eq!(holding.net_withdrawals(), SEIZED - 20);
+    assert_eq!(holding.withdrawals[0].destination, liquidator());
+    assert_eq!(holding.withdrawals[0].outflow_id, "withdraw_1");
+    fixture.tick(MockSharePositions::new()).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 /// One row for each case of the payout check: the lookup finds nothing or fails, before or after an hour.

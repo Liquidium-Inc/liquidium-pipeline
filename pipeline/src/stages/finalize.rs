@@ -8,7 +8,7 @@ use tracing::{debug, error, info, warn};
 
 use super::swap_selection::{Admission, Selection, SwapBatch};
 use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult, RouteCommit};
-use crate::finalizers::liquidation_outcome::LiquidationOutcome;
+use crate::finalizers::liquidation_outcome::{LiquidationOutcome, Profit};
 use crate::finalizers::profit_calculator::ProfitCalculator;
 use crate::liquidation::collateral_payout_utils::collateral_landed;
 use crate::liquidation::funding_policy::SelectedFunding;
@@ -325,7 +325,7 @@ where
         liq_id: &str,
         receipt: &ExecutionReceipt,
         expected_profit: i128,
-        realized_profit: i128,
+        profit: Profit,
     ) -> Result<(), String> {
         let row = self.wal.get_result(liq_id).await.map_err(|e| e.to_string())?;
         let Some(mut row) = row else {
@@ -335,7 +335,8 @@ where
         let mut wrapper = decode_receipt_wrapper(&row)?.unwrap_or(LiqMetaWrapper::new(receipt.clone()));
         wrapper.profit_snapshot = Some(WalProfitSnapshot {
             expected_profit_raw: expected_profit.to_string(),
-            realized_profit_raw: Some(realized_profit.to_string()),
+            realized_profit_raw: profit.realized().map(|value| value.to_string()),
+            estimated_profit_raw: profit.estimated().map(|value| value.to_string()),
             debt_symbol: receipt.request.debt_asset.symbol().to_string(),
             debt_decimals: receipt.request.debt_asset.decimals(),
             updated_at: now_ts(),
@@ -862,10 +863,20 @@ where
 
         let round_trip_secs = result.finalized.then(|| now_ts().saturating_sub(row.created_at));
         let expected_profit = self.profit_calc.expected(req, Some(liq));
-        let realized_profit = self.profit_calc.realized(req, liq, result.swap_result.as_ref());
+        let profit =
+            if req.swap_args.is_none() && liq.collateral_share_receiver.is_some() && !liq.amounts.paid_nothing() {
+                let holding = decode_receipt_wrapper(row)?
+                    .and_then(|meta| meta.share_holding)
+                    .ok_or("missing share settlement for no-swap liquidation")?;
+                let mut estimate = liq.clone();
+                estimate.amounts.collateral_received = holding.net_withdrawals() + holding.retained;
+                Profit::Estimated(self.profit_calc.realized(req, &estimate, None))
+            } else {
+                Profit::Realized(self.profit_calc.realized(req, liq, result.swap_result.as_ref()))
+            };
 
         if let Err(err) = self
-            .persist_profit_snapshot(&row.id, &receipt, expected_profit, realized_profit)
+            .persist_profit_snapshot(&row.id, &receipt, expected_profit, profit)
             .await
         {
             warn!("Failed to persist WAL profit snapshot for liq_id {}: {}", liq.id, err);
@@ -877,7 +888,7 @@ where
             finalizer_result: result,
             status: receipt.status.clone(),
             expected_profit,
-            realized_profit,
+            profit,
             round_trip_secs,
         })
     }
@@ -2421,6 +2432,7 @@ mod tests {
             profit_snapshot: Some(WalProfitSnapshot {
                 expected_profit_raw: "10".to_string(),
                 realized_profit_raw: Some("9".to_string()),
+                estimated_profit_raw: None,
                 debt_symbol: "ckBTC".to_string(),
                 debt_decimals: 8,
                 updated_at: 1,

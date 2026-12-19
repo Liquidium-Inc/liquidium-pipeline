@@ -129,7 +129,7 @@ struct ExecutionAnalyticsRow {
     status: String,
     swapper: String,
     expected_profit: i128,
-    realized_profit: i128,
+    realized_profit: Option<i128>,
     liquidation_tx_id: Option<String>,
     swap_tx_id: Option<u64>,
     pay_chain: Option<String>,
@@ -145,6 +145,7 @@ struct ExecutionAnalyticsRow {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) enum ExportKind {
+    Estimated,
     ResupplyFee,
     #[serde(other)]
     Execution,
@@ -186,7 +187,7 @@ impl ExportStage {
                 rows.push(ExecutionAnalyticsRow {
                     status: "ResupplyFee".into(),
                     liquidation_tx_id: Some(id),
-                    realized_profit: -i128::try_from(&fee.0)?,
+                    realized_profit: Some(-i128::try_from(&fee.0)?),
                     receive_symbol: Some(token.symbol()),
                     ..Default::default()
                 });
@@ -210,10 +211,15 @@ impl<'a> PipelineStage<'a, Vec<LiquidationOutcome>, ()> for ExportStage {
         let mut rows = Vec::with_capacity(input.len());
         for r in input {
             rows.push(ExecutionAnalyticsRow {
-                status: r.status.description(),
+                status: if r.profit.estimated().is_some() {
+                    "Estimated".into()
+                } else {
+                    r.status.description()
+                },
                 swapper: r.formatted_swapper(),
-                expected_profit: r.request.expected_profit,
-                realized_profit: r.realized_profit,
+                // Keeps the CSV shape and writes provisional proceeds only in the estimate column.
+                expected_profit: r.profit.estimated().unwrap_or(r.expected_profit),
+                realized_profit: r.profit.realized(),
                 liquidation_tx_id: r
                     .execution_receipt
                     .liquidation_result
@@ -246,10 +252,10 @@ impl<'a> PipelineStage<'a, Vec<LiquidationOutcome>, ()> for ExportStage {
                     .as_ref()
                     .map(|s| s.receive_asset.symbol.clone())
                     .or_else(|| {
-                        matches!(
+                        (r.profit.estimated().is_some() || matches!(
                             r.request.funding,
                             crate::liquidation::funding_policy::SelectedFunding::Supply { .. }
-                        )
+                        ))
                         .then(|| r.request.debt_asset.symbol())
                     }),
                 receive_amount: r

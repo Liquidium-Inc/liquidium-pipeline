@@ -200,6 +200,7 @@ pub(super) struct ProfitBySymbol {
     pub(super) count: usize,
     pub(super) realized: i128,
     pub(super) expected: i128,
+    pub(super) estimated: i128,
     pub(super) decimals: Option<u8>,
 }
 

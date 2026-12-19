@@ -38,7 +38,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
 
     /// Hands the finalizer a budget after all material slices have been debited.
     pub(super) async fn release(&self, entry: &mut HeldRow) -> Result<(), String> {
-        let budget = if entry.wrapper.receipt.request.swap_args.is_some() && !entry.holding.withdrawals.is_empty() {
+        let budget = if !entry.holding.withdrawals.is_empty() {
             entry.holding.net_withdrawals()
         } else {
             entry.holding.arrived.clone()
@@ -67,7 +67,9 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         entry.holding.released_at = Some(now);
         entry.holding.open = None;
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
-        if let Some(liquidation) = entry.wrapper.receipt.liquidation_result.as_mut() {
+        if entry.wrapper.receipt.request.swap_args.is_some()
+            && let Some(liquidation) = entry.wrapper.receipt.liquidation_result.as_mut()
+        {
             liquidation.amounts.collateral_received = budget.clone();
         }
         self.persist_holding(entry, ResultStatus::Enqueued, None, None).await?;

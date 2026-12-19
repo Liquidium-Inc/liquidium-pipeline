@@ -326,7 +326,7 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     let header = Row::new(vec![
         Cell::new("At"),
-        Cell::new("Realized (Δ)"),
+        Cell::new("Profit (Δ)"),
         Cell::new("Expected"),
         Cell::new("Status"),
     ])
@@ -334,7 +334,7 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     let max_rows = area.height.saturating_sub(1) as usize;
     let rows = app.recent_outcomes.iter().rev().take(max_rows.max(1)).map(|r| {
-        let delta = r.outcome.realized_profit - r.outcome.expected_profit;
+        let delta = r.outcome.profit_delta();
         let profit_style = match delta.cmp(&0) {
             std::cmp::Ordering::Greater => Style::default().fg(Color::Green),
             std::cmp::Ordering::Less => Style::default().fg(Color::Red),
@@ -343,7 +343,7 @@ fn draw_recent_outcomes_table(f: &mut Frame<'_>, area: Rect, app: &App) {
 
         let realized = format!(
             "{} ({})",
-            r.outcome.formatted_realized_profit(),
+            r.outcome.formatted_profit(),
             r.outcome.formatted_profit_delta()
         );
         let expected = r.outcome.formatted_expected_profit();
@@ -573,7 +573,7 @@ fn compact_liq_context(meta: Option<&ParsedExecutionMeta>) -> (String, String, S
                     .as_deref()
                     .and_then(|raw| raw.parse::<i128>().ok())
                 {
-                    let delta_or_value = expected.map(|exp| realized - exp).unwrap_or(realized);
+                    let delta_or_value = expected.map(|exp| realized.saturating_sub(exp)).unwrap_or(realized);
                     let style = compact_profit_style(delta_or_value);
                     let pnl = format!(
                         "{} {}",
@@ -583,6 +583,18 @@ fn compact_liq_context(meta: Option<&ParsedExecutionMeta>) -> (String, String, S
                     return (pair, pnl, style);
                 }
 
+                if let Some(estimate) = snapshot
+                    .estimated_profit_raw
+                    .as_deref()
+                    .and_then(|raw| raw.parse::<i128>().ok())
+                {
+                    let amount = format_i128_amount(estimate, Some(snapshot.debt_decimals));
+                    return (
+                        pair,
+                        format!("Est. {amount} {}", snapshot.debt_symbol),
+                        compact_profit_style(estimate),
+                    );
+                }
                 if let Some(expected) = expected {
                     let style = compact_profit_style(expected);
                     let pnl = format!(

@@ -757,6 +757,7 @@ mod tests {
             profit_snapshot: Some(WalProfitSnapshot {
                 expected_profit_raw: "1000".to_string(),
                 realized_profit_raw: Some("900".to_string()),
+                estimated_profit_raw: None,
                 debt_symbol: "ckBTC".to_string(),
                 debt_decimals: 8,
                 updated_at: 123,

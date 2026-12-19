@@ -377,8 +377,9 @@ fn log_execution_results(results: &[LiquidationOutcome]) {
             swap_status = %swap_status,
             status = %status,
             expected_profit = result.expected_profit,
-            realized_profit = result.realized_profit,
-            profit_delta = result.realized_profit - result.expected_profit,
+            realized_profit = result.profit.realized(),
+            estimated_profit = result.profit.estimated(),
+            profit_delta = result.profit_delta(),
             round_trip_secs = result.round_trip_secs.unwrap_or(-1),
             "Liquidation outcome"
         );
@@ -416,7 +417,7 @@ fn liquidation_finalized_event(outcome: &LiquidationOutcome) -> WatchdogEvent<'s
         swap_output: outcome.formatted_swap_output(),
         swapper: outcome.formatted_swapper(),
         expected_profit: outcome.formatted_expected_profit(),
-        realized_profit: outcome.formatted_realized_profit(),
+        profit: outcome.formatted_profit(),
         profit_delta: outcome.formatted_profit_delta(),
         round_trip_secs: outcome.formatted_round_trip_secs(),
         note: outcome.note(),
@@ -427,7 +428,7 @@ fn print_execution_results(results: Vec<LiquidationOutcome>) {
     let mut table = Table::new();
     table.set_format(*format::consts::FORMAT_NO_LINESEP_WITH_TITLE);
     table.set_titles(Row::new(vec![
-        Cell::new("Realized (Δ)"),
+        Cell::new("Profit (Δ)"),
         Cell::new("Expected"),
         Cell::new("Debt Repaid"),
         Cell::new("Collateral"),
@@ -446,11 +447,11 @@ fn print_execution_results(results: Vec<LiquidationOutcome>) {
             None => ("-".to_string(), "-".to_string()),
         };
 
-        let delta = result.realized_profit - result.expected_profit;
+        let delta = result.profit_delta();
         let delta_cell = {
             let text = format!(
                 "{} ({})",
-                result.formatted_realized_profit(),
+                result.formatted_profit(),
                 result.formatted_profit_delta()
             );
             match delta.cmp(&0) {
@@ -590,7 +591,7 @@ mod tests {
             finalizer_result: result,
             status,
             expected_profit: 0,
-            realized_profit: 0,
+            profit: crate::finalizers::liquidation_outcome::Profit::Realized(0),
             round_trip_secs: Some(60),
         }
     }

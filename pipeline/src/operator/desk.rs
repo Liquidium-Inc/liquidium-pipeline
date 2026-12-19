@@ -352,7 +352,7 @@ impl MultiVenueFinalizer {
                 )?;
                 if release.rest_is_absent {
                     if holding.arrived == 0u8
-                        && (wrapper.receipt.request.swap_args.is_none() || holding.net_withdrawals() == 0u8)
+                        && holding.net_withdrawals() == 0u8
                     {
                         return Err(format!("row {} has no withdrawal budget to swap", row.id));
                     }
@@ -369,7 +369,7 @@ impl MultiVenueFinalizer {
                 }
                 holding.open = match release.open {
                     Some(OpenWithdraw::Accepted { .. })
-                        if wrapper.receipt.request.swap_args.is_some() && !holding.withdrawals.is_empty() =>
+                        if !holding.withdrawals.is_empty() =>
                     {
                         None
                     }
