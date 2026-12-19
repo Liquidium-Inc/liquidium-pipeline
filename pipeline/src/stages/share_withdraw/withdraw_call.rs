@@ -44,6 +44,9 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 return Ok(());
             }
         }
+        if self.retain_supply(entry).await? {
+            return Ok(());
+        }
         let (step, position) = self.next_step(entry).await?;
         let amount = match step {
             WithdrawStep::Release => return self.release(entry).await,

@@ -2,6 +2,40 @@
 use super::*;
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
+    /// Releases the earmark after Lending credits same-asset collateral to the funding profile.
+    pub(super) async fn retain_supply(&self, entry: &mut HeldRow) -> Result<bool, String> {
+        use crate::liquidation::funding_policy::SelectedFunding;
+        let request = &entry.wrapper.receipt.request;
+        let SelectedFunding::Supply { profile } = request.funding else {
+            return Ok(false);
+        };
+        if request.swap_args.is_some() || entry.holding.withdrawn != 0u8 {
+            return Ok(false);
+        }
+        let holding = &mut entry.holding;
+        if profile != holding.profile
+            || request.liquidation.collateral_share_receiver != Some(profile)
+            || request.liquidation.collateral_pool_id != holding.pool
+            || request.collateral_asset.asset_id() != request.debt_asset.asset_id()
+        {
+            self.park(
+                entry,
+                "share credit",
+                "retained shares do not match the funding profile or asset".into(),
+            )
+            .await?;
+            return Ok(true);
+        }
+        if !holding.earmarked_shares.as_ref().is_some_and(|shares| *shares != 0u8) {
+            return Ok(true);
+        }
+        holding.retained = holding.remaining();
+        holding.released_at = Some(now_ts());
+        holding.last_note = Some("retained as supplied capital".into());
+        self.persist_holding(entry, ResultStatus::Enqueued, None, None).await?;
+        Ok(true)
+    }
+
     /// Hands the finalizer a budget after all material slices have been debited.
     pub(super) async fn release(&self, entry: &mut HeldRow) -> Result<(), String> {
         let budget = if entry.wrapper.receipt.request.swap_args.is_some() && !entry.holding.withdrawals.is_empty() {

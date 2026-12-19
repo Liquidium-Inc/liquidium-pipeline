@@ -69,6 +69,9 @@ pub struct ShareHolding {
     pub seized: Nat,
     /// The amount that accepted withdraws took out of the position.
     pub withdrawn: Nat,
+    /// Records the verified native value retained in the funding position.
+    #[serde(default)]
+    pub retained: Nat,
     /// The amount that arrived at the destination, after the ledger fees of the pool.
     pub arrived: Nat,
     #[serde(default)]
@@ -168,6 +171,7 @@ impl ShareHolding {
             pool,
             seized,
             withdrawn: Nat::from(0u8),
+            retained: Nat::default(),
             arrived: Nat::from(0u8),
             open: None,
             held_since: now,
@@ -186,7 +190,7 @@ impl ShareHolding {
 
     /// Returns the amount that the row still has in the position.
     pub fn remaining(&self) -> Nat {
-        let gone = self.withdrawn.clone() + self.written_off.clone();
+        let gone = self.withdrawn.clone() + self.written_off.clone() + self.retained.clone();
         nat_saturating_sub(&self.seized, &gone)
     }
 

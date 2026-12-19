@@ -386,6 +386,46 @@ async fn a_position_far_above_the_row_amount_is_not_withdrawn_as_a_whole() {
 }
 
 #[tokio::test]
+async fn same_asset_supply_keeps_verified_shares_and_frees_the_earmark_without_a_withdrawal() {
+    use crate::liquidation::{funding_policy::SelectedFunding, supply_reservations::SupplyPositionKey};
+    let mut row = held_record("7", SEIZED, 100, false);
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    let key = SupplyPositionKey {
+        profile: liquidator(),
+        pool: pool(),
+    };
+    meta.receipt.request.funding = SelectedFunding::Supply { profile: key.profile };
+    meta.receipt.request.liquidation.collateral_share_receiver = Some(key.profile);
+    meta.receipt.request.debt_asset = meta.receipt.request.collateral_asset.clone();
+    encode_meta(&mut row, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![row]).await;
+    fixture.tick(MockSharePositions::new()).await;
+    let (mut row, mut meta) = fixture.row("7").await;
+    assert_eq!(row.status, ResultStatus::HeldAsShares);
+    meta.share_holding.as_mut().unwrap().earmarked_shares = Some(30u8.into());
+    encode_meta(&mut row, &meta).unwrap();
+    fixture.wal.upsert_result(row).await.unwrap();
+    let free = || {
+        fixture
+            .wal
+            .withdrawal_capacity(&fixture.wal.position_checkpoint(key).unwrap(), &position(100, 100))
+            .unwrap()
+            .available_shares()
+            .clone()
+    };
+    assert_eq!(free(), 70u8);
+    fixture.tick(MockSharePositions::new()).await;
+    let (row, meta) = fixture.row("7").await;
+    assert_eq!(row.status, ResultStatus::Enqueued);
+    let holding = meta.share_holding.unwrap();
+    assert_eq!(holding.retained, SEIZED);
+    assert_eq!(holding.remaining(), 0u8);
+    assert_eq!(holding.withdrawn, 0u8);
+    assert!(holding.withdrawals.is_empty());
+    assert_eq!(free(), 100u8);
+}
+
+#[tokio::test]
 async fn a_row_without_a_swap_withdraws_to_the_main_account() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, false)]).await;
     let calls = Arc::new(AtomicUsize::new(0));
