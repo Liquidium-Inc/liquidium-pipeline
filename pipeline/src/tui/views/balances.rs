@@ -14,17 +14,6 @@ use crate::liquidation::supply_service::SupplyPhase;
 
 pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
-    if let Some(b) = &app.balances {
-        if let Some(details) = b.rows.get(app.balances_selected).and_then(|row| row.funding.as_ref()) {
-            lines.push(Line::from(details.clone()));
-        }
-        lines.push(Line::from(format!("Updated @ {}", b.at.format("%H:%M:%S"))));
-        lines.push(Line::from(
-            "Keys: ↑/↓ select · w transfer · d MEXC address · b refresh",
-        ));
-    } else {
-        lines.push(Line::from("No balances yet (press 'b' to refresh)"));
-    }
     if let Some(err) = &app.balances_error {
         lines.push(Line::from(Span::styled(
             format!("Balances error: {}", err),
@@ -39,15 +28,6 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         )));
     }
 
-    if app.supplies_loading {
-        lines.push(Line::from("Supplies: refreshing…"));
-    }
-    if let Some(snapshot) = &app.supplies {
-        lines.push(Line::from(format!(
-            "Supplies updated @ {}",
-            snapshot.at.format("%H:%M:%S")
-        )));
-    }
     if let Some(error) = &app.supplies_error {
         lines.push(Line::from(Span::styled(
             format!("Supplies error: {error}"),
@@ -55,7 +35,31 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         )));
     }
 
-    let header_limit = area.height.saturating_sub(10).max(lines.len() as u16 + 2);
+    if app.supplies_loading {
+        lines.push(Line::from("Supplies: refreshing…"));
+    }
+    if let Some(b) = &app.balances {
+        if let Some(details) = b.rows.get(app.balances_selected).and_then(|row| row.funding.as_ref()) {
+            lines.push(Line::from(details.clone()));
+        }
+        let mut updated = format!("Updated @ {}", b.at.format("%H:%M:%S"));
+        if let Some(snapshot) = &app.supplies {
+            updated.push_str(&format!(" · Supplies updated @ {}", snapshot.at.format("%H:%M:%S")));
+        }
+        lines.push(Line::from(updated));
+        lines.push(Line::from("Keys: ↑/↓ select · w transfer · d MEXC address · b refresh"));
+    } else {
+        lines.push(Line::from("No balances yet (press 'b' to refresh)"));
+    }
+
+    // Reserves six form rows, a wrapped ID, borders and the address panel.
+    const FORM_HEIGHT: u16 = 10;
+    const ADDRESS_HEIGHT: u16 = 5;
+    let header_limit = if app.balances.is_some() {
+        area.height.saturating_sub(FORM_HEIGHT + ADDRESS_HEIGHT).max(3)
+    } else {
+        area.height
+    };
     let header = Paragraph::new(lines)
         .block(super::panel_block("Balances"))
         .wrap(Wrap { trim: false });
@@ -73,7 +77,7 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     let address_lines = balance_address_lines(app);
     // Keeps every panel in the same place when opening or closing a transfer.
-    let address_height = layout[1].height.saturating_sub(10).clamp(5, 18);
+    let address_height = layout[1].height.saturating_sub(FORM_HEIGHT).clamp(ADDRESS_HEIGHT, 18);
     let content = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(address_height)])

@@ -107,6 +107,46 @@ fn main_claim_uses_the_assets_decimal_precision() {
 }
 
 #[test]
+fn large_main_claims_stay_visible_in_native_units() {
+    use crate::accounting::wallet::{Debit, DebitId};
+
+    for (decimals, amount) in [(8, Nat::from(u128::MAX) + 1u8), (39, Nat::from(1u8))] {
+        let token = ChainToken::Icp {
+            ledger: Principal::anonymous(),
+            symbol: "TOKEN".into(),
+            decimals,
+            fee: Nat::from(1u8),
+        };
+        let expected = format!(" · Main claimed TOKEN: {} native units by liq-7", amount.0);
+        let debit = Debit {
+            id: DebitId::Intent("liq-7".into()),
+            amount,
+        };
+        assert_eq!(crate::tui::format::main_claim(&token, debit), expected);
+    }
+}
+
+#[test]
+fn short_terminal_shows_refresh_errors_above_stale_claims() {
+    let mut app = address_app();
+    app.tab = Tab::Balances;
+    app.balances.as_mut().unwrap().rows[0].funding = Some("Main claimed ICP: 1.00000000 ".repeat(9));
+    app.apply_supplies(Err(SupplySnapshotError::Timeout));
+    app.supply_history_error = Some("unreachable".into());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| crate::tui::views::draw_ui(frame, &app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("Supply history error: unreachable"));
+    assert!(text.contains("Supplies error:"));
+}
+
+#[test]
 fn wrapped_main_claim_keeps_the_supply_status_visible() {
     let mut app = address_app();
     app.balances.as_mut().unwrap().rows[0].funding = Some(format!(
@@ -381,6 +421,9 @@ fn short_terminal_keeps_the_complete_operation_id_above_the_review_reason() {
 
     for (width, height) in [(100, 35), (80, 24)] {
         let mut app = address_app();
+        app.tab = Tab::Balances;
+        app.balances.as_mut().unwrap().rows[0].funding =
+            Some(format!(" · Main claimed ckBTC: 100.00000000 by {}", uuid::Uuid::nil()).repeat(2));
         crate::tui::withdraw::open_withdraw_panel(&mut app);
         let pool = app.supplies.as_ref().unwrap().positions[0].pool.principal;
         app.withdraw.source = WithdrawSource::Supplied(pool);
@@ -405,7 +448,7 @@ fn short_terminal_keeps_the_complete_operation_id_above_the_review_reason() {
         app.apply_supply_reply(&request.id, Ok(operation));
 
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw_balances(frame, frame.size(), &app)).unwrap();
+        terminal.draw(|frame| crate::tui::views::draw_ui(frame, &app)).unwrap();
         let text = terminal
             .backend()
             .buffer()
