@@ -85,6 +85,37 @@ fn refill_transfer(index: u64, subaccount: u8, amount: u8, created_at: u64) -> A
 }
 
 #[tokio::test]
+async fn a_trader_deposit_invalidates_a_swap_read_even_if_it_settles_before_the_reply() {
+    use crate::accounting::trader::funds;
+    for settle in [false, true] {
+        let (_file, db) = journal();
+        let db = std::sync::Arc::new(db);
+        let mut op = refill(LedgerTransferAttempt::First);
+        op.request.action = SupplyAction::Deposit {
+            source: SupplyWallet::Trader,
+        };
+        save_new(&db, op.request.clone());
+        let ledger = Principal::from_slice(&[11]);
+        let mut agent = MockPipelineAgent::new();
+        agent
+            .expect_call_update::<Nat>()
+            .once()
+            .return_once(|_, _, _| Ok(110u8.into()));
+        op.wallet_funds = Some(funds(db.as_ref(), &agent, pool(), ledger).await.unwrap());
+        let writer = db.clone();
+        agent.expect_call_update::<Nat>().once().return_once(move |_, _, _| {
+            writer.save_supply_operation(&op).unwrap();
+            if settle {
+                op.phase = crediting();
+                writer.save_supply_operation(&op).unwrap();
+            }
+            Ok(110u8.into())
+        });
+        assert!(funds(db.as_ref(), &agent, pool(), ledger).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn ineligible_replay_finds_only_the_saved_transfer_after_ingress_expires() {
     for with_id in [false, true] {
         let mut op = refill(LedgerTransferAttempt::Replay);

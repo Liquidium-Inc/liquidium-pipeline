@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use crate::{
-    finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult, RECOVERY_SWAPPER, UnswappedCollateral},
+    finalizers::finalizer::{
+        Finalizer, FinalizerError, FinalizerResult, RECOVERY_SWAPPER, RouteCommit, UnswappedCollateral,
+    },
     finalizers::multi_venue::{
         IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerConfig, IcpswapFirstPlannerError,
         MultiVenueAdapter, VenueLegProgress,
@@ -166,6 +168,7 @@ impl MultiVenueFinalizer {
         &self,
         wal: &dyn WalStore,
         receipt: &ExecutionReceipt,
+        routes: &dyn RouteCommit,
     ) -> Result<LoadedFinalization, FinalizerError> {
         let liquidation_id = liq_id_from_receipt(receipt)?;
         let mut row = wal_load(wal, &liquidation_id)
@@ -198,7 +201,16 @@ impl MultiVenueFinalizer {
             || wrapper
                 .finalizer_decision
                 .as_ref()
-                .is_some_and(|decision| matches!(decision.chosen.as_str(), "dex" | "cex" | "multi_venue"))
+                .is_some_and(|decision| matches!(decision.chosen.as_str(), "dex" | "cex"))
+        {
+            return Err(FinalizerError::Permanent(format!(
+                "legacy execution state is not supported for liquidation {liquidation_id}"
+            )));
+        }
+        if wrapper
+            .finalizer_decision
+            .as_ref()
+            .is_some_and(|decision| decision.chosen == "multi_venue")
         {
             return Err(format!(
                 "refusing to upgrade committed legacy execution for liquidation {liquidation_id} to meta_v2"
@@ -225,7 +237,9 @@ impl MultiVenueFinalizer {
             FinalizerMetaPayload::MultiVenueSwap(state) => decision_snapshot(state),
             FinalizerMetaPayload::RecoverySweep(state) => recovery_decision_snapshot(state),
         });
-        self.persist_state(wal, &mut row, &mut wrapper, payload.clone())
+        Self::prepare_state(&mut wrapper, payload.clone())?;
+        routes
+            .commit(&mut row, &wrapper)
             .await
             .map_err(|error| match (&payload, error) {
                 (FinalizerMetaPayload::RecoverySweep(_), FinalizerError::Retryable(reason)) => {
@@ -378,11 +392,20 @@ impl MultiVenueFinalizer {
         wrapper: &mut LiqMetaWrapper,
         state: impl Into<FinalizerMetaPayload>,
     ) -> Result<(), FinalizerError> {
+        Self::prepare_state(wrapper, state)?;
+        Ok(self.persist_wrapper(wal, row, wrapper).await?)
+    }
+
+    fn prepare_state(
+        wrapper: &mut LiqMetaWrapper,
+        state: impl Into<FinalizerMetaPayload>,
+    ) -> Result<(), FinalizerError> {
         set_meta_v2(wrapper, state)?;
+        wrapper.shortfall_since = None;
         wrapper.no_route_since = None;
         wrapper.recovery_preparation_failures = 0;
         wrapper.last_retry_reason = None;
-        Ok(self.persist_wrapper(wal, row, wrapper).await?)
+        Ok(())
     }
 
     /// The adapter registered for a venue id.
@@ -500,7 +523,11 @@ impl MultiVenueFinalizer {
 
     /// Advances each runnable leg once in committed vector order and journals
     /// every transition before another venue is touched.
-    async fn advance_legs(&self, context: &mut MultiVenueFinalizationContext<'_>) -> Result<(), FinalizerError> {
+    async fn advance_legs(
+        &self,
+        context: &mut MultiVenueFinalizationContext<'_>,
+        routes: &dyn RouteCommit,
+    ) -> Result<(), FinalizerError> {
         let wal = context.wal;
         let row = &mut context.row;
         let wrapper = &mut context.wrapper;
@@ -519,7 +546,7 @@ impl MultiVenueFinalizer {
                     current.venue_id
                 ))
             })?;
-            let checkpoint = ParentLegCheckpoint::new(wal, index, row, wrapper, state);
+            let checkpoint = ParentLegCheckpoint::new(wal, routes, index, row, wrapper, state);
             let execution_result = adapter.advance(&current, &checkpoint).await;
             // Venue-local checkpoints may have committed several transitions
             // before the adapter returns, including when its final call fails.
@@ -670,21 +697,29 @@ impl MultiVenueFinalizer {
 }
 
 impl MultiVenueFinalizer {
-    async fn finalize_multi_venue(
+}
+
+#[async_trait]
+impl Finalizer for MultiVenueFinalizer {
+    async fn finalize_with(
         &self,
         wal: &dyn WalStore,
         receipt: ExecutionReceipt,
+        routes: &dyn RouteCommit,
     ) -> Result<FinalizerResult, FinalizerError> {
+        if receipt.request.swap_args.is_none() {
+            return Err(FinalizerError::Permanent("receipt has no swap request".to_string()));
+        }
         let LoadedFinalization {
             row,
             wrapper,
             payload,
             freshly_planned,
-        } = self.load_or_commit_plan(wal, &receipt).await?;
+        } = self.load_or_commit_plan(wal, &receipt, routes).await?;
         match payload {
             FinalizerMetaPayload::MultiVenueSwap(state) => {
                 let mut context = MultiVenueFinalizationContext::new(wal, row, wrapper, state);
-                if let Err(error) = self.advance_legs(&mut context).await {
+                if let Err(error) = self.advance_legs(&mut context, routes).await {
                     return Err(tag_custody_error(&context.state, error));
                 }
                 self.result_for_state(&context.state)
@@ -878,57 +913,6 @@ fn unresumable_meta(error: impl std::fmt::Display) -> FinalizerError {
     FinalizerError::Unresumable(format!(
         "committed finalizer state cannot be read by this build: {error}"
     ))
-}
-
-#[async_trait]
-impl Finalizer for MultiVenueFinalizer {
-    async fn finalize(
-        &self,
-        wal: &dyn WalStore,
-        receipt: ExecutionReceipt,
-    ) -> Result<FinalizerResult, FinalizerError> {
-        self.finalize_inner(wal, receipt).await
-    }
-}
-
-impl MultiVenueFinalizer {
-    async fn finalize_inner(
-        &self,
-        wal: &dyn WalStore,
-        receipt: ExecutionReceipt,
-    ) -> Result<FinalizerResult, FinalizerError> {
-        if receipt.request.swap_args.is_none() {
-            return Err(FinalizerError::Permanent("receipt has no swap request".to_string()));
-        }
-
-        let liquidation_id = liq_id_from_receipt(&receipt)?;
-        let row = wal_load(wal, &liquidation_id)
-            .await?
-            .ok_or_else(|| format!("missing WAL row for liquidation {liquidation_id}"))?;
-        let wrapper = decode_receipt_wrapper(&row)
-            .map_err(unresumable_meta)?
-            .ok_or_else(|| format!("missing receipt wrapper for liquidation {liquidation_id}"))?;
-
-        // Routing precedence is deliberately based only on durable state. A
-        // row is never upgraded or sent through a different venue after any
-        // execution path has been committed.
-        if wrapper.meta_v2.is_some() {
-            return self.finalize_multi_venue(wal, receipt).await;
-        }
-        if wrapper.venue_execution.is_some()
-            || !wrapper.meta.is_empty()
-            || wrapper
-                .finalizer_decision
-                .as_ref()
-                .is_some_and(|decision| matches!(decision.chosen.as_str(), "dex" | "cex"))
-        {
-            return Err(FinalizerError::Permanent(format!(
-                "legacy execution state is not supported for liquidation {liquidation_id}"
-            )));
-        }
-
-        self.finalize_multi_venue(wal, receipt).await
-    }
 }
 
 /// Marks a retryable failure raised while a leg has already begun executing.

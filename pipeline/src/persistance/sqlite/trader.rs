@@ -5,11 +5,14 @@ use crate::{
         trader::{Shortfall, TraderJournal, committed, debit},
         wallet::{Debit, DebitId, Wallet, WalletFunds},
     },
-    persistance::{LiqResultRecord, ResultStatus, main_transfers, now_secs},
+    persistance::{
+        FinalizerMetaPayload, LiqMetaWrapper, LiqResultRecord, RecoverySweepStatus, ResultStatus, main_transfers,
+        now_secs,
+    },
     wal::decode_receipt_wrapper,
 };
 use anyhow::{Result, ensure};
-use candid::{Nat, Principal};
+use candid::Principal;
 use diesel::prelude::*;
 
 /// Invalidates a read across terminal writes because a route can also spend an intermediate token.
@@ -18,18 +21,13 @@ pub(in crate::persistance) fn claims(conn: &mut SqliteConnection, ledger: Princi
         .filter(tbl::status.eq_any([ResultStatus::Succeeded as i32, ResultStatus::FailedPermanent as i32]))
         .count()
         .get_result(conn)?;
-    // Skips queued share budgets until admission creates their first debit.
+    // Counts only committed routes and preserves scope checks for unreadable history.
     let rows = tbl::table
-        .filter(
-            diesel::dsl::sql::<diesel::sql_types::Bool>("(status = ")
-                .bind::<diesel::sql_types::Integer, _>(ResultStatus::InFlight as i32)
-                .sql(
-                    " OR CASE WHEN json_valid(meta_json) THEN
-            json_extract(meta_json, '$.share_holding') IS NULL OR json_extract(meta_json, '$.meta_v2') IS NOT NULL
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "CASE WHEN json_valid(meta_json) THEN json_extract(meta_json, '$.meta_v2') IS NOT NULL
             OR json_extract(meta_json, '$.venue_execution') IS NOT NULL OR json_array_length(meta_json, '$.meta') > 0
-            ELSE TRUE END)",
-                ),
-        )
+            ELSE TRUE END",
+        ))
         .filter(
             tbl::status.eq_any(
                 [
@@ -68,7 +66,7 @@ pub(in crate::persistance) fn claims(conn: &mut SqliteConnection, ledger: Princi
             );
             continue;
         };
-        if let Some(amount) = debit(&meta, row.status, ledger) {
+        if let Some(amount) = debit(&meta, ledger) {
             debits.push(Debit {
                 id: DebitId::Swap(row.id),
                 amount,
@@ -88,13 +86,9 @@ impl TraderJournal for SqliteWalStore {
             !committed(&meta) && matches!(row.status, ResultStatus::Enqueued | ResultStatus::FailedRetryable),
             "swap is no longer waiting"
         );
-        let holding = meta
-            .share_holding
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("missing swap holding"))?;
         let (status, error, updated) = match state {
             Shortfall::Waiting(at) => {
-                holding.shortfall_since = Some(at);
+                meta.shortfall_since = Some(at);
                 (row.status, row.last_error.clone(), row.updated_at)
             }
             Shortfall::Park(details) => (ResultStatus::OperatorRequired, Some(details), now_secs()),
@@ -116,36 +110,63 @@ impl TraderJournal for SqliteWalStore {
         Ok(())
     }
 
-    fn start_swap(
+    fn commit_swap(
         &self,
-        row: &LiqResultRecord,
+        row: &mut LiqResultRecord,
+        plan: &LiqMetaWrapper,
         trader: Principal,
-        ledger: Principal,
-        budget: &Nat,
         funds: &WalletFunds,
     ) -> Result<()> {
         self.ensure_writable()?;
-        let mut meta = decode_receipt_wrapper(row)
+        let meta = decode_receipt_wrapper(row)
             .map_err(anyhow::Error::msg)?
             .ok_or_else(|| anyhow::anyhow!("missing swap receipt"))?;
+        let ledger = crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset)
+            .map_err(anyhow::Error::msg)?;
+        let result = meta
+            .receipt
+            .liquidation_result
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing liquidation"))?;
+        let budget = &result.amounts.collateral_received;
+        let token = &meta.receipt.request.collateral_asset;
+        let matches_budget = match plan.meta_v2.as_ref().map(|saved| &saved.payload) {
+            Some(FinalizerMetaPayload::MultiVenueSwap(swap)) => {
+                &swap.plan.total_pay.token == token && &swap.plan.total_pay.value == budget
+            }
+            Some(FinalizerMetaPayload::RecoverySweep(sweep)) => {
+                let amount = crate::utils::nat_saturating_sub(budget, &token.fee());
+                sweep.liquidation_id == row.id
+                    && &sweep.amount.token == token
+                    && sweep.amount.value == amount
+                    && if amount == 0u8 {
+                        sweep.status == RecoverySweepStatus::Completed
+                    } else {
+                        sweep.status == RecoverySweepStatus::ReadyToSubmit
+                    }
+            }
+            None => false,
+        };
         ensure!(
             matches!(row.status, ResultStatus::Enqueued | ResultStatus::FailedRetryable)
-                && crate::wal::liq_id_from_receipt(&meta.receipt).map_err(anyhow::Error::msg)? == row.id
+                && result.id.to_string() == row.id
+                && meta.receipt.request.swap_args.is_some()
                 && !committed(&meta)
+                && matches_budget
+                && serde_json::to_vec(&meta.receipt)? == serde_json::to_vec(&plan.receipt)?
                 && meta
                     .share_holding
                     .as_ref()
-                    .is_some_and(|holding| holding.withdrawals.iter().all(|slice| {
+                    .is_none_or(|holding| holding.withdrawals.iter().all(|slice| {
                         slice.destination == trader && slice.ledger == ledger && slice.pool == holding.pool
                     }))
                 && *budget != 0u8
-                && debit(&meta, ResultStatus::InFlight, ledger).as_ref() == Some(budget),
+                && debit(plan, ledger).is_some_and(|amount| amount <= *budget),
             "swap budget differs from receipt"
         );
-        if let Some(holding) = meta.share_holding.as_mut() {
-            holding.shortfall_since = None;
-        }
-        self.get_conn()?.immediate_transaction(|conn| {
+        let encoded = serde_json::to_string(plan)?;
+        let now = now_secs();
+        self.get_conn()?.immediate_transaction(|conn| -> Result<()> {
             let wallet = Wallet::Trader(trader);
             let current = main_transfers::obligations(conn, wallet, ledger)?;
             funds.check(wallet, ledger, &current, budget)?;
@@ -158,12 +179,18 @@ impl TraderJournal for SqliteWalStore {
             )
             .set((
                 tbl::status.eq(ResultStatus::InFlight as i32),
-                tbl::meta_json.eq(serde_json::to_string(&meta)?),
-                tbl::updated_at.eq(now_secs()),
+                tbl::meta_json.eq(&encoded),
+                tbl::error_count.eq(0),
+                tbl::updated_at.eq(now),
             ))
             .execute(conn)?;
             ensure!(changed == 1, "swap changed during admission");
             Ok(())
-        })
+        })?;
+        row.meta_json = encoded;
+        row.updated_at = now;
+        row.error_count = 0;
+        row.status = ResultStatus::InFlight;
+        Ok(())
     }
 }

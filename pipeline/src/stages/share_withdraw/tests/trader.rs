@@ -5,7 +5,7 @@ use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 
 use crate::{
     finalizers::{
-        finalizer::{Finalizer, FinalizerError, FinalizerResult},
+        finalizer::{Finalizer, FinalizerError, FinalizerResult, RouteCommit},
         profit_calculator::SimpleProfitCalculator,
     },
     stage::PipelineStage,
@@ -19,6 +19,44 @@ fn queued(id: &str, budget: u64) -> LiqResultRecord {
     encode_meta(&mut row, &meta).unwrap();
     row.status = ResultStatus::Enqueued;
     row
+}
+
+fn direct(id: &str, budget: u64) -> LiqResultRecord {
+    let mut row = queued(id, budget);
+    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+    meta.share_holding = None;
+    meta.receipt.request.liquidation.collateral_share_receiver = None;
+    meta.receipt
+        .liquidation_result
+        .as_mut()
+        .unwrap()
+        .collateral_share_receiver = None;
+    encode_meta(&mut row, &meta).unwrap();
+    row
+}
+
+fn commit(
+    wal: &SqliteWalStore,
+    row: &LiqResultRecord,
+    amount: u64,
+    funds: &crate::accounting::wallet::WalletFunds,
+) -> anyhow::Result<()> {
+    use crate::persistance::{FINALIZER_META_V2_VERSION, FinalizerMetaV2, RecoverySweepState, RecoverySweepStatus};
+    let mut plan = decode_receipt_wrapper(row).unwrap().unwrap();
+    plan.meta_v2 = Some(FinalizerMetaV2 {
+        version: FINALIZER_META_V2_VERSION,
+        payload: RecoverySweepState {
+            liquidation_id: row.id.clone(),
+            reason: "below minimum".into(),
+            amount: ChainTokenAmount::from_raw(token("ckBTC", 10), (amount - 10).into()),
+            destination: liquidium_pipeline_core::account::model::ChainAccount::IcpLedger("recovery".into()),
+            status: RecoverySweepStatus::ReadyToSubmit,
+            txid: None,
+            last_error: None,
+        }
+        .into(),
+    });
+    wal.commit_swap(&mut row.clone(), &plan, trader(), funds)
 }
 
 fn balance(value: u64) -> MockPipelineAgent {
@@ -39,7 +77,12 @@ struct SwapLog(Mutex<Vec<u128>>);
 
 #[async_trait::async_trait]
 impl Finalizer for SwapLog {
-    async fn finalize(&self, _: &dyn WalStore, receipt: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+    async fn finalize_with(
+        &self,
+        _: &dyn WalStore,
+        receipt: ExecutionReceipt,
+        _: &dyn RouteCommit,
+    ) -> Result<FinalizerResult, FinalizerError> {
         self.0.lock().unwrap().push(receipt.liquidation_result.unwrap().id);
         Ok(FinalizerResult::finished_without_swap(None, None))
     }
@@ -86,28 +129,30 @@ impl Watchdog for ShortfallAlerts {
 #[tokio::test]
 async fn competing_swaps_recheck_the_claim_even_after_restart_and_settlement() {
     let first = queued("7", 20);
-    let next = queued("8", 10);
+    let next = direct("8", 15);
     let fixture = Fixture::with_rows(vec![first.clone(), next.clone()]).await;
     let wal = fixture.wal.as_ref();
     let ledger = ledger_of(&token("ckBTC", 10)).unwrap();
     let before = funds(wal, &balance(20), trader(), ledger).await.unwrap();
     assert_eq!(before.available(), 20u8);
-    wal.start_swap(&first, trader(), ledger, &20u8.into(), &before).unwrap();
+    commit(wal, &first, 20, &before).unwrap();
     let restarted = SqliteWalStore::new(fixture._file.path().to_str().unwrap()).unwrap();
     let available = funds(&restarted, &balance(20), trader(), ledger).await.unwrap();
     assert_eq!(available.available(), 0u8);
+    assert!(available.covers_hop("7", &20u8.into()));
+    assert!(!available.covers_hop("8", &20u8.into()));
+    let depleted = funds(&restarted, &balance(19), trader(), ledger).await.unwrap();
+    assert!(!depleted.covers_hop("7", &20u8.into()));
     assert!(
-        restarted
-            .start_swap(&next, trader(), ledger, &10u8.into(), &before)
+        commit(&restarted, &next, 15, &before)
             .is_err()
     );
-    let top_up = funds(&restarted, &balance(30), trader(), ledger).await.unwrap();
-    assert_eq!(top_up.available(), 10u8);
+    let top_up = funds(&restarted, &balance(35), trader(), ledger).await.unwrap();
+    assert_eq!(top_up.available(), 15u8);
     wal.update_status("7", ResultStatus::Succeeded, true).await.unwrap();
-    assert!(wal.start_swap(&next, trader(), ledger, &10u8.into(), &before).is_err());
-    let fresh = funds(&restarted, &balance(10), trader(), ledger).await.unwrap();
-    restarted
-        .start_swap(&next, trader(), ledger, &10u8.into(), &fresh)
+    assert!(commit(wal, &next, 15, &before).is_err());
+    let fresh = funds(&restarted, &balance(15), trader(), ledger).await.unwrap();
+    commit(&restarted, &next, 15, &fresh)
         .unwrap();
 }
 
@@ -118,26 +163,26 @@ async fn admission_checks_the_exact_budget_ledger_and_saved_receipt() {
     let wal = fixture.wal.as_ref();
     let ledger = ledger_of(&token("ckBTC", 10)).unwrap();
     let before = funds(wal, &balance(50), trader(), ledger).await.unwrap();
-    assert!(wal.start_swap(&row, trader(), ledger, &10u8.into(), &before).is_err());
+    assert!(commit(wal, &row, 30, &before).is_err());
     let other = funds(wal, &balance(50), trader(), pool()).await.unwrap();
-    assert!(wal.start_swap(&row, trader(), pool(), &20u8.into(), &other).is_err());
+    assert!(commit(wal, &row, 20, &other).is_err());
     let mut mismatched = queued("8", 20);
     mismatched.id = "7".into();
     wal.upsert_result(mismatched.clone()).await.unwrap();
     assert!(
-        wal.start_swap(&mismatched, trader(), ledger, &20u8.into(), &before)
+        commit(wal, &mismatched, 20, &before)
             .is_err()
     );
     wal.upsert_result(queued("7", 30)).await.unwrap();
-    assert!(wal.start_swap(&row, trader(), ledger, &20u8.into(), &before).is_err());
+    assert!(commit(wal, &row, 20, &before).is_err());
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
 }
 
 #[tokio::test]
 async fn largest_fitting_swap_wins_with_oldest_first_on_ties() {
-    let mut recent = queued("3", 20);
+    let mut recent = direct("3", 20);
     recent.created_at = 9;
-    let fixture = Fixture::with_rows(vec![queued("1", 30), queued("2", 10), recent, queued("4", 20)]).await;
+    let fixture = Fixture::with_rows(vec![direct("1", 30), queued("2", 10), recent, queued("4", 20)]).await;
     let stage = stage(&fixture, vec![20, 20, 0]);
     stage.process(&()).await.unwrap();
     assert_eq!(*stage.finalizer.0.lock().unwrap(), vec![4]);
@@ -160,22 +205,33 @@ async fn rotating_pages_find_a_funded_swap_behind_a_large_backlog() {
 }
 
 #[tokio::test]
-async fn a_direct_payment_is_reserved_before_the_settlement_worker_observes_it() {
-    let mut row = queued("7", 20);
-    row.status = ResultStatus::WaitingCollateral;
-    let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
-    meta.share_holding = None;
-    meta.receipt.request.liquidation.collateral_share_receiver = None;
-    let result = meta.receipt.liquidation_result.as_mut().unwrap();
-    result.collateral_share_receiver = None;
-    result.collateral_tx.status = TransferStatus::Pending;
-    encode_meta(&mut row, &meta).unwrap();
-    let fixture = Fixture::with_rows(vec![row, queued("8", 10)]).await;
-    let stage = stage(&fixture, vec![20, 30]);
-    stage.process(&()).await.unwrap();
-    assert!(stage.finalizer.0.lock().unwrap().is_empty());
-    stage.process(&()).await.unwrap();
-    assert_eq!(*stage.finalizer.0.lock().unwrap(), vec![8]);
+async fn uncommitted_payments_never_claim_trader_funds() {
+    let mut rows = vec![];
+    for (index, status) in [
+        ResultStatus::WaitingCollateral,
+        ResultStatus::WaitingProfit,
+        ResultStatus::OperatorRequired,
+        ResultStatus::Enqueued,
+        ResultStatus::FailedRetryable,
+        ResultStatus::InFlight,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = direct(&index.to_string(), 30);
+        row.status = status;
+        rows.push(row);
+    }
+    rows.push(queued("8", 10));
+    let fixture = Fixture::with_rows(rows).await;
+    let ledger = ledger_of(&token("ckBTC", 10)).unwrap();
+    let available = funds(fixture.wal.as_ref(), &balance(10), trader(), ledger)
+        .await
+        .unwrap();
+    assert_eq!(available.available(), 10u8);
+    let worker = stage(&fixture, vec![10, 10]);
+    worker.process(&()).await.unwrap();
+    assert_eq!(*worker.finalizer.0.lock().unwrap(), vec![8]);
 }
 
 #[tokio::test]
@@ -188,9 +244,8 @@ async fn a_shortfall_survives_restart_and_parks_only_the_unfunded_swap() {
     fixture.tick(positions).await;
     stage(&fixture, vec![0]).process(&()).await.unwrap();
     let (mut row, mut meta) = fixture.row("7").await;
-    let holding = meta.share_holding.as_mut().unwrap();
-    assert!(holding.shortfall_since.is_some());
-    holding.shortfall_since = Some(now_ts() - 1801);
+    assert!(meta.shortfall_since.is_some());
+    meta.shortfall_since = Some(now_ts() - 1801);
     encode_meta(&mut row, &meta).unwrap();
     fixture.wal.upsert_result(row).await.unwrap();
     fixture.wal.upsert_result(queued("8", 10)).await.unwrap();
@@ -212,12 +267,12 @@ async fn a_shortfall_survives_restart_and_parks_only_the_unfunded_swap() {
 async fn an_expired_swap_rechecks_a_cached_shortfall_before_parking() {
     let mut small = queued("8", 10);
     let mut meta = decode_receipt_wrapper(&small).unwrap().unwrap();
-    meta.share_holding.as_mut().unwrap().shortfall_since = Some(now_ts() - 1801);
+    meta.shortfall_since = Some(now_ts() - 1801);
     encode_meta(&mut small, &meta).unwrap();
     let fixture = Fixture::with_rows(vec![queued("7", 20), small]).await;
     let worker = stage(&fixture, vec![0, 10]);
     worker.process(&()).await.unwrap();
     assert_eq!(*worker.finalizer.0.lock().unwrap(), vec![8]);
     assert_eq!(fixture.row("7").await.0.updated_at, 1);
-    assert_eq!(fixture.holding("8").await.shortfall_since, None);
+    assert_eq!(fixture.row("8").await.0.status, ResultStatus::Succeeded);
 }

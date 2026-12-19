@@ -5,7 +5,7 @@ use tracing::{debug, info};
 use super::multi_venue_finalizer::{apply_progress, derive_outcome, set_meta_v2};
 use crate::{
     finalizers::{
-        finalizer::FinalizerError,
+        finalizer::{FinalizerError, RouteCommit},
         multi_venue::{VenueLegCheckpoint, VenueLegProgress},
     },
     persistance::{LiqMetaWrapper, LiqResultRecord, MultiVenueExecutionState, WalStore},
@@ -40,6 +40,7 @@ pub(super) struct ParentLegCheckpointState {
 /// and keeping them invocation-scoped makes shared adapters concurrency-safe.
 pub(super) struct ParentLegCheckpoint<'a> {
     wal: &'a dyn WalStore,
+    routes: &'a dyn RouteCommit,
     leg_index: usize,
     inner: Mutex<ParentLegCheckpointState>,
 }
@@ -47,6 +48,7 @@ pub(super) struct ParentLegCheckpoint<'a> {
 impl<'a> ParentLegCheckpoint<'a> {
     pub(super) fn new(
         wal: &'a dyn WalStore,
+        routes: &'a dyn RouteCommit,
         leg_index: usize,
         row: &LiqResultRecord,
         wrapper: &LiqMetaWrapper,
@@ -54,6 +56,7 @@ impl<'a> ParentLegCheckpoint<'a> {
     ) -> Self {
         Self {
             wal,
+            routes,
             leg_index,
             inner: Mutex::new(ParentLegCheckpointState {
                 row: row.clone(),
@@ -74,6 +77,11 @@ impl<'a> ParentLegCheckpoint<'a> {
 
 #[async_trait]
 impl VenueLegCheckpoint for ParentLegCheckpoint<'_> {
+    async fn check_hop(&self, ledger: candid::Principal, amount: &candid::Nat) -> Result<(), String> {
+        let id = self.inner.lock().await.row.id.clone();
+        self.routes.check_hop(&id, ledger, amount).await
+    }
+
     async fn checkpoint(&self, progress: VenueLegProgress) -> Result<(), String> {
         let mut inner = self.inner.lock().await;
         let previous = inner.execution.legs[self.leg_index].clone();

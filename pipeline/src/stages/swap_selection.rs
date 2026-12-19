@@ -1,4 +1,4 @@
-//! Orders fresh share swaps and admits one debit at a time against the Trader ledger.
+//! Orders swaps by available Trader funds and commits each route after quoting.
 use crate::{
     accounting::trader::{self, Shortfall, TraderJournal},
     liquidation::share_position_adapter::ledger_of,
@@ -17,7 +17,7 @@ use std::{
 const PAGE: usize = 100;
 
 pub(super) enum Admission {
-    Started,
+    Affordable,
     Waiting,
     Parked(String),
 }
@@ -44,7 +44,7 @@ impl Selection {
     }
 
     pub(crate) fn needs_budget(meta: &LiqMetaWrapper) -> bool {
-        meta.share_holding.is_some() && meta.receipt.request.swap_args.is_some() && !trader::committed(meta)
+        meta.receipt.request.swap_args.is_some() && !trader::committed(meta)
     }
 
     /// Rotates an extra page for each status so an unfunded backlog cannot hide smaller requests.
@@ -97,11 +97,11 @@ impl Selection {
         &self,
         row: &LiqResultRecord,
         receipt: &ExecutionReceipt,
-        holding: &crate::persistance::ShareHolding,
+        meta: &LiqMetaWrapper,
         missing: Nat,
         now: i64,
     ) -> Result<Admission, String> {
-        match holding.shortfall_since {
+        match meta.shortfall_since {
             None => self
                 .journal
                 .shortfall(row, Shortfall::Waiting(now))
@@ -111,19 +111,27 @@ impl Selection {
                     receipt.request.collateral_asset.clone(),
                     missing,
                 );
-                let ids = holding
-                    .withdrawals
-                    .iter()
-                    .map(|slice| slice.outflow_id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let evidence = if let Some(holding) = &meta.share_holding {
+                    let ids = holding
+                        .withdrawals
+                        .iter()
+                        .map(|slice| slice.outflow_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Pool {} outflows [{ids}]", holding.pool)
+                } else {
+                    let tx = receipt
+                        .liquidation_result
+                        .as_ref()
+                        .and_then(|result| result.collateral_tx.tx_id.as_deref())
+                        .unwrap_or("unknown");
+                    format!("Pool {} transfer {tx}", receipt.request.liquidation.collateral_pool_id)
+                };
                 let details = format!(
-                    "Liquidation {} still needs {} in Trader {} after 30 minutes. Pool {} outflows [{}]. Check delivery before releasing this swap.",
+                    "Liquidation {} still needs {} in Trader {} after 30 minutes. {evidence}. Check delivery before releasing this swap.",
                     row.id,
                     amount.formatted(),
-                    self.trader,
-                    holding.pool,
-                    ids
+                    self.trader
                 );
                 self.journal
                     .shortfall(row, Shortfall::Park(details.clone()))
@@ -135,12 +143,12 @@ impl Selection {
         Ok(Admission::Waiting)
     }
 
-    pub(super) async fn admit<A: PipelineAgent>(
+    pub(super) async fn preflight<A: PipelineAgent>(
         &self,
         agent: &A,
         row: &LiqResultRecord,
         receipt: &ExecutionReceipt,
-        holding: &crate::persistance::ShareHolding,
+        meta: &LiqMetaWrapper,
         batch: &mut SwapBatch,
     ) -> Result<Admission, String> {
         let ledger = ledger_of(&receipt.request.collateral_asset)?;
@@ -151,33 +159,70 @@ impl Selection {
             .amounts
             .collateral_received;
         let now = crate::utils::now_ts();
-        let expired = holding
+        let expired = meta
             .shortfall_since
             .is_some_and(|since| now.saturating_sub(since) >= 1800);
         match batch.limits.get(&ledger) {
             Some(None) => return Ok(Admission::Waiting),
             Some(Some(available)) if available < budget && !expired => {
-                return self.shortfall(row, receipt, holding, budget.clone() - available.clone(), now);
+                return self.shortfall(row, receipt, meta, budget.clone() - available.clone(), now);
             }
             _ => {}
         }
         batch.limits.insert(ledger, None);
-        let funds = tokio::time::timeout(
+        let funds = self.funds(agent, ledger).await?;
+        let available = funds.available();
+        if available < *budget {
+            batch.limits.insert(ledger, Some(available.clone()));
+            return self.shortfall(row, receipt, meta, budget.clone() - available, now);
+        }
+        batch.limits.remove(&ledger);
+        Ok(Admission::Affordable)
+    }
+
+    pub(super) async fn funds<A: PipelineAgent>(
+        &self,
+        agent: &A,
+        ledger: Principal,
+    ) -> Result<crate::accounting::wallet::WalletFunds, String> {
+        tokio::time::timeout(
             Duration::from_secs(10),
             trader::funds(self.journal.as_ref(), agent, self.trader, ledger),
         )
         .await
         .map_err(|_| "Trader balance timed out")?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+    }
+
+    pub(super) async fn commit<A: PipelineAgent>(
+        &self,
+        agent: &A,
+        row: &mut LiqResultRecord,
+        plan: &LiqMetaWrapper,
+    ) -> Result<Admission, String> {
+        let ledger = ledger_of(&plan.receipt.request.collateral_asset)?;
+        let funds = self.funds(agent, ledger).await?;
+        let budget = &plan
+            .receipt
+            .liquidation_result
+            .as_ref()
+            .ok_or("missing liquidation")?
+            .amounts
+            .collateral_received;
         let available = funds.available();
         if available < *budget {
-            batch.limits.insert(ledger, Some(available.clone()));
-            return self.shortfall(row, receipt, holding, budget.clone() - available, now);
+            let previous = crate::wal::decode_receipt_wrapper(row)?.ok_or("missing swap receipt")?;
+            return self.shortfall(
+                row,
+                &plan.receipt,
+                &previous,
+                budget.clone() - available,
+                crate::utils::now_ts(),
+            );
         }
-        batch.limits.remove(&ledger);
         self.journal
-            .start_swap(row, self.trader, ledger, budget, &funds)
+            .commit_swap(row, plan, self.trader, &funds)
             .map_err(|e| e.to_string())?;
-        Ok(Admission::Started)
+        Ok(Admission::Affordable)
     }
 }

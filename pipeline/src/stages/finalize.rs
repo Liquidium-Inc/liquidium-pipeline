@@ -7,7 +7,7 @@ use futures::FutureExt;
 use tracing::{debug, error, info, warn};
 
 use super::swap_selection::{Admission, Selection, SwapBatch};
-use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult};
+use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult, RouteCommit};
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::finalizers::profit_calculator::ProfitCalculator;
 use crate::liquidation::collateral_payout_utils::collateral_landed;
@@ -135,6 +135,47 @@ where
     /// Only a simulator build with no venue sets it.
     pub retain_collateral: bool,
     selection: Option<Selection>,
+}
+
+#[async_trait]
+impl<F: Finalizer, D: WalStore, P: ProfitCalculator, A: PipelineAgent> RouteCommit for FinalizeStage<F, D, P, A> {
+    async fn check_hop(&self, id: &str, ledger: Principal, amount: &candid::Nat) -> Result<(), String> {
+        let selection = self.selection.as_ref().ok_or("Trader accounting unavailable")?;
+        let funds = selection.funds(self.agent.as_ref(), ledger).await?;
+        if funds.covers_hop(id, amount) {
+            Ok(())
+        } else {
+            Err(format!("Trader cannot cover the intermediate debit on {ledger}"))
+        }
+    }
+
+    async fn commit(&self, row: &mut LiqResultRecord, plan: &LiqMetaWrapper) -> Result<(), FinalizerError> {
+        let Some(selection) = &self.selection else {
+            #[cfg(test)]
+            return (self.wal.as_ref() as &dyn WalStore).commit(row, plan).await;
+            #[cfg(not(test))]
+            return Err(FinalizerError::TraderUnavailable(
+                "Trader accounting unavailable".into(),
+            ));
+        };
+        match selection
+            .commit(self.agent.as_ref(), row, plan)
+            .await
+            .map_err(FinalizerError::TraderUnavailable)?
+        {
+            Admission::Affordable => Ok(()),
+            Admission::Waiting => Err(FinalizerError::TraderUnavailable(
+                "Trader balance changed while quoting".into(),
+            )),
+            Admission::Parked(details) => {
+                if let Some(result) = &plan.receipt.liquidation_result {
+                    self.alert_operator(&plan.receipt, result.id, "Trader shortfall", details.clone())
+                        .await;
+                }
+                Err(FinalizerError::TraderUnavailable(details))
+            }
+        }
+    }
 }
 
 impl<F, D, P, A> FinalizeStage<F, D, P, A>
@@ -396,17 +437,14 @@ where
         if self.retry_not_due(row, liq_id, wrapper.as_ref()) {
             return Ok(None);
         }
-        if wrapper.as_ref().is_some_and(Selection::needs_budget) {
-            let selection = self.selection.as_ref().ok_or("Trader accounting unavailable")?;
-            let holding = wrapper
-                .as_ref()
-                .and_then(|meta| meta.share_holding.as_ref())
-                .ok_or("missing share holding")?;
+        if let Some(meta) = wrapper.as_ref().filter(|meta| Selection::needs_budget(meta))
+            && let Some(selection) = &self.selection
+        {
             match selection
-                .admit(self.agent.as_ref(), row, &receipt, holding, batch)
+                .preflight(self.agent.as_ref(), row, &receipt, meta, batch)
                 .await?
             {
-                Admission::Started => {}
+                Admission::Affordable => {}
                 Admission::Waiting => return Ok(None),
                 Admission::Parked(details) => {
                     warn!(%liq_id, "{details}");
@@ -421,6 +459,10 @@ where
             .await;
         Ok(match self.run_finalizer(liq_id, &receipt).await {
             Ok(result) => self.handle_result(row, liq_id, result, receipt).await,
+            Err(FinalizerError::TraderUnavailable(reason)) => {
+                warn!(%liq_id, %reason, "Deferring uncommitted swap");
+                None
+            }
             Err(error) => self.handle_error(row, liq_id, error, receipt).await,
         })
     }
@@ -498,7 +540,7 @@ where
         // unwind escapes `process()` entirely, taking export, heartbeat and
         // every remaining row with it -- and `tokio::time::timeout` does not
         // catch panics, so a deterministic one would repeat every cycle.
-        AssertUnwindSafe(self.finalizer.finalize(&*self.wal, receipt.clone()))
+        AssertUnwindSafe(self.finalizer.finalize_with(&*self.wal, receipt.clone(), self))
             .catch_unwind()
             .await
             .unwrap_or_else(|panic| {
@@ -876,7 +918,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Finalizer for NoopFinalizer {
-        async fn finalize(&self, _: &dyn WalStore, _: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+        async fn finalize_with(
+            &self,
+            _: &dyn WalStore,
+            _: ExecutionReceipt,
+            _: &dyn RouteCommit,
+        ) -> Result<FinalizerResult, FinalizerError> {
             let mut calls = self.calls.lock().unwrap();
             *calls += 1;
             Ok(FinalizerResult {
@@ -899,7 +946,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Finalizer for OperatorRequiredFinalizer {
-        async fn finalize(&self, _: &dyn WalStore, _: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+        async fn finalize_with(
+            &self,
+            _: &dyn WalStore,
+            _: ExecutionReceipt,
+            _: &dyn RouteCommit,
+        ) -> Result<FinalizerResult, FinalizerError> {
             Ok(FinalizerResult {
                 swap_result: None,
                 finalized: false,
@@ -913,7 +965,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Finalizer for ErrorFinalizer {
-        async fn finalize(&self, _: &dyn WalStore, _: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+        async fn finalize_with(
+            &self,
+            _: &dyn WalStore,
+            _: ExecutionReceipt,
+            _: &dyn RouteCommit,
+        ) -> Result<FinalizerResult, FinalizerError> {
             Err(self.error.clone())
         }
     }
@@ -2298,6 +2355,7 @@ mod tests {
             venue_execution: None,
             meta_v2: None,
             share_holding: None,
+            shortfall_since: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
             last_retry_reason: None,

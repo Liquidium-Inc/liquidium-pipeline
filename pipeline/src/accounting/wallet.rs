@@ -116,6 +116,16 @@ impl WalletFunds {
         nat_saturating_sub(&self.observed, &self.journal.claimed())
     }
 
+    /// Checks that the saved intermediate payment still covers this hop alongside competing debits.
+    pub(crate) fn covers_hop(&self, id: &str, amount: &Nat) -> bool {
+        self.observed >= self.journal.claimed()
+            && self
+                .journal
+                .debits
+                .iter()
+                .any(|debit| matches!(&debit.id, DebitId::Swap(swap) if swap == id) && debit.amount >= *amount)
+    }
+
     /// Rechecks the balance and claims inside the transaction admitting this debit.
     pub(crate) fn check(&self, wallet: Wallet, ledger: Principal, current: &Obligations, required: &Nat) -> Result<()> {
         ensure!(

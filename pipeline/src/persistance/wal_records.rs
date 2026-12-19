@@ -72,6 +72,9 @@ pub struct LiqMetaWrapper {
     /// The state of a share payout. It is `None` for a token payout.
     #[serde(default)]
     pub share_holding: Option<ShareHolding>,
+    /// Records when this swap first lacked spendable Trader funds.
+    #[serde(default)]
+    pub shortfall_since: Option<i64>,
     /// Records the first failed route search of the current retry period in Unix seconds.
     #[serde(default)]
     pub no_route_since: Option<i64>,
@@ -104,6 +107,7 @@ impl LiqMetaWrapper {
             venue_execution: None,
             meta_v2: None,
             share_holding: None,
+            shortfall_since: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
             last_retry_reason: None,

@@ -1,7 +1,7 @@
 //! Sizes a swap from the Trader ledger and outstanding journal debits.
 use super::wallet::{Wallet, WalletFunds, WalletHold, WalletJournal};
 use crate::persistance::{
-    FinalizerMetaPayload, LiqMetaWrapper, LiqResultRecord, RecoverySweepStatus, ResultStatus, VenueLegStatus,
+    FinalizerMetaPayload, LiqMetaWrapper, LiqResultRecord, RecoverySweepStatus, VenueLegStatus,
 };
 use anyhow::{Result, ensure};
 use candid::{Nat, Principal};
@@ -16,13 +16,12 @@ pub(crate) trait TraderJournal: WalletJournal + Send + Sync {
     /// Records a shortfall only if the same uncommitted swap is still pending.
     fn shortfall(&self, row: &LiqResultRecord, state: Shortfall) -> Result<()>;
 
-    /// Reserves a fresh swap budget in the same transaction that starts the row.
-    fn start_swap(
+    /// Saves the first route and its debit in one transaction.
+    fn commit_swap(
         &self,
-        row: &LiqResultRecord,
+        row: &mut LiqResultRecord,
+        plan: &LiqMetaWrapper,
         trader: Principal,
-        ledger: Principal,
-        budget: &Nat,
         funds: &WalletFunds,
     ) -> Result<()>;
 }
@@ -48,7 +47,7 @@ pub(crate) fn committed(meta: &LiqMetaWrapper) -> bool {
 }
 
 /// Returns a marker with zero units after funding so a concurrent read sees the debit.
-pub(crate) fn debit(meta: &LiqMetaWrapper, status: ResultStatus, ledger: Principal) -> Option<Nat> {
+pub(crate) fn debit(meta: &LiqMetaWrapper, ledger: Principal) -> Option<Nat> {
     let request = &meta.receipt.request;
     let original =
         crate::liquidation::share_position_adapter::ledger_of(&request.collateral_asset).ok() == Some(ledger);
@@ -79,18 +78,8 @@ pub(crate) fn debit(meta: &LiqMetaWrapper, status: ResultStatus, ledger: Princip
             RecoverySweepStatus::Completed => Nat::default(),
             _ => sweep.amount.value.clone() + sweep.amount.token.fee(),
         }),
-        None if original && request.swap_args.is_some() => {
-            let liq = meta.receipt.liquidation_result.as_ref()?;
-            let direct = meta.share_holding.is_none()
-                && matches!(
-                    status,
-                    ResultStatus::Enqueued
-                        | ResultStatus::FailedRetryable
-                        | ResultStatus::WaitingCollateral
-                        | ResultStatus::WaitingProfit
-                );
-            (direct || status == ResultStatus::InFlight || committed(meta))
-                .then(|| liq.amounts.collateral_received.clone())
+        None if original && request.swap_args.is_some() && committed(meta) => {
+            Some(meta.receipt.liquidation_result.as_ref()?.amounts.collateral_received.clone())
         }
         _ => None,
     }

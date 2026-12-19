@@ -182,7 +182,7 @@ Common share-payout park cases:
 | Case | What to check | Action |
 |---|---|---|
 | Withdraw outcome unknown | Did the liquidator profile's pool position shrink? Is there a transfer from the pool? | `--landed <withdraw_id>` if it ran, or `--absent` if it did not. Plain `--release` is refused to prevent double-withdraw. |
-| Trader shortfall for 30 minutes | Check the named outflows, current Trader balance and competing debits. | After funding, use `--release` to queue only the swap. |
+| Trader shortfall for 30 minutes | Check the payout or withdrawal IDs, current Trader balance and competing debits. | After funding, use `--release` to queue only the swap. |
 | No-swap payout missing after 60 minutes | Pool canister and ledger history | `--release` to resume waiting (does not withdraw again). |
 | Position empty, row still expects tokens | Lending profile position and withdraw history | `--absent` if empty (uses the accepted swap budget if available), or `--release` to re-check. |
 | Credited profile mismatch | Lending position and liquidation result | Reconcile position and transfers before releasing. |
@@ -299,7 +299,11 @@ Main funding starts with a fresh ledger balance. The bot subtracts pending walle
 
 Wallet-funded liquidations return debt tokens to Main. Supply-funded liquidations return them to Resupply. If the collateral is already the debt asset, the token payout or share withdrawal goes directly to that wallet. Otherwise Trader receives the collateral and the swap sends the output to the chosen wallet.
 
-For a share swap the worker records each accepted slice and its destination. It budgets one fee for a direct ICP payout and two for a payout via a pool subaccount. A combined payout can leave fee savings in Trader. The finalizer checks a fresh Trader balance against journaled debits, including direct token swaps, unfinished venue legs and Trader deposits. It rechecks the journal when it starts a swap. Expected credits never increase the balance.
+For a share swap the worker records each accepted slice and its destination. It budgets one fee for a direct ICP payout and two for a payout via a pool subaccount. A combined payout can leave fee savings in Trader.
+
+Token payouts and accepted share withdrawals use one swap queue for both funding sources. Trader can spend its fresh ledger balance less outstanding debits for committed routes, recovery transfers and manual deposits. A pending payout or a quote in progress leaves the balance available. For example, with 20 ICP available, a swap waiting for 30 ICP leaves a 10 ICP swap free to proceed.
+
+The finalizer requests quotes sequentially. Once a route is ready, it reads Trader’s balance again and checks the journal in the same transaction that saves the route and commits the debit. If the balance falls short, the worker discards the quote and leaves the swap queued without charging a retry. The venue can move funds only after the transaction succeeds.
 
 Each cycle checks the first 100 rows and rotates through additional pages of queued and retryable work. Within that window, each ledger offers its largest affordable swap first, breaking ties by age. Already committed venue legs can resume independently of the current balance. After 30 minutes of insufficient funds the worker parks that swap and alerts the operator.
 

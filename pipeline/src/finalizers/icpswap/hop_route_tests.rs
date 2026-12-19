@@ -512,6 +512,31 @@ async fn without_route_tokens_only_the_direct_pool_is_quoted() {
 }
 
 #[tokio::test]
+async fn a_competing_debit_delays_only_the_next_hop() {
+    let harness = harness(thin_direct_pools());
+    let preview = preview(&harness, &request(&ckbtc(), &ckusdc())).await;
+    let leg = leg_from(&preview);
+    let checkpoint = RecordingCheckpoint {
+        unavailable: true,
+        ..Default::default()
+    };
+    let waiting = harness.finalizer.advance(&leg, &checkpoint).await.unwrap();
+    let route = route_of(&waiting.execution);
+    assert_eq!(waiting.status, VenueLegStatus::Running);
+    assert!(route.finished.is_empty());
+    assert_eq!(route.current.state.step, IcpswapStep::Completed);
+    assert_eq!(route.plan_attempts, 1);
+    harness.clock.store(route.next_plan_at_nanos.unwrap(), Ordering::SeqCst);
+    let done = harness
+        .finalizer
+        .advance(&saved(&leg, &waiting), &RecordingCheckpoint::default())
+        .await
+        .unwrap();
+    assert_eq!(done.status, VenueLegStatus::Completed);
+    assert_eq!(route_of(&done.execution).finished[0], route.current);
+}
+
+#[tokio::test]
 async fn each_step_trades_what_the_step_before_it_paid() {
     let harness = harness(thin_direct_pools());
     let preview = preview(&harness, &request(&ckbtc(), &ckusdc())).await;
@@ -646,6 +671,18 @@ async fn a_middle_step_does_not_run_below_its_floor() {
     );
     assert!(route.finished.is_empty());
     assert_eq!(route.current.state.plan.token_in, token_ledger(&ckbtc()));
+    let mut unconfirmed = route;
+    let transfer = &mut unconfirmed.current.state.settlement.transfer;
+    transfer.args = Some(icrc_ledger_types::icrc1::transfer::TransferArg {
+        from_subaccount: None,
+        to: trader(),
+        amount: transfer.credited_amount.take().unwrap(),
+        fee: None,
+        created_at_time: Some(1),
+        memo: None,
+    });
+    let pending = IcpswapLegState::Route(Box::new(unconfirmed)).encode().unwrap();
+    assert_eq!(super::trader_budget(&pending, token_ledger(&icp())).unwrap(), None);
 }
 
 #[tokio::test]

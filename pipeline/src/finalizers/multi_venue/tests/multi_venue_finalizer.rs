@@ -138,6 +138,7 @@ impl TestWal {
                 payload: FinalizerMetaPayload::RecoverySweep(state),
             }),
             share_holding: None,
+            shortfall_since: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
             last_retry_reason: None,
@@ -1348,6 +1349,86 @@ async fn recovery_preparation_exhausts_its_own_budget_and_alerts_without_transfe
 }
 
 #[tokio::test]
+async fn losing_capacity_during_a_quote_leaves_no_claim_and_a_saved_route_resumes_without_a_balance_read() {
+    use crate::liquidation::funding_policy::SelectedFunding;
+    for funding in [
+        SelectedFunding::Wallet,
+        SelectedFunding::Supply {
+            profile: Principal::management_canister(),
+        },
+    ] {
+        for mut receipt in [receipt(), held_receipt(None)] {
+            receipt.request.funding = funding;
+            receipt.request.liquidation.collateral_share_receiver =
+                receipt.liquidation_result.as_ref().unwrap().collateral_share_receiver;
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let wal = Arc::new(crate::persistance::sqlite::SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+            let mut row = row_for_receipt(receipt.clone());
+            if let Some(profile) = receipt.request.liquidation.collateral_share_receiver {
+                let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+                let mut holding = crate::persistance::ShareHolding::new(
+                    profile,
+                    receipt.request.liquidation.collateral_pool_id,
+                    TOTAL_PAY.into(),
+                    0,
+                );
+                holding.withdrawn = TOTAL_PAY.into();
+                holding.released_at = Some(1);
+                meta.share_holding = Some(holding);
+                encode_meta(&mut row, &meta).unwrap();
+            }
+            wal.upsert_result(row).await.unwrap();
+            let mexc = Arc::new(ScriptedAdapter::new(
+                MEXC_VENUE_ID,
+                None,
+                vec![VenueLegStatus::Running, VenueLegStatus::Completed],
+            ));
+            let mut agent = MockPipelineAgent::new();
+            for balance in [TOTAL_PAY, 0, TOTAL_PAY, TOTAL_PAY] {
+                agent
+                    .expect_call_update::<Nat>()
+                    .once()
+                    .return_once(move |_, method, _| {
+                        assert_eq!(method, "icrc1_balance_of");
+                        Ok(balance.into())
+                    });
+            }
+            let stage = FinalizeStage::new(
+                wal.clone(),
+                Arc::new(finalizer(vec![mexc.clone()])),
+                Arc::new(SimpleProfitCalculator),
+                Arc::new(agent),
+                Principal::anonymous(),
+                0,
+                0,
+            )
+            .with_trader(Principal::anonymous());
+            assert!(stage.process(&()).await.unwrap().is_empty());
+            assert!(mexc.previews() > 0);
+            assert_eq!(mexc.calls(), 0);
+            let row = wal.get_result("7").await.unwrap().unwrap();
+            let meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+            assert!(meta.meta_v2.is_none());
+            assert!(meta.shortfall_since.is_some());
+            assert_eq!(
+                (row.status, row.error_count, row.attempt),
+                (ResultStatus::Enqueued, 0, 0)
+            );
+            assert!(stage.process(&()).await.unwrap().is_empty());
+            let row = wal.get_result("7").await.unwrap().unwrap();
+            let meta = decode_receipt_wrapper(&row).unwrap().unwrap();
+            assert!(meta.shortfall_since.is_none());
+            assert!(meta.meta_v2.is_some());
+            assert_eq!(mexc.calls(), 1);
+            let quotes = mexc.previews();
+            assert_eq!(stage.process(&()).await.unwrap().len(), 1);
+            assert_eq!(mexc.previews(), quotes);
+            assert_eq!(mexc.calls(), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
     for mut receipt in [receipt(), held_receipt(None)] {
         receipt.request.liquidation.collateral_share_receiver =
@@ -1358,11 +1439,11 @@ async fn expired_route_search_sweeps_both_origins_once_without_more_quotes() {
         let mut agent = MockPipelineAgent::new();
         {
             let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+            agent.expect_call_update::<Nat>().times(2).returning(|_, method, _| {
+                assert_eq!(method, "icrc1_balance_of");
+                Ok(TOTAL_PAY.into())
+            });
             if let Some(profile) = receipt.request.liquidation.collateral_share_receiver {
-                agent.expect_call_update::<Nat>().once().returning(|_, method, _| {
-                    assert_eq!(method, "icrc1_balance_of");
-                    Ok(TOTAL_PAY.into())
-                });
                 let mut holding = crate::persistance::ShareHolding::new(
                     profile,
                     receipt.request.liquidation.collateral_pool_id,
@@ -2376,6 +2457,7 @@ async fn committed_legacy_state_is_rejected_without_being_upgraded() {
         venue_execution: None,
         meta_v2: None,
         share_holding: None,
+        shortfall_since: None,
         no_route_since: None,
         recovery_preparation_failures: 0,
         last_retry_reason: None,
@@ -3288,7 +3370,7 @@ async fn releasing_a_trader_shortfall_requeues_only_the_swap() {
             0,
         );
         holding.withdrawn = TOTAL_PAY.into();
-        holding.shortfall_since = Some(1);
+        meta.shortfall_since = Some(1);
         meta.share_holding = Some(holding);
         row.status = ResultStatus::OperatorRequired;
         encode_meta(row, &meta).unwrap();
@@ -3304,5 +3386,5 @@ async fn releasing_a_trader_shortfall_requeues_only_the_swap() {
     assert_eq!(row.status, ResultStatus::Enqueued);
     let holding = decode_receipt_wrapper(&row).unwrap().unwrap().share_holding.unwrap();
     assert_eq!(holding.withdrawn, TOTAL_PAY);
-    assert_eq!(holding.shortfall_since, None);
+    assert_eq!(decode_receipt_wrapper(&row).unwrap().unwrap().shortfall_since, None);
 }
