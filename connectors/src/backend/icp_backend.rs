@@ -191,7 +191,8 @@ impl<A: PipelineAgent> IcpBackendImpl<A> {
                 Ok(RequestStatusResponse::Processing | RequestStatusResponse::Received) => {
                     return Err("original transfer is processing".into());
                 }
-                _ => {}
+                Err(error) => return Err(error.to_string()),
+                Ok(_) => {}
             }
         }
         let bytes = self.agent.call_signed_update(&update).await?;
@@ -347,6 +348,50 @@ impl<A: PipelineAgent> IcpBackend for IcpBackendImpl<A> {
 mod tests {
     use super::*;
     use crate::pipeline_agent::MockPipelineAgent;
+
+    #[tokio::test]
+    async fn failed_status_read_keeps_the_first_transfer_until_its_reply_arrives() {
+        use ic_agent::agent::{ReplyResponse, RequestStatusResponse};
+        use ic_agent::{Agent, AgentError, RequestId};
+
+        let ledger = Principal::from_slice(&[1]);
+        let original = RequestId::new(&[7; 32]);
+        let signer = Agent::builder().with_url("http://127.0.0.1:4943").build().unwrap();
+        let mut agent = MockPipelineAgent::new();
+        agent.expect_agent().times(2).returning(move || signer.clone());
+        agent.expect_call_signed_update().never();
+        agent
+            .expect_read_ingress_status()
+            .once()
+            .return_once(move |target, id| {
+                assert_eq!((target, *id), (ledger, original));
+                Err(AgentError::TimeoutWaitingForResponse())
+            });
+        agent
+            .expect_read_ingress_status()
+            .once()
+            .return_once(move |target, id| {
+                assert_eq!((target, *id), (ledger, original));
+                let reply: Result<Nat, TransferError> = Ok(77u64.into());
+                Ok(RequestStatusResponse::Replied(ReplyResponse {
+                    arg: Encode!(&reply).unwrap(),
+                }))
+            });
+        let backend = IcpBackendImpl::new(Arc::new(agent)).with_ingress(Arc::new(move |_| Ok(Some(original))));
+        let args = TransferArg {
+            from_subaccount: None,
+            to: Principal::anonymous().into(),
+            amount: 100u64.into(),
+            fee: None,
+            memo: None,
+            created_at_time: Some(123),
+        };
+        assert!(matches!(
+            backend.icrc1_transfer_with_args(ledger, args.clone()).await,
+            Err(IcrcTransferError::Other(_))
+        ));
+        assert_eq!(backend.icrc1_transfer_with_args(ledger, args).await, Ok(77u64.into()));
+    }
 
     #[tokio::test]
     async fn deduplicated_transfer_returns_the_original_block_index() {
