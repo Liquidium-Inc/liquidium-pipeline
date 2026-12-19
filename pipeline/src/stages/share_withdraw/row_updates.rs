@@ -29,21 +29,41 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         if !holding.earmarked_shares.as_ref().is_some_and(|shares| *shares != 0u8) {
             return Ok(true);
         }
-        holding.retained = holding.remaining();
-        holding.released_at = Some(now_ts());
-        holding.last_note = Some("retained as supplied capital".into());
-        self.persist_holding(entry, ResultStatus::Enqueued, None, None).await?;
+        self.release_no_swap(entry).await?;
         Ok(true)
+    }
+
+    /// Includes verified shares left below the withdrawal threshold in the provisional outcome.
+    async fn release_no_swap(&self, entry: &mut HeldRow) -> Result<(), String> {
+        let holding = &mut entry.holding;
+        let rest = holding.remaining();
+        if rest != 0u8 && holding.earmarked_shares.as_ref().is_some_and(|shares| *shares != 0u8) {
+            holding.retained += rest;
+            holding.last_note = Some("retained as supplied capital".into());
+        } else {
+            holding.written_off += rest;
+        }
+        holding.released_at = Some(now_ts());
+        self.persist_holding(entry, ResultStatus::Enqueued, None, None).await
     }
 
     /// Hands the finalizer a budget after all material slices have been debited.
     pub(super) async fn release(&self, entry: &mut HeldRow) -> Result<(), String> {
+        let rest = entry.holding.remaining();
+        if entry.holding.open.is_some() || rest > Self::min_withdraw(entry) {
+            return self
+                .park(
+                    entry,
+                    "withdraw",
+                    "unresolved share debit or remaining collateral".into(),
+                )
+                .await;
+        }
+        if entry.wrapper.receipt.request.swap_args.is_none() {
+            return self.release_no_swap(entry).await;
+        }
         let budget = entry.holding.net_withdrawals();
         if budget == 0u8 {
-            let rest = entry.holding.remaining();
-            if entry.holding.open.is_some() || rest > Self::min_withdraw(entry) {
-                return self.park(entry, "withdraw", "no accepted withdrawal".into()).await;
-            }
             let note = format!(
                 "retained {} as supplied capital, no tokens to swap",
                 Self::shown(entry, &rest)
@@ -53,13 +73,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             entry.holding.released_at = Some(now_ts());
             return self.persist_holding(entry, ResultStatus::Succeeded, None, None).await;
         }
-        entry.holding.written_off += entry.holding.remaining();
+        entry.holding.written_off += rest;
         let now = now_ts();
         entry.holding.released_at = Some(now);
         entry.holding.open = None;
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
-        if entry.wrapper.receipt.request.swap_args.is_some()
-            && let Some(liquidation) = entry.wrapper.receipt.liquidation_result.as_mut()
+        if let Some(liquidation) = entry.wrapper.receipt.liquidation_result.as_mut()
         {
             liquidation.amounts.collateral_received = budget.clone();
         }

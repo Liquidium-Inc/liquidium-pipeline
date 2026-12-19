@@ -187,7 +187,7 @@ fn position(native: u64, shares: u64) -> SharePosition {
     }
 }
 
-/// A pool that can pay, with a position of `deposited` and a destination whose newest transaction is 500.
+/// Provides a pool with the requested liquidity and position.
 fn liquid_pool(liquidity: u64, deposited: u64) -> MockSharePositions {
     indexed_pool(liquidity, deposited, None)
 }

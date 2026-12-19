@@ -34,7 +34,6 @@ impl Exposure {
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// Sends one notice per held row and process run.
     pub(super) async fn announce(&self, entry: &HeldRow) {
-        // A row with nothing left to withdraw goes to the swap in this tick.
         if entry.holding.remaining() == 0u8 {
             return;
         }
@@ -48,7 +47,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         }
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
         let details = format!(
-            "liquidation {} holds {} as supply shares in pool {}; the bot withdraws it when the pool has liquidity",
+            "liquidation {} holds {} as supply shares in pool {}",
             entry.row.id,
             ChainTokenAmount::from_raw(token, entry.holding.remaining()).formatted(),
             entry.holding.pool

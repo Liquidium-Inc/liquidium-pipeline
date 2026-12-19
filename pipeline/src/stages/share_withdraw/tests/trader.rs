@@ -361,11 +361,13 @@ async fn no_swap_profit_uses_verified_shares_or_net_accepted_slices_and_stays_pr
         finalizers::liquidation_outcome::Profit, liquidation::funding_policy::SelectedFunding,
         stages::export::ExportStage,
     };
-    for (funding, expected) in [
-        (SelectedFunding::Wallet, 150i128),
-        (SelectedFunding::Supply { profile: liquidator() }, 200),
+    for (funding, seized, slices, retained, expected) in [
+        (SelectedFunding::Wallet, 1200u64, 2usize, 0u64, 150i128),
+        (SelectedFunding::Wallet, 1250, 2, 50, 200),
+        (SelectedFunding::Wallet, 60, 0, 60, -950),
+        (SelectedFunding::Supply { profile: liquidator() }, 1200, 0, 1200, 200),
     ] {
-        let mut row = held_record("7", 1200, 100, false);
+        let mut row = held_record("7", seized, 100, false);
         let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
         let req = &mut meta.receipt.request;
         req.funding = funding;
@@ -375,15 +377,16 @@ async fn no_swap_profit_uses_verified_shares_or_net_accepted_slices_and_stays_pr
         let amounts = &mut meta.receipt.liquidation_result.as_mut().unwrap().amounts;
         amounts.debt_repaid = 1000u32.into();
         amounts.collateral_received = 0u8.into();
-        amounts.collateral_received_as_shares_native = Some(1200u32.into());
-        if funding != SelectedFunding::Wallet {
-            meta.share_holding.as_mut().unwrap().earmarked_shares = Some(1100u32.into());
-        }
+        amounts.collateral_received_as_shares_native = Some(seized.into());
+        meta.share_holding.as_mut().unwrap().earmarked_shares = Some(seized.into());
         encode_meta(&mut row, &meta).unwrap();
         let fixture = Fixture::with_rows(vec![row]).await;
         if funding == SelectedFunding::Wallet {
-            for id in ["first", "second"] {
-                let mut positions = liquid_pool(600, 1200);
+            if slices == 0 {
+                fixture.tick(liquid_pool(600, seized)).await;
+            }
+            for id in ["first", "second"].into_iter().take(slices) {
+                let mut positions = indexed_pool(600, seized, Some(liquidium_pipeline_core::ray_math::RAY.into()));
                 positions
                     .expect_withdraw()
                     .once()
@@ -401,6 +404,9 @@ async fn no_swap_profit_uses_verified_shares_or_net_accepted_slices_and_stays_pr
         } else {
             fixture.tick(MockSharePositions::new()).await;
         }
+        let holding = fixture.holding("7").await;
+        assert_eq!(holding.retained, retained);
+        assert_eq!(holding.withdrawals.len(), slices);
         let worker = stage(&fixture, vec![]);
         let outcomes = worker.process(&()).await.unwrap();
         assert_eq!(outcomes.len(), 1);

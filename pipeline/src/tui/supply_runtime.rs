@@ -6,6 +6,7 @@ use crate::{
         SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyPhase, SupplyRequest,
     },
     persistance::sqlite::SqliteWalStore,
+    watchdog::{Watchdog, balance_monitor::DEFAULT_LOW_BALANCE_ALERT_COOLDOWN, slack_watchdog_from_env},
 };
 use std::{
     path::{Path, PathBuf},
@@ -63,6 +64,8 @@ pub(super) async fn poll_history(
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let alerts =
+        (backend == SupplyBackend::Standalone).then(|| slack_watchdog_from_env(DEFAULT_LOW_BALANCE_ALERT_COOLDOWN));
     let mut local_store = None;
     let mut cursor = 0;
     loop {
@@ -97,8 +100,9 @@ pub(super) async fn poll_history(
         if ui_tx.send(UiEvent::SupplyHistory { started_at, result }).is_err() {
             break;
         }
-        if (advance_supply || check_due)
-            && let Err(error) = advance(ctx.clone(), &socket, &mut cursor, advance_supply, check_due).await
+        let due_alerts = alerts.as_deref().filter(|_| check_due);
+        if (advance_supply || due_alerts.is_some())
+            && let Err(error) = advance(ctx.clone(), &socket, &mut cursor, advance_supply, due_alerts).await
         {
             tracing::warn!("manual supply step failed: {error}");
         }
@@ -145,14 +149,12 @@ async fn advance(
     socket: &Path,
     cursor: &mut i64,
     run_supply: bool,
-    check_due: bool,
+    due_alerts: Option<&dyn Watchdog>,
 ) -> Result<(), SupplyError> {
     if let SupplyRoute::Standalone(_lease) = supply_route(socket, Path::new(&ctx.config.db_path)).await? {
         let operations = operations(ctx)?;
-        if check_due
-            && let Err(error) = operations
-                .recover_payouts(crate::watchdog::noop_watchdog().as_ref())
-                .await
+        if let Some(alerts) = due_alerts
+            && let Err(error) = operations.recover_payouts(alerts).await
         {
             tracing::warn!("Standalone withdrawal checks failed: {error:#}");
         }
