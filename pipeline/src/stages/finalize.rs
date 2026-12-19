@@ -1802,7 +1802,8 @@ mod tests {
         wal.expect_upsert_result().times(1).returning(|_| Ok(()));
         wal.expect_update_status().times(0);
 
-        let fresh_liq = make_liq_result(liq_id, TransferStatus::Pending, 1);
+        let mut fresh_liq = initial_liq;
+        fresh_liq.collateral_tx.tx_id = Some("pending-42".into());
         let args = Encode!(&liq_id).expect("encode should succeed");
 
         let mut agent = MockPipelineAgent::new();
@@ -1864,7 +1865,8 @@ mod tests {
             .times(1)
             .returning(|_, _, _| Ok(()));
 
-        let fresh_liq = make_liq_result(liq_id, TransferStatus::Success, 1);
+        let mut fresh_liq = initial_liq;
+        fresh_liq.collateral_tx.status = TransferStatus::Success;
         let args = Encode!(&liq_id).expect("encode should succeed");
 
         let mut agent = MockPipelineAgent::new();

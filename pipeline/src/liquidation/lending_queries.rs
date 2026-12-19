@@ -7,7 +7,8 @@ use liquidium_pipeline_connectors::{
 use liquidium_pipeline_core::types::{
     lending_bindings::ProtocolError as SupplyProtocolError,
     protocol_types::{
-        LiquidationInflowRecord, LiquidationResult, ProtocolError, SupplyFundedLiquidationResult, TransferStatus,
+        LiquidationInflowRecord, LiquidationResult, LiquidationStatus, ProtocolError, SupplyFundedLiquidationResult,
+        TransferStatus, TxStatus,
     },
 };
 
@@ -31,7 +32,7 @@ pub(crate) enum LiquidationRefreshError {
     MissingFunding,
     #[error(transparent)]
     InvalidSupplyResult(#[from] InvalidSupplyLiquidationResult),
-    #[error("supply payout status disagrees with the accepted receipt for liquidation {0}")]
+    #[error("payout status disagrees with the accepted receipt for liquidation {0}")]
     InconsistentResult(u128),
     #[error(transparent)]
     InvalidPayout(#[from] CollateralPayoutError),
@@ -48,9 +49,13 @@ pub(crate) async fn refresh_liquidation_receipt<A: PipelineAgent>(
         .as_ref()
         .ok_or(LiquidationRefreshError::MissingResult)?;
     let fresh = match receipt.request.funding {
-        SelectedFunding::Wallet => get_liquidation(agent, lending_canister, current.id)
-            .await
-            .map_err(LiquidationRefreshError::WalletLookup)?,
+        SelectedFunding::Wallet => {
+            let fresh = get_liquidation(agent, lending_canister, current.id)
+                .await
+                .map_err(LiquidationRefreshError::WalletLookup)?;
+            validate_refresh(&receipt.request, current, &fresh)?;
+            fresh
+        }
         SelectedFunding::Supply { profile } => {
             supply_payout_view(agent, lending_canister, current, &receipt.request, profile).await?
         }
@@ -83,31 +88,51 @@ async fn supply_payout_view<A: PipelineAgent>(
         }
     };
     let fresh = accepted_supply_liquidation(result, profile, &request.liquidation.debt_amount)?;
-    delivery_payout(request, &fresh)?;
-    if fresh.id != current.id
-        || fresh.timestamp != current.timestamp
-        || fresh.debt_asset != current.debt_asset
-        || fresh.collateral_asset != current.collateral_asset
-        || fresh.amounts.debt_repaid != current.amounts.debt_repaid
-        || fresh.collateral_share_receiver != current.collateral_share_receiver
-        || (super::collateral_payout_utils::recovery_ledger(request, current).is_some()
-            && fresh.amounts != current.amounts)
-        || current
-            .supply_funding
-            .as_ref()
-            .is_some_and(|saved| Some(saved) != fresh.supply_funding.as_ref())
-        || (matches!(current.collateral_tx.status, TransferStatus::Success)
-            && !matches!(fresh.collateral_tx.status, TransferStatus::Success))
-    {
-        return Err(LiquidationRefreshError::InconsistentResult(current.id));
-    }
-
+    validate_refresh(request, current, &fresh)?;
     Ok(LiquidationResult {
         status: fresh.status,
         collateral_tx: fresh.collateral_tx,
         supply_funding: fresh.supply_funding,
         ..current.clone()
     })
+}
+
+/// Allows a missing block to become known while keeping earlier proof of success.
+fn transfer_regressed(current: &TxStatus, fresh: &TxStatus) -> bool {
+    matches!(current.status, TransferStatus::Success)
+        && (!matches!(fresh.status, TransferStatus::Success)
+            || (current.tx_id.is_some() && current.tx_id != fresh.tx_id))
+}
+
+/// Rejects changes to accepted repayment details and confirmed transfers.
+fn validate_refresh(
+    request: &ExecutorRequest,
+    current: &LiquidationResult,
+    fresh: &LiquidationResult,
+) -> Result<(), LiquidationRefreshError> {
+    delivery_payout(request, fresh)?;
+    if fresh.id != current.id
+        || matches!(fresh.status, LiquidationStatus::FailedLiquidation(_))
+        || fresh.timestamp != current.timestamp
+        || fresh.debt_asset != current.debt_asset
+        || fresh.collateral_asset != current.collateral_asset
+        || fresh.amounts.debt_repaid != current.amounts.debt_repaid
+        || fresh.collateral_share_receiver != current.collateral_share_receiver
+        || fresh.amounts.collateral_received_as_shares_native != current.amounts.collateral_received_as_shares_native
+        || (current.collateral_share_receiver.is_none()
+            && fresh.amounts.collateral_received != current.amounts.collateral_received)
+        || (request.funding == SelectedFunding::Wallet
+            && (fresh.supply_funding.is_some() || transfer_regressed(&current.change_tx, &fresh.change_tx)))
+        || current
+            .supply_funding
+            .as_ref()
+            .is_some_and(|saved| Some(saved) != fresh.supply_funding.as_ref())
+        || transfer_regressed(&current.collateral_tx, &fresh.collateral_tx)
+    {
+        return Err(LiquidationRefreshError::InconsistentResult(current.id));
+    }
+
+    Ok(())
 }
 
 /// Reads the supply-funded liquidation and its funding metadata from Lending.
