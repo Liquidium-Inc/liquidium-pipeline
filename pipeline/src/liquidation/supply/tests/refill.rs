@@ -113,6 +113,49 @@ async fn ineligible_replay_finds_only_the_saved_transfer_after_ingress_expires()
 }
 
 #[tokio::test]
+async fn every_funding_wallet_requires_the_saved_ledger_and_destination_to_match() {
+    use crate::liquidation::supply_adapter::VerifiedDeposit;
+
+    let mut route = VerifiedDeposit {
+        pool: pool(),
+        subaccount: [3; 32],
+        pools: Vec::new(),
+    };
+    for source in [
+        SupplyWallet::Main,
+        SupplyWallet::Trader,
+        SupplyWallet::Recovery,
+        SupplyWallet::Bridge,
+        SupplyWallet::Resupply,
+    ] {
+        let mut op = refill(LedgerTransferAttempt::Replay);
+        op.request.action = SupplyAction::Deposit { source };
+        assert!(op.funding_for(&route).unwrap().is_some());
+        route.subaccount = [4; 32];
+        assert!(op.funding_for(&route).unwrap().is_none());
+        op.blocked_funding(&MockPipelineAgent::new(), |_| async {
+            Ok(vec![refill_transfer(17, 3, 100, 12345)])
+        })
+        .await
+        .unwrap();
+        assert!(matches!(op.phase, SupplyPhase::Crediting { subaccount, .. } if subaccount == vec![3; 32]));
+
+        route.subaccount = [3; 32];
+        let mut op = refill(LedgerTransferAttempt::First);
+        op.request.action = SupplyAction::Deposit { source };
+        let Some(ChainToken::Icp { ledger, .. }) = &mut op.token else {
+            unreachable!()
+        };
+        *ledger = Principal::anonymous();
+        assert!(op.funding_for(&route).unwrap().is_none());
+        op.blocked_funding(&MockPipelineAgent::new(), |_| async { panic!("no prior send") })
+            .await
+            .unwrap();
+        assert!(matches!(op.phase, SupplyPhase::Rejected { .. }));
+    }
+}
+
+#[tokio::test]
 async fn a_frozen_deposit_recovers_only_the_transfer_from_its_saved_subaccount() {
     let mut op = refill(LedgerTransferAttempt::Replay);
     op.request.action = SupplyAction::Deposit {

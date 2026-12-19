@@ -149,6 +149,19 @@ impl SupplyOperation {
         Ok(*subaccount)
     }
 
+    /// Returns the saved send only when the verified deposit account and ledger still match.
+    pub(super) fn funding_for(&self, route: &VerifiedDeposit) -> Result<Option<IcpSend>, String> {
+        let SupplyPhase::Funding { prepared, .. } = &self.phase else {
+            return Err("missing deposit transfer".into());
+        };
+        let send = IcpSend::from_prepared(prepared)?;
+        let ledger = ledger_of(self.token.as_ref().ok_or("missing deposit token")?)?;
+        Ok(
+            (route.pool == self.request.pool && send.ledger == ledger && send.to == ChainAccount::Icp(route.account()))
+                .then_some(send),
+        )
+    }
+
     /// Checks the original receipt without transmitting to an ineligible pool.
     pub(super) async fn blocked_funding<F: Future<Output = Result<Vec<AccountEntry>, String>> + Send>(
         &mut self,
@@ -368,6 +381,17 @@ impl SupplyOperations {
         }
     }
 
+    /// Checks the current fee and capacity after verifying the refill address.
+    async fn refill_fits(&self, pool: Principal, token: &ChainToken, send: &IcpSend) -> Result<bool, String> {
+        let fee = token.fee();
+        if send.fee.as_ref() != Some(&fee) {
+            return Ok(false);
+        }
+        let net = crate::utils::nat_saturating_sub(&send.amount, &fee);
+        let state = self.refill_pool(pool, send.ledger).await?;
+        Ok(RefillCapacity::from_pool(&state).is_some_and(|capacity| capacity.fits(&net)))
+    }
+
     /// Settles the saved transfer and keeps an uncertain outcome reserved for review.
     async fn settle_deposit_funding(
         &self,
@@ -386,33 +410,19 @@ impl SupplyOperations {
         }
         let token = operation.token.as_ref().ok_or("missing deposit token")?;
         let ledger = ledger_of(token)?;
-        let verified = self.verified_deposit(operation, profile).await?;
-        let eligible = if let Some(route) = &verified
-            && source == SupplyWallet::Resupply
+        if let Some(route) = self.verified_deposit(operation, profile).await?
+            && let Some(send) = operation.funding_for(&route)?
+            && (source != SupplyWallet::Resupply || self.refill_fits(pool, token, &send).await?)
         {
-            let SupplyPhase::Funding { prepared, .. } = &operation.phase else {
-                return Err("missing refill transfer".into());
-            };
-            let send = IcpSend::from_prepared(prepared)?;
-            let net = crate::utils::nat_saturating_sub(&send.amount, &token.fee());
-            send.ledger == ledger
-                && send.to == ChainAccount::Icp(route.account())
-                && send.fee == Some(token.fee())
-                && RefillCapacity::from_pool(&self.refill_pool(pool, ledger).await?)
-                    .is_some_and(|capacity| capacity.fits(&net))
-        } else {
-            true
-        };
-        let Some(verified) = verified.filter(|_| eligible) else {
-            let agent = self.funding_agent(source)?;
-            return operation
-                .blocked_funding(&agent, |before| {
-                    self.history.replicated_page(ledger, source_account, before, 100)
-                })
-                .await;
-        };
-        let sender = self.sender(source, &operation.request.id).await?;
-        send_deposit_funding(&self.wal, operation, &sender, verified.subaccount.to_vec()).await
+            let sender = self.sender(source, &operation.request.id).await?;
+            return send_deposit_funding(&self.wal, operation, &sender, route.subaccount.to_vec()).await;
+        }
+        let agent = self.funding_agent(source)?;
+        operation
+            .blocked_funding(&agent, |before| {
+                self.history.replicated_page(ledger, source_account, before, 100)
+            })
+            .await
     }
 
     /// Checks the pool credit after funding without sending another ledger transfer.
