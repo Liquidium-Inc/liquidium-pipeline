@@ -97,14 +97,15 @@ const WITHDRAW_SOURCES: [WithdrawSource; 4] = [
     WithdrawSource::Recovery,
     WithdrawSource::Bridge,
 ];
-const ICP_DESTINATIONS: [WithdrawDestination; 5] = [
+const ICP_DESTINATIONS: [WithdrawDestination; 6] = [
     WithdrawDestination::Main,
     WithdrawDestination::Trader,
     WithdrawDestination::Recovery,
     WithdrawDestination::Bridge,
+    WithdrawDestination::Resupply,
     WithdrawDestination::Manual,
 ];
-// Trader and recovery hold ICP tokens only.
+// Limits other chains to wallets with matching addresses.
 const OTHER_DESTINATIONS: [WithdrawDestination; 3] = [
     WithdrawDestination::Main,
     WithdrawDestination::Bridge,

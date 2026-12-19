@@ -258,7 +258,7 @@ fn slack_payload_for_event_with_bot(ev: &WatchdogEvent<'_>, bot_name: &str) -> O
             swap_output,
             swapper,
             expected_profit,
-            realized_profit,
+            profit,
             profit_delta,
             round_trip_secs,
             note,
@@ -314,7 +314,7 @@ fn slack_payload_for_event_with_bot(ev: &WatchdogEvent<'_>, bot_name: &str) -> O
                             },
                             {
                                 "type": "mrkdwn",
-                                "text": format!("*Realized profit*\n{realized_profit}")
+                                "text": format!("*Profit*\n{profit}")
                             },
                             {
                                 "type": "mrkdwn",
@@ -362,7 +362,7 @@ mod tests {
             swap_output: "0 ckUSDC".to_string(),
             swapper: "recovery".to_string(),
             expected_profit: "0 ckUSDC".to_string(),
-            realized_profit: "-0.01 ckUSDC".to_string(),
+            profit: "-0.01 ckUSDC".to_string(),
             profit_delta: "-0.010".to_string(),
             round_trip_secs: "60".to_string(),
             note: note.map(str::to_string),
@@ -475,7 +475,7 @@ mod tests {
             swap_output: "101 ckUSDC".to_string(),
             swapper: "mexc".to_string(),
             expected_profit: "1 ckUSDC".to_string(),
-            realized_profit: "1.1 ckUSDC".to_string(),
+            profit: "1.1 ckUSDC".to_string(),
             profit_delta: "+0.100".to_string(),
             round_trip_secs: "12".to_string(),
             note: None,
@@ -502,7 +502,7 @@ mod tests {
             swap_output: "0 ICP".to_string(),
             swapper: "unknown".to_string(),
             expected_profit: "0 ICP".to_string(),
-            realized_profit: "0 ICP".to_string(),
+            profit: "0 ICP".to_string(),
             profit_delta: "+0.000".to_string(),
             round_trip_secs: "-".to_string(),
             note: None,
@@ -536,7 +536,7 @@ mod tests {
             swap_output: "1.1 ICP".to_string(),
             swapper: "mexc".to_string(),
             expected_profit: "0.1 ICP".to_string(),
-            realized_profit: "0.1 ICP".to_string(),
+            profit: "0.1 ICP".to_string(),
             profit_delta: "+0.000".to_string(),
             round_trip_secs: "3".to_string(),
             note: None,

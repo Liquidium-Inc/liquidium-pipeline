@@ -75,45 +75,39 @@ impl FundingBudget {
         }
         let ledger = debt_ledger(candidate)?;
         let mut supply_block = None;
-        for full_target in [true, false] {
-            for source in self.config.preference() {
-                let (funding, available, fee) = match source {
-                    FundingSource::Wallet => {
-                        let balance = self.wallet.get(&ledger).cloned().unwrap_or_default();
-                        let available = crate::utils::nat_saturating_sub(&balance, &candidate.wallet_fee_budget);
-                        (SelectedFunding::Wallet, available, candidate.wallet_fee_budget.clone())
+        let mut best: Option<FundingSelection> = None;
+        for source in self.config.preference() {
+            let (funding, available, fee) = match source {
+                FundingSource::Wallet => {
+                    let balance = self.wallet.get(&ledger).cloned().unwrap_or_default();
+                    let available = crate::utils::nat_saturating_sub(&balance, &candidate.wallet_fee_budget);
+                    (SelectedFunding::Wallet, available, candidate.wallet_fee_budget.clone())
+                }
+                FundingSource::Supply => match self.supply_capacity(candidate, ledger) {
+                    // Charges both refill fees to profit without reducing the available repayment.
+                    Ok((profile, capacity)) => (
+                        SelectedFunding::Supply { profile },
+                        capacity,
+                        candidate.debt_asset.fee() * 2u8,
+                    ),
+                    Err(reason) => {
+                        supply_block = Some(reason);
+                        continue;
                     }
-                    FundingSource::Supply => match self.supply_capacity(candidate, ledger) {
-                        Ok((profile, capacity)) => {
-                            // Charges both refill fees to profit without reducing the available repayment.
-                            (
-                                SelectedFunding::Supply { profile },
-                                capacity,
-                                candidate.debt_asset.fee() * 2u8,
-                            )
-                        }
-                        Err(reason) => {
-                            supply_block = Some(reason);
-                            continue;
-                        }
-                    },
-                };
-                if full_target && available < candidate.target {
-                    continue;
-                }
-                let repayment = candidate.target.clone().min(available);
-                if repayment == 0u8 {
-                    continue;
-                }
-                return Ok(FundingSelection {
-                    funding,
-                    partial: repayment < candidate.target,
-                    repayment: ChainTokenAmount::from_raw(candidate.debt_asset.clone(), repayment),
-                    funding_fee: fee,
-                });
+                },
+            };
+            let repayment = candidate.target.clone().min(available);
+            if repayment == 0u8 || best.as_ref().is_some_and(|saved| saved.repayment.value >= repayment) {
+                continue;
             }
+            best = Some(FundingSelection {
+                funding,
+                partial: repayment < candidate.target,
+                repayment: ChainTokenAmount::from_raw(candidate.debt_asset.clone(), repayment),
+                funding_fee: fee,
+            });
         }
-        Err(FundingSelectionError::Insufficient { supply: supply_block })
+        best.ok_or(FundingSelectionError::Insufficient { supply: supply_block })
     }
 
     /// Reserves only a finalized quote and rejects stale selections before changing either budget.

@@ -1,14 +1,14 @@
-//! Advances saved manual supply operations from the execution worker.
+//! Advances manual operations and automatic refills from the execution worker.
 use super::{share_position_adapter::LendingSharePositions, supply_lock};
 use crate::{
     context::PipelineContext,
-    persistance::{sqlite::SqliteWalStore, supply_records::SupplyPayoutConflict},
+    persistance::{WithdrawalNetwork, sqlite::SqliteWalStore},
 };
 use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -19,27 +19,35 @@ mod commands;
 mod deposit;
 #[path = "supply/deposit_credit.rs"]
 mod deposit_credit;
+pub(crate) use deposit_credit::first_event_at_or_after;
 #[path = "supply/holding_recovery.rs"]
 mod holding_recovery;
+#[path = "supply/ingress.rs"]
+mod ingress;
+pub(crate) use ingress::WithdrawalAttempt;
 #[path = "supply/prepare.rs"]
 mod prepare;
+#[path = "supply/refill.rs"]
+mod refill;
+pub use refill::resupply_destination;
 #[path = "supply/state.rs"]
 mod state;
 #[path = "supply/withdraw.rs"]
 mod withdraw;
 
-pub use state::{SupplyAction, SupplyCommand, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet};
 #[cfg(test)]
 pub(crate) use deposit::send_deposit_funding;
+pub use state::{SupplyAction, SupplyCommand, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet};
 
 const OPERATION_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const TICK_BUDGET: Duration = Duration::from_secs(60);
-const RESUPPLY_START_BUDGET: Duration = Duration::from_secs(10);
 const OPERATION_REVIEW_SECS: i64 = 3_600;
-const CLOCK_MARGIN_SECS: i64 = 120;
+pub(crate) const CLOCK_MARGIN_SECS: i64 = 120;
+/// Covers Lending's full acceptance window even when the signer uses a shorter lifetime.
+pub(crate) const WITHDRAW_LOOKBACK_SECS: i64 = 300 + CLOCK_MARGIN_SECS;
 const LEDGER_WINDOW_SECS: i64 = 86_400;
 
-fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {
+pub(crate) fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {
     receipt
         .trim()
         .replace('_', "")
@@ -52,15 +60,30 @@ pub struct SupplyOperations {
     wal: Arc<SqliteWalStore>,
     positions: LendingSharePositions<ic_agent::Agent>,
     history: Arc<IndexLedgerHistory<ic_agent::Agent>>,
-    resupply_cursor: AtomicI64,
+    resupply_cursor: AtomicUsize,
+    operation_cursor: AtomicUsize,
 }
 
 impl SupplyOperations {
+    pub(crate) fn withdrawal_network(&self) -> WithdrawalNetwork {
+        WithdrawalNetwork::from_config(&self.ctx.config)
+    }
+
+    pub(crate) async fn recover_payouts(&self, watchdog: &dyn crate::watchdog::Watchdog) -> anyhow::Result<()> {
+        crate::stages::share_withdraw_watcher::payout_recovery::tick(
+            self.wal.as_ref(),
+            self.ctx.agent.as_ref(),
+            &self.withdrawal_network(),
+            watchdog,
+            crate::utils::now_ts(),
+        )
+        .await
+    }
+
     pub fn new(ctx: Arc<PipelineContext>, wal: Arc<SqliteWalStore>) -> Arc<Self> {
         let history = Arc::new(IndexLedgerHistory::new(ctx.agent.clone()));
         let positions = LendingSharePositions::new(
             ctx.agent.clone(),
-            history.clone(),
             ctx.config.lending_canister,
             ctx.config.liquidator_principal,
         );
@@ -69,7 +92,8 @@ impl SupplyOperations {
             wal,
             positions,
             history,
-            resupply_cursor: AtomicI64::new(0),
+            resupply_cursor: AtomicUsize::new(0),
+            operation_cursor: AtomicUsize::new(0),
         })
     }
 
@@ -96,52 +120,43 @@ impl SupplyOperations {
     /// Advances pending operations within one execution-worker cycle.
     pub async fn tick(&self) -> anyhow::Result<()> {
         let started = Instant::now();
-        if let Err(error) = crate::outbound::main_wallet::recover(&self.ctx, &self.wal).await {
-            tracing::warn!(%error, "Main withdrawal recovery failed");
+        let (wallets, refills, pending) = tokio::join!(
+            crate::outbound::main_wallet::recover(&self.ctx, &self.wal),
+            self.refill_balances(),
+            self.step_pending(started),
+        );
+        if let Err(error) = wallets {
+            tracing::warn!(%error, "Wallet withdrawal recovery failed");
         }
-        self.start_queued_resupplies().await?;
-        for saved in self.wal.active_supply_operations()? {
-            if !saved.can_advance() {
-                continue;
-            }
-            // Includes time spent waiting for the pool lock in this cycle's budget.
-            let remaining = TICK_BUDGET.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                break;
-            }
-            self.step(saved, remaining.min(OPERATION_STEP_TIMEOUT)).await?;
+        if let Err(error) = refills {
+            tracing::warn!(%error, "Resupply balance scan failed");
         }
-        Ok(())
+        pending
     }
 
-    /// Visits queued refills in bounded pages so busy pools leave time for other supply work.
-    async fn start_queued_resupplies(&self) -> anyhow::Result<()> {
-        let started = Instant::now();
-        let page = self
-            .wal
-            .queued_resupply_after(self.resupply_cursor.load(Ordering::Relaxed))?;
-        if page.is_empty() {
-            self.resupply_cursor.store(0, Ordering::Relaxed);
+    /// Rotates the starting operation so repeated timeouts cannot starve the rest of the journal.
+    async fn step_pending(&self, started: Instant) -> anyhow::Result<()> {
+        use futures::{stream, StreamExt};
+        let mut operations = self.wal.active_supply_operations()?;
+        operations.retain(|op| op.can_advance());
+        if operations.is_empty() {
+            return Ok(());
         }
-        for (cursor, deposit) in page {
-            let remaining = RESUPPLY_START_BUDGET.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                break;
-            }
-            self.resupply_cursor.store(cursor, Ordering::Relaxed);
-            let pool = deposit.proceeds.pool;
-            let Ok(_guard) =
-                tokio::time::timeout(remaining.min(Duration::from_secs(1)), supply_lock::acquire(pool)).await
-            else {
-                continue;
-            };
-            if deposit.proceeds.owner == self.ctx.config.liquidator_principal
-                && !self.wal.liquidation_supply_busy(pool, true)?
-            {
-                self.wal
-                    .start_resupply(deposit, self.ctx.config.lending_canister, &self.ctx.config.ic_url)?;
-            }
-        }
+        let start = self.operation_cursor.load(Ordering::Relaxed) % operations.len();
+        operations.rotate_left(start);
+        stream::iter(operations)
+            .for_each_concurrent(4, |saved| async move {
+                let remaining = TICK_BUDGET.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return;
+                }
+                self.operation_cursor.fetch_add(1, Ordering::Relaxed);
+                let id = saved.request.id.clone();
+                if let Err(error) = self.step(saved, remaining.min(OPERATION_STEP_TIMEOUT)).await {
+                    tracing::warn!(operation_id = %id, %error, "Supply operation step failed");
+                }
+            })
+            .await;
         Ok(())
     }
 
@@ -167,56 +182,52 @@ impl SupplyOperations {
             operation = reload_timed_out_operation(&self.wal, &saved.request.id)?;
         }
         if let Err(error) = self.wal.save_supply_operation(&operation) {
-            if error.is::<crate::persistance::main_wallet::MainWalletHold>() {
+            if error.is::<crate::persistance::main_transfers::WalletHold>() {
                 tracing::debug!(operation_id = %saved.request.id, %error, "Deferring supply funding");
                 return Ok(());
             }
-            let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() else {
-                return Err(error);
-            };
-            let mut pending = self
-                .wal
-                .supply_operation(&saved.request.id)?
-                .ok_or_else(|| anyhow::anyhow!("supply operation is missing from the journal"))?;
-            pending.park(conflict.to_string());
-            self.wal.save_supply_operation(&pending)?;
-            operation = pending;
+            return Err(error);
         }
         if operation.status() != saved.status() {
             tracing::info!(
                 operation_id = %operation.request.id,
                 pool = %operation.request.pool,
                 status = operation.status(),
-                "Manual supply operation changed status"
+                "Supply operation changed status"
             );
         }
         Ok(())
     }
 
+    fn matches_config(&self, operation: &SupplyOperation) -> bool {
+        let config = &self.ctx.config;
+        operation.matches_config(config.liquidator_principal, config.lending_canister, &config.ic_url)
+    }
+
     /// Stops on configuration changes and parks unresolved failures after the review deadline.
     async fn advance_operation(&self, operation: &mut SupplyOperation) {
-        if operation.owner != self.ctx.config.liquidator_principal
-            || operation.lending_canister != self.ctx.config.lending_canister
-            || operation.ic_url != self.ctx.config.ic_url
-        {
+        if !self.matches_config(operation) {
             operation.park("identity or network changed; restore the original configuration before rechecking");
+            return;
+        }
+        if operation.expire_unsent_refill() {
             return;
         }
         let Err(error) = self.advance_phase(operation).await else {
             return;
         };
         operation.note = Some(error);
-        if operation.review_due() && !matches!(operation.phase, SupplyPhase::NeedsReview { .. }) {
+        if operation.review_due() {
             operation.park("operation remains unresolved after one hour; inspect its receipts and recheck");
         }
     }
 
     /// Runs only the handler for the operation's saved phase.
     async fn advance_phase(&self, operation: &mut SupplyOperation) -> Result<(), String> {
-        match operation.phase {
+        match operation.effective_phase() {
             SupplyPhase::Queued => self.prepare(operation).await,
             SupplyPhase::Funding { .. } | SupplyPhase::Crediting { .. } => self.step_deposit(operation).await,
-            SupplyPhase::Withdrawing { .. } | SupplyPhase::AwaitingPayout { .. } => {
+            SupplyPhase::Withdrawing { .. } => {
                 self.step_withdrawal(operation).await
             }
             _ => Ok(()),

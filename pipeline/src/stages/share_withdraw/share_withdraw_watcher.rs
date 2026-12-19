@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use crate::finalizers::multi_venue::reference_price_usd;
 use crate::liquidation::share_position_adapter::{
-    PayoutQuery, SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawAccepted, WithdrawFailure,
+    SharePositions, WITHDRAW_EXPIRY_SECS, WithdrawAccepted, WithdrawFailure,
 };
 use crate::persistance::{LiqMetaWrapper, LiqResultRecord, OpenWithdraw, ResultStatus, ShareHolding, WalStore};
 use crate::utils::now_ts;
@@ -19,8 +19,8 @@ use crate::watchdog::{Watchdog, WatchdogEvent, noop_watchdog};
 
 #[path = "notices.rs"]
 mod notices;
-#[path = "payout_check.rs"]
-mod payout_check;
+#[path = "payout_recovery.rs"]
+pub(crate) mod payout_recovery;
 #[path = "row_updates.rs"]
 mod row_updates;
 #[path = "share_withdraw_utils.rs"]
@@ -30,20 +30,21 @@ mod withdraw_call;
 #[path = "withdraw_rules.rs"]
 mod withdraw_rules;
 
-/// The number of held rows that one tick reads. The next ticks take a larger backlog, oldest first.
+/// Limits the rows visited before the next tick resumes in ID order.
 const HELD_ROWS_PER_TICK: usize = 500;
-/// The number of operator rows that one tick reads, to find parked share rows.
-const PARKED_ROWS_PER_TICK: usize = 2_000;
 /// One tick starts no new row after this time. It is half of the worker's limit for the step.
 const TICK_BUDGET: Duration = Duration::from_secs(60);
-/// The step sends no withdraw below this many ledger fees. The pool cannot pay an amount that is not more than its fee.
-const MIN_WITHDRAW_FEES: u32 = 10;
+/// Returns the threshold at or below which the watcher skips a withdrawal.
+pub(crate) fn withdrawal_threshold(fee: Nat) -> Nat {
+    fee * 10u8
+}
+
 /// The wait before the next try, for example after the pool had no liquidity.
 const RETRY_SECS: i64 = 60;
 /// The wait after the canister refused a withdraw for a reason that can pass, for example a frozen pool.
 const REFUSED_RETRY_SECS: i64 = 300;
-/// A payout that is not on the ledger after this time goes to an operator.
-const PAYOUT_PARK_SECS: i64 = 3_600;
+/// Parks a holding when its Lending credit remains unknown for an hour.
+const SHARE_CREDIT_REVIEW_SECS: i64 = 3_600;
 /// The bot clock and the canister clock can differ by this much.
 const CLOCK_MARGIN_SECS: i64 = 120;
 /// The pause between two logs of the held totals.
@@ -51,6 +52,7 @@ const TOTALS_LOG_SECS: i64 = 60;
 
 pub struct ShareWithdrawWatcher<D: WalStore> {
     wal: Arc<D>,
+    supply: Option<Arc<crate::liquidation::supply_service::SupplyOperations>>,
     positions: Arc<dyn SharePositions>,
     /// Receives the tokens of a row that swaps.
     trader: Principal,
@@ -58,6 +60,7 @@ pub struct ShareWithdrawWatcher<D: WalStore> {
     liquidator: Principal,
     watchdog: Arc<dyn Watchdog>,
     announced: Mutex<HashSet<String>>,
+    exposure: Mutex<notices::Exposure>,
     totals_logged_at: Mutex<i64>,
 }
 
@@ -68,28 +71,24 @@ struct HeldRow {
     holding: ShareHolding,
 }
 
-/// The pools of one tick: the rows with shares left in each pool, and the pools with an open withdraw.
-struct PoolSlots {
-    /// Each pool has at most one open withdraw, because a two-step payout has no id to tell two payouts apart.
-    busy: HashSet<Principal>,
-}
-
-/// The share state of the rows that wait for an operator.
-struct ParkedHoldings {
-    holdings: Vec<ShareHolding>,
-}
-
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub fn new(wal: Arc<D>, positions: Arc<dyn SharePositions>, trader: Principal, liquidator: Principal) -> Self {
         Self {
             wal,
+            supply: None,
             positions,
             trader,
             liquidator,
             watchdog: noop_watchdog(),
             announced: Mutex::new(HashSet::new()),
+            exposure: Mutex::default(),
             totals_logged_at: Mutex::new(0),
         }
+    }
+
+    pub(crate) fn with_supply(mut self, supply: Arc<crate::liquidation::supply_service::SupplyOperations>) -> Self {
+        self.supply = Some(supply);
+        self
     }
 
     pub fn with_watchdog(mut self, watchdog: Arc<dyn Watchdog>) -> Self {
@@ -97,32 +96,45 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         self
     }
 
-    /// Moves every held row one step: checks an open payout, or starts a withdraw when the pool has liquidity.
+    /// Resumes after the last attempted row, including when a worker timeout interrupted the tick.
     pub async fn tick(&self) -> Result<(), String> {
         let started = Instant::now();
-        let rows = self
-            .wal
-            .list_by_status(ResultStatus::HeldAsShares, HELD_ROWS_PER_TICK)
-            .await
-            .map_err(|error| error.to_string())?;
+        let after = self.exposure.lock().expect("share cursor").after_id.clone();
+        let mut rows = self.held_page(after.clone()).await?;
+        if rows.is_empty() && after.is_some() {
+            self.finish_exposure();
+            rows = self.held_page(None).await?;
+        }
+        let full = rows.len() == HELD_ROWS_PER_TICK;
+        let last = rows.last().map(|row| row.id.clone());
         if rows.is_empty() {
             return Ok(());
         }
         let held = self.decode_held(rows).await;
-        self.log_totals(&held);
-        let mut pools = self.pool_slots(&held).await?;
-
+        let mut busy = self.wal.guarded_share_pools().await.map_err(|e| e.to_string())?;
         for mut entry in held {
-            // The worker stops this step at its time limit. Thus the step stops between rows, and not during a withdraw call.
             if started.elapsed() > TICK_BUDGET {
-                break;
+                return Ok(());
             }
+            self.exposure.lock().expect("share cursor").include(&entry);
             self.announce(&entry).await;
-            if let Err(error) = self.step(&mut entry, &mut pools).await {
+            if let Err(error) = self.step(&mut entry, &mut busy).await {
                 warn!(liq_id = %entry.row.id, "[shares] step failed: {error}");
             }
         }
+        if full {
+            self.exposure.lock().expect("share cursor").after_id = last;
+        } else {
+            self.finish_exposure();
+        }
         Ok(())
+    }
+
+    async fn held_page(&self, after: Option<String>) -> Result<Vec<LiqResultRecord>, String> {
+        self.wal
+            .list_by_status_after(ResultStatus::HeldAsShares, after, HELD_ROWS_PER_TICK)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Returns the held rows with their decoded state. A row without a readable share state goes to an operator.
@@ -141,85 +153,52 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         held
     }
 
-    /// Returns the pool slots of this tick, from the held rows and the parked rows.
-    async fn pool_slots(&self, held: &[HeldRow]) -> Result<PoolSlots, String> {
-        let parked = self.parked_holdings().await?;
-        // A parked row with an open withdraw keeps its pool busy, because its payout can still arrive.
-        let mut busy: HashSet<Principal> = parked
-            .holdings
-            .iter()
-            .filter(|holding| holding.open.is_some())
-            .map(|holding| holding.pool)
-            .collect();
-        busy.extend(
-            held.iter()
-                .filter(|entry| entry.holding.open.is_some())
-                .map(|entry| entry.holding.pool),
-        );
-        Ok(PoolSlots {
-            busy,
-        })
+    /// Skips a busy pool so the watcher can reach other positions.
+    async fn try_lock_pool(pool: Principal) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        tokio::time::timeout(Duration::from_secs(1), crate::liquidation::supply_lock::acquire(pool))
+            .await
+            .ok()
     }
 
-    /// Moves one held row one step, by the state of its open withdraw.
-    /// A row without an open withdraw starts one only when no other row of its pool has one.
-    async fn step(&self, entry: &mut HeldRow, pools: &mut PoolSlots) -> Result<(), String> {
+    /// Recovers a pending debit or starts a withdrawal when no unbounded debit can consume its shares.
+    async fn step(&self, entry: &mut HeldRow, busy: &mut HashSet<Principal>) -> Result<(), String> {
         let pool = entry.holding.pool;
-        let _supply_guard = crate::liquidation::supply_lock::acquire(pool).await;
-        if self.wal.manual_supply_busy(pool).await.map_err(|e| e.to_string())? {
-            return Ok(());
-        }
         match entry.holding.open.clone() {
-            Some(OpenWithdraw::Accepted {
-                outflow_id,
-                amount,
-                after_index,
-                at,
-            }) => self.check_payout(entry, outflow_id, amount, after_index, at).await,
+            Some(OpenWithdraw::LegacyAccepted { outflow_id, amount, at }) => {
+                self.resume_accepted(entry, outflow_id, amount, at).await
+            }
             Some(OpenWithdraw::Submitting {
                 amount,
                 expiry_timestamp,
                 ..
             }) => self.review_unknown_withdraw(entry, amount, expiry_timestamp).await,
-            None if pools.busy.contains(&pool) => Ok(()),
+            None if entry.holding.withdrawn != 0u8 && entry.holding.remaining() <= Self::min_withdraw(entry) => {
+                self.release(entry).await
+            }
+            None if busy.contains(&pool) => Ok(()),
             None => {
-                // Leaves new withdrawals waiting while an unresolved liquidation can change the share count.
-                let share_change_pending = self
-                    .wal
-                    .pending_supply_share_change(pool)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if share_change_pending {
+                let Some(_guard) = Self::try_lock_pool(pool).await else {
+                    return Ok(());
+                };
+                if self.supply.is_none()
+                    && entry.holding.earmarked_shares.is_none()
+                    && self
+                        .wal
+                        .pending_supply_share_change(pool)
+                        .await
+                        .map_err(|error| error.to_string())?
+                {
                     return Ok(());
                 }
                 let started = self.start_withdraw(entry).await;
                 // Only a row whose withdraw started takes the pool.
                 // A row that waits leaves the pool to the next row.
-                if entry.holding.open.is_some() {
-                    pools.busy.insert(pool);
+                if entry.holding.needs_pool_guard() {
+                    busy.insert(pool);
                 }
                 started
             }
         }
-    }
-
-    /// Returns the share state of every row that waits for an operator.
-    async fn parked_holdings(&self) -> Result<ParkedHoldings, String> {
-        let parked = self
-            .wal
-            .list_by_status(ResultStatus::OperatorRequired, PARKED_ROWS_PER_TICK)
-            .await
-            .map_err(|error| error.to_string())?;
-        let page_is_full = parked.len() >= PARKED_ROWS_PER_TICK;
-        if page_is_full {
-            warn!("[shares] more than {PARKED_ROWS_PER_TICK} operator rows; a parked share row may be missed");
-        }
-        let holdings = parked
-            .iter()
-            .filter_map(|row| decode_receipt_wrapper(row).ok().flatten())
-            .filter_map(|wrapper| wrapper.share_holding)
-            .collect();
-        Ok(ParkedHoldings { holdings })
     }
 }
 

@@ -51,6 +51,7 @@ pub(super) fn draw_configuration(f: &mut Frame<'_>, area: Rect, app: &App) {
             " Wallet accounts ",
             vec![
                 configuration_field("Liquidator ICP", config.liquidator_principal.clone()),
+                configuration_field("Resupply ICP", config.resupply_principal.clone()),
                 configuration_field("Trader ICP", config.trader_principal.clone()),
                 configuration_field("Liquidator EVM", config.evm_address.clone()),
                 configuration_field("Liquidator Solana", config.solana_address.clone()),

@@ -27,6 +27,7 @@ pub async fn funds() -> Result<(), String> {
     if plain_logs {
         info!(
             main_icp_principal = %ctx.config.liquidator_principal.to_text(),
+            resupply_icp_principal = %ctx.config.resupply_principal.to_text(),
             trader_icp_principal = %ctx.config.trader_principal.to_text(),
             recovery_account = %recovery_account,
             evm_address = %ctx.evm_address,
@@ -36,11 +37,16 @@ pub async fn funds() -> Result<(), String> {
         );
         info!("Recovery account holds seized collateral from failed swaps.");
     } else {
-        println!("\n=== Balances (Main | Trader | Recovery | Bridge) ===");
+        println!("\n=== Balances (Main | Resupply | Trader | Recovery | Bridge) ===");
         println!(
             "{: <HEADER_LABEL_WIDTH$}: {}",
             "Main ICP principal",
             ctx.config.liquidator_principal.to_text()
+        );
+        println!(
+            "{: <HEADER_LABEL_WIDTH$}: {}",
+            "Resupply ICP principal",
+            ctx.config.resupply_principal.to_text()
         );
         println!(
             "{: <HEADER_LABEL_WIDTH$}: {}",
@@ -69,13 +75,21 @@ pub async fn funds() -> Result<(), String> {
 
     let asset_ids: Vec<AssetId> = ctx.registry.all().into_iter().map(|(id, _)| id).collect();
 
-    let (main_results, trader_results, recovery_results, bridge_results) = tokio::join!(
+    let (main_results, resupply_results, trader_results, recovery_results, bridge_results) = tokio::join!(
         ctx.main_service.sync_assets(&asset_ids),
+        ctx.resupply_service.sync_assets(&asset_ids),
         ctx.trader_service.sync_assets(&asset_ids),
         ctx.recovery_service.sync_assets(&asset_ids),
         ctx.bridge_service.sync_assets(&asset_ids),
     );
 
+    let resupply_cell = |idx: usize| {
+        if asset_ids[idx].chain.eq_ignore_ascii_case("icp") {
+            format_balance_result(resupply_results.get(idx))
+        } else {
+            "n/a".to_string()
+        }
+    };
     if plain_logs {
         for (idx, asset_id) in asset_ids.iter().enumerate() {
             let main_cell = format_balance_result(main_results.get(idx));
@@ -86,6 +100,7 @@ pub async fn funds() -> Result<(), String> {
             info!(
                 asset = %asset_id,
                 main = %main_cell,
+                resupply = %resupply_cell(idx),
                 trader = %trader_cell,
                 recovery = %recovery_cell,
                 bridge = %bridge_cell,
@@ -101,6 +116,7 @@ pub async fn funds() -> Result<(), String> {
     table.set_titles(Row::new(vec![
         Cell::new("Asset (chain:address:symbol)"),
         Cell::new("Main"),
+        Cell::new("Resupply"),
         Cell::new("Trader"),
         Cell::new("Recovery"),
         Cell::new("Bridge"),
@@ -115,6 +131,7 @@ pub async fn funds() -> Result<(), String> {
         table.add_row(Row::new(vec![
             Cell::new(&asset_id.to_string()),
             Cell::new(&main_cell),
+            Cell::new(&resupply_cell(idx)),
             Cell::new(&trader_cell),
             Cell::new(&recovery_cell),
             Cell::new(&bridge_cell),

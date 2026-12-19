@@ -161,6 +161,7 @@ impl Fixture {
     async fn age_open_withdraw(&self, id: &str, secs: i64) {
         let (mut row, mut wrapper) = self.row(id).await;
         match wrapper.share_holding.as_mut().unwrap().open.as_mut().unwrap() {
+            OpenWithdraw::LegacyAccepted { .. } => panic!("expected a pending withdrawal"),
             OpenWithdraw::Submitting {
                 at, expiry_timestamp, ..
             } => {
@@ -169,7 +170,6 @@ impl Fixture {
                     *expiry = expiry.saturating_sub(secs as u64);
                 }
             }
-            OpenWithdraw::Accepted { at, .. } => *at -= secs,
         }
         encode_meta(&mut row, &wrapper).unwrap();
         self.wal.upsert_result(row).await.unwrap();
@@ -188,8 +188,12 @@ fn position(native: u64, shares: u64) -> SharePosition {
     }
 }
 
-/// A pool that can pay, with a position of `deposited` and a destination whose newest transaction is 500.
+/// Provides a pool with the requested liquidity and position.
 fn liquid_pool(liquidity: u64, deposited: u64) -> MockSharePositions {
+    indexed_pool(liquidity, deposited, None)
+}
+
+fn indexed_pool(liquidity: u64, deposited: u64, index: Option<Nat>) -> MockSharePositions {
     let mut positions = MockSharePositions::new();
     positions
         .expect_available_liquidity()
@@ -197,11 +201,11 @@ fn liquid_pool(liquidity: u64, deposited: u64) -> MockSharePositions {
     positions
         .expect_confirmed_position()
         .returning(move |_, _, ledger| {
-            let position = position(deposited, SHARES);
+            let mut position = position(deposited, SHARES);
+            position.lending_index = index.clone();
             assert_eq!(ledger, position.ledger);
             Ok(position)
         });
-    positions.expect_newest_index().returning(|_, _| Ok(500));
     positions
 }
 
@@ -215,19 +219,14 @@ fn accept(positions: &mut MockSharePositions, expected_ask: u64, amount: u64, ou
             assert_eq!(ask, Nat::from(expected_ask));
             assert_eq!(destination, trader());
             Ok(WithdrawAccepted {
+                accepted_at: None,
                 outflow_id: outflow_id.to_string(),
                 amount: Nat::from(amount),
             })
         });
 }
 
-fn payout(arrived: Option<u64>) -> MockSharePositions {
-    let mut positions = MockSharePositions::new();
-    positions
-        .expect_arrived()
-        .returning(move |_| Ok(arrived.map(Nat::from)));
-    positions
-}
-
+mod payout_recovery;
+mod trader;
 mod withdraw_flows;
 mod withdraw_rules;

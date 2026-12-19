@@ -1,8 +1,13 @@
 use async_trait::async_trait;
+use candid::{Nat, Principal};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{persistance::WalStore, stages::executor::ExecutionReceipt, swappers::model::SwapExecution};
+use crate::{
+    persistance::{LiqMetaWrapper, LiqResultRecord, WalStore},
+    stages::executor::ExecutionReceipt,
+    swappers::model::SwapExecution,
+};
 
 /// Why a finalization failed, and what the pipeline must do about the row.
 ///
@@ -12,6 +17,15 @@ use crate::{persistance::WalStore, stages::executor::ExecutionReceipt, swappers:
 /// row is scheduled.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FinalizerError {
+    /// Defers a quote when Trader can no longer fund it.
+    #[error("{0}")]
+    TraderUnavailable(String),
+    /// Retries a journal failure before any route has started.
+    #[error("{0}")]
+    RoutePersistence(String),
+    /// Parks invalid swap inputs before committing any funds.
+    #[error("{0}")]
+    InvalidRoute(String),
     /// A transient failure. Retry until the budget runs out.
     #[error("{0}")]
     Retryable(String),
@@ -102,6 +116,9 @@ impl FinalizerError {
     /// The variant name alone, for logs that already print the message.
     pub fn kind(&self) -> &'static str {
         match self {
+            FinalizerError::RoutePersistence(_) => "RoutePersistence",
+            FinalizerError::InvalidRoute(_) => "InvalidRoute",
+            FinalizerError::TraderUnavailable(_) => "TraderUnavailable",
             FinalizerError::Retryable(_) => "Retryable",
             FinalizerError::VenueCustody(_) => "VenueCustody",
             FinalizerError::NoRoute(_) => "NoRoute",
@@ -114,7 +131,10 @@ impl FinalizerError {
 
     pub fn message(&self) -> &str {
         match self {
-            FinalizerError::Retryable(message)
+            FinalizerError::RoutePersistence(message)
+            | FinalizerError::InvalidRoute(message)
+            | FinalizerError::TraderUnavailable(message)
+            | FinalizerError::Retryable(message)
             | FinalizerError::VenueCustody(message)
             | FinalizerError::NoRoute(message)
             | FinalizerError::RecoveryPreparation(message)
@@ -126,7 +146,40 @@ impl FinalizerError {
 }
 
 #[async_trait]
+pub trait RouteCommit: Sync {
+    /// Checks the saved intermediate credit before a committed route spends it.
+    async fn check_hop(&self, id: &str, ledger: Principal, amount: &Nat) -> Result<(), String>;
+
+    /// Saves the first route only after checking that its funds are still available.
+    async fn commit(&self, row: &mut LiqResultRecord, plan: &LiqMetaWrapper) -> Result<(), FinalizerError>;
+}
+
+#[async_trait]
 pub trait Finalizer: Send + Sync {
-    async fn finalize(&self, wal: &dyn WalStore, receipt: ExecutionReceipt)
-    -> Result<FinalizerResult, FinalizerError>;
+    async fn finalize_with(
+        &self,
+        wal: &dyn WalStore,
+        receipt: ExecutionReceipt,
+        routes: &dyn RouteCommit,
+    ) -> Result<FinalizerResult, FinalizerError>;
+
+    #[cfg(test)]
+    async fn finalize(&self, wal: &dyn WalStore, receipt: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+        self.finalize_with(wal, receipt, &wal).await
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl RouteCommit for &dyn WalStore {
+    async fn check_hop(&self, _: &str, _: Principal, _: &Nat) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn commit(&self, row: &mut LiqResultRecord, plan: &LiqMetaWrapper) -> Result<(), FinalizerError> {
+        row.updated_at = crate::utils::now_ts();
+        crate::wal::encode_meta(row, plan)?;
+        self.upsert_result(row.clone()).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }

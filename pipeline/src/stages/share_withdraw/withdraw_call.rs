@@ -5,12 +5,10 @@ use crate::liquidation::share_position_adapter::{SharePosition, ledger_of};
 
 /// A withdraw whose intent is saved, ready for the call.
 struct SavedIntent {
+    update: Option<ic_agent::agent::signed::SignedUpdate>,
     amount: Nat,
     destination: Principal,
     expiry_timestamp: u64,
-    /// The newest ledger transaction of the destination before the call.
-    after_index: u64,
-    at: i64,
 }
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
@@ -20,6 +18,30 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         let now = now_ts();
         // The step checks the wait before the reads. A waiting row then costs no canister call.
         if now < entry.holding.next_try_at {
+            return Ok(());
+        }
+        if let Some(service) = &self.supply
+            && entry.holding.earmarked_shares.is_none()
+            && entry.holding.withdrawn == 0u8
+            && let Some(result) = &entry.wrapper.receipt.liquidation_result
+        {
+            let previous = entry.holding.share_event_cursor;
+            service
+                .attribute_shares(result.id, result.timestamp, &mut entry.holding)
+                .await?;
+            if entry.holding.earmarked_shares.is_none() && entry.holding.share_event_cursor == previous {
+                let reason = "no matching Lending share credit at the end of event history";
+                if now.saturating_sub(entry.holding.held_since) >= SHARE_CREDIT_REVIEW_SECS {
+                    return self.park(entry, "share credit", reason.into()).await;
+                }
+                return self.wait(entry, reason, RETRY_SECS).await;
+            }
+            self.save(entry).await?;
+            if entry.holding.earmarked_shares.is_none() {
+                return Ok(());
+            }
+        }
+        if self.retain_supply(entry).await? {
             return Ok(());
         }
         let (step, position) = self.next_step(entry).await?;
@@ -34,7 +56,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     }
 
     /// Returns the next step of the row by the withdraw rules, and the position that the rules used.
-    async fn next_step(&self, entry: &HeldRow) -> Result<(WithdrawStep, SharePosition), String> {
+    async fn next_step(&self, entry: &mut HeldRow) -> Result<(WithdrawStep, SharePosition), String> {
         let pool = entry.holding.pool;
         let ledger = ledger_of(&entry.wrapper.receipt.request.collateral_asset)?;
         let liquidity = self.positions.available_liquidity(pool).await?;
@@ -42,9 +64,31 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             .positions
             .confirmed_position(entry.holding.profile, pool, ledger)
             .await?;
+        let min_withdraw = Self::min_withdraw(entry);
+        let mut remaining = entry.holding.remaining();
+        if remaining > min_withdraw
+            && let Some(held) = &entry.holding.earmarked_shares
+        {
+            let available = if *held == 0u8 {
+                Nat::from(0u8)
+            } else if let Some(index) = position.normalized_lending_index() {
+                let value = held.clone() * index.clone() / liquidium_pipeline_core::ray_math::RAY;
+                entry.holding.withdrawal_index = Some(index);
+                value
+            } else if position.native <= min_withdraw {
+                return Ok((WithdrawStep::ParkShortPosition, position));
+            } else {
+                return Err("missing lending index".into());
+            };
+            if available <= min_withdraw {
+                // Drops only the rounding difference before reporting the remaining supplied dust.
+                entry.holding.written_off += remaining.clone() - available.clone();
+            }
+            remaining = remaining.min(available);
+        }
         let step = next_withdraw(&WithdrawInputs {
-            remaining: entry.holding.remaining(),
-            min_withdraw: Self::min_withdraw(entry),
+            remaining,
+            min_withdraw,
             liquidity,
             position_value: position.native.clone(),
         });
@@ -61,7 +105,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         self.park(entry, "withdraw", note).await
     }
 
-    /// Saves the withdraw as `Submitting` before the call, with the share count and the newest ledger index.
+    /// Saves the signed intent and position before submitting a withdrawal.
     /// The next tick then sees a crash or a lost reply.
     async fn save_intent(
         &self,
@@ -71,59 +115,165 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         at: i64,
     ) -> Result<SavedIntent, String> {
         let destination = self.destination(entry);
-        let token = entry.wrapper.receipt.request.collateral_asset.clone();
-        let after_index = self.positions.newest_index(token, destination).await?;
         let expiry_timestamp = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
+        let (update, attempt) = if let Some(service) = &self.supply {
+            let signed = service.sign_withdrawal(
+                entry.holding.profile,
+                entry.holding.pool,
+                amount.clone(),
+                destination,
+                expiry_timestamp,
+            )?;
+            let attempt = crate::persistance::HoldingAttempt::Signed {
+                network: service.withdrawal_network(),
+                id: signed.request_id,
+                profile: entry.holding.profile,
+                pool: entry.holding.pool,
+                destination,
+                expiry: expiry_timestamp,
+            };
+            (Some(signed), Some(attempt))
+        } else {
+            (None, None)
+        };
+        entry.holding.withdrawal_ingress = update.as_ref().map(|update| update.request_id);
         entry.holding.open = Some(OpenWithdraw::Submitting {
             amount: amount.clone(),
             shares_before,
             expiry_timestamp: Some(expiry_timestamp),
-            after_index,
             at,
         });
-        self.save(entry).await?;
+        self.persist_holding(entry, ResultStatus::HeldAsShares, None, attempt)
+            .await?;
         Ok(SavedIntent {
+            update,
             amount,
             destination,
             expiry_timestamp,
-            after_index,
-            at,
         })
     }
 
     /// Calls the canister, and records the withdraw or its failure.
     async fn call_withdraw(&self, entry: &mut HeldRow, intent: SavedIntent) -> Result<(), String> {
-        let call = self
-            .positions
-            .withdraw(
-                entry.holding.profile,
-                entry.holding.pool,
-                intent.amount.clone(),
-                intent.destination,
-                intent.expiry_timestamp,
-            )
-            .await;
+        let call = if let (Some(service), Some(update)) = (&self.supply, &intent.update) {
+            service.send_withdrawal(update).await
+        } else {
+            self.positions
+                .withdraw(
+                    entry.holding.profile,
+                    entry.holding.pool,
+                    intent.amount.clone(),
+                    intent.destination,
+                    intent.expiry_timestamp,
+                )
+                .await
+        };
         match call {
             Ok(accepted) => self.record_accepted(entry, accepted, &intent).await,
             Err(failure) => self.record_failure(entry, failure).await,
         }
     }
 
-    /// Saves a withdraw that the canister accepted, with its id. The next ticks look for its payout.
+    pub(super) async fn recover_withdrawal(&self, entry: &mut HeldRow) -> Result<bool, String> {
+        let Some(OpenWithdraw::Submitting {
+            amount,
+            shares_before,
+            expiry_timestamp,
+            ..
+        }) = entry.holding.open.clone()
+        else {
+            return Ok(false);
+        };
+        let Some(service) = &self.supply else { return Ok(false) };
+        let Some(id) = &entry.holding.withdrawal_ingress else {
+            return Ok(false);
+        };
+        let Some(result) = service
+            .recover_withdrawal(crate::liquidation::supply_service::WithdrawalAttempt {
+                id,
+                key: crate::liquidation::supply_reservations::SupplyPositionKey {
+                    profile: entry.holding.profile,
+                    pool: entry.holding.pool,
+                },
+                destination: self.destination(entry),
+                amount: &amount,
+                shares_before: Some(&shares_before),
+                token: Some(&entry.wrapper.receipt.request.collateral_asset),
+                expiry: expiry_timestamp,
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+        let intent = SavedIntent {
+            amount,
+            destination: self.destination(entry),
+            expiry_timestamp: expiry_timestamp.unwrap_or_default(),
+            update: None,
+        };
+        match result {
+            Ok(accepted) => self.record_accepted(entry, accepted, &intent).await?,
+            Err(WithdrawFailure::Ambiguous(_)) => return Ok(false),
+            Err(error) => self.record_failure(entry, error).await?,
+        }
+        Ok(true)
+    }
+
+    /// Imports a previous watcher's accepted outflow without debiting its shares again.
+    pub(super) async fn resume_accepted(
+        &self,
+        entry: &mut HeldRow,
+        outflow_id: String,
+        amount: Nat,
+        at: i64,
+    ) -> Result<(), String> {
+        if amount == 0u8
+            || amount > entry.holding.withdrawn
+            || outflow_id.trim().is_empty()
+            || entry.holding.previous_proceeds.is_none()
+            || !entry.holding.withdrawals.is_empty()
+            || entry.holding.withdrawal_ingress.is_some()
+        {
+            return self.park(entry, "withdraw", "inconsistent saved outflow".into()).await;
+        }
+        let slice = crate::persistance::AcceptedWithdrawal::new(
+            &WithdrawAccepted {
+                outflow_id,
+                amount,
+                accepted_at: Some(at),
+            },
+            &entry.wrapper.receipt.request.collateral_asset,
+            entry.holding.pool,
+            self.destination(entry),
+            now_ts(),
+        )?;
+        entry.holding.withdrawals.push(slice);
+        entry.holding.open = None;
+        entry.holding.last_note = None;
+        if let Some(service) = &self.supply {
+            let import = crate::persistance::HoldingAttempt::Imported(service.withdrawal_network());
+            self.persist_holding(entry, ResultStatus::HeldAsShares, None, Some(import))
+                .await?;
+            if entry.holding.remaining() > Self::min_withdraw(entry) {
+                return Ok(());
+            }
+        }
+        self.finish_debit(entry).await
+    }
+
+    /// Saves the verified debit and releases a finished swap budget.
     async fn record_accepted(
         &self,
         entry: &mut HeldRow,
         accepted: WithdrawAccepted,
         intent: &SavedIntent,
     ) -> Result<(), String> {
-        entry.holding.withdrawn += accepted.amount.clone();
-        entry.holding.open = Some(OpenWithdraw::Accepted {
-            outflow_id: accepted.outflow_id.clone(),
-            amount: accepted.amount.clone(),
-            after_index: intent.after_index,
-            at: intent.at,
-        });
-        entry.holding.last_note = None;
+        entry.holding.record_withdrawal(
+            &accepted,
+            &entry.wrapper.receipt.request.collateral_asset,
+            intent.destination,
+            now_ts(),
+        )?;
         info!(
             event = "share_withdraw_accepted",
             liq_id = %entry.row.id,
@@ -133,6 +283,15 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             destination = %intent.destination,
             "[shares] 📤 withdraw accepted"
         );
+        self.finish_debit(entry).await
+    }
+
+    async fn finish_debit(&self, entry: &mut HeldRow) -> Result<(), String> {
+        entry.holding.open = None;
+        entry.holding.last_note = None;
+        if entry.holding.remaining() <= Self::min_withdraw(entry) {
+            return self.release(entry).await;
+        }
         self.save(entry).await
     }
 
@@ -155,5 +314,35 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
                 Ok(())
             }
         }
+    }
+
+    /// Parks an unknown withdrawal after its signed expiry and clock margin.
+    pub(super) async fn review_unknown_withdraw(
+        &self,
+        entry: &mut HeldRow,
+        amount: Nat,
+        expiry_timestamp: Option<u64>,
+    ) -> Result<(), String> {
+        if self.recover_withdrawal(entry).await? {
+            return Ok(());
+        }
+        let Some(expiry_timestamp) = expiry_timestamp else {
+            return self
+                .park(
+                    entry,
+                    "withdraw",
+                    "the unknown withdraw has no saved signed expiry; its outcome needs operator reconciliation"
+                        .to_string(),
+                )
+                .await;
+        };
+        if now_ts().max(0) as u64 <= expiry_timestamp.saturating_add(CLOCK_MARGIN_SECS as u64) {
+            return Ok(());
+        }
+        let note = format!(
+            "the outcome of the expired withdrawal of {} is unknown. Check Lending for its outflow before answering `landed <withdraw id>` or `absent`",
+            Self::shown(entry, &amount)
+        );
+        self.park(entry, "withdraw", note).await
     }
 }

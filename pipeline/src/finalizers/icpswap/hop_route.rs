@@ -15,7 +15,9 @@ use tracing::warn;
 
 use super::finalizer::{IcpswapFinalizer, RETRY_COOLDOWN_NANOS};
 use crate::{
-    finalizers::multi_venue::{OperatorQuestion, VenueAmountError, VenuePlanningContext, VenueRoutePreview},
+    finalizers::multi_venue::{
+        OperatorQuestion, VenueAmountError, VenueLegCheckpoint, VenuePlanningContext, VenueRoutePreview,
+    },
     outbound::driver::OperatorDecision,
     persistance::{VenueExecutionState, VenueLegStatus},
     swappers::{
@@ -23,10 +25,13 @@ use crate::{
             VENUE_ID,
             identity::IcpswapExecutionIdentity,
             listed_paths,
-            plan::{amount_out_minimum, net_forwarded_output},
+            plan::{amount_out_minimum, input_fee_budget, net_forwarded_output},
             state::POOL_CLOSED_RETRY_NANOS,
+            types::{
+                IcpswapExecutionPlan, IcpswapExecutionState, IcpswapQuoteError, IcpswapRoutePreview, IcpswapSettlementKind,
+                IcpswapStep,
+            },
             unsupported_pair,
-            types::{IcpswapExecutionPlan, IcpswapExecutionState, IcpswapQuoteError, IcpswapRoutePreview, IcpswapStep},
         },
         model::{SwapExecution, SwapQuote, SwapRequest, adverse_price_impact_bps},
     },
@@ -222,6 +227,54 @@ impl IcpswapLegState {
             }
         }
     }
+}
+
+/// Tracks the pay token of the current hop and its output before the next hop starts.
+pub(crate) fn trader_budget(execution: &VenueExecutionState, ledger: Principal) -> Result<Option<Nat>, String> {
+    let leg = IcpswapLegState::decode(execution)?;
+    let state = leg.current();
+    if let IcpswapLegState::Route(route) = &leg {
+        if !route.is_last_step()
+            && state.plan.token_out == ledger
+            && (state.step == IcpswapStep::Completed
+                || matches!(
+                    state.settlement.kind,
+                    Some(IcpswapSettlementKind::Output | IcpswapSettlementKind::OutputRecovery)
+                ))
+        {
+            let transfer = &state.settlement.transfer;
+            if let Some(amount) = transfer.credited_amount.clone()
+            {
+                return Ok(Some(amount));
+            }
+        }
+        if route.finished.iter().any(|step| step.state.plan.token_in == ledger) {
+            return Ok(Some(Nat::default()));
+        }
+    }
+    if state.plan.token_in != ledger {
+        return Ok(None);
+    }
+    let pending = state.operator_pending_step.unwrap_or(state.step);
+    let funded = state.funding.transfer.block_index.is_some()
+        || state.funding.transfer.credited_amount.is_some()
+        || !matches!(
+            pending,
+            IcpswapStep::Funding | IcpswapStep::FundingPending | IcpswapStep::OperatorRequired
+        );
+    Ok(Some(if funded {
+        Nat::default()
+    } else if pending == IcpswapStep::FundingPending
+        && let Some(args) = &state.funding.transfer.args
+    {
+        args.amount.clone()
+            + args
+                .fee
+                .clone()
+                .unwrap_or_else(|| state.plan.input_ledger_fee.value.clone())
+    } else {
+        state.plan.amount_in.value.clone() + input_fee_budget(&state.plan.input_ledger_fee.value)
+    }))
 }
 
 fn decode_payload<T: serde::de::DeserializeOwned>(execution: &VenueExecutionState) -> Result<T, String> {
@@ -618,11 +671,16 @@ impl IcpswapFinalizer {
     /// A plan that fails changes nothing but the wait: the route tries again
     /// after the cooldown and asks an operator once the attempts are spent.
     /// While each pool of the next pair is closed, the route waits 60 s and does not count an attempt.
-    pub(super) async fn plan_next_step(&self, route: &mut IcpswapRouteState, now_nanos: u64) -> bool {
+    pub(super) async fn plan_next_step(
+        &self,
+        route: &mut IcpswapRouteState,
+        now_nanos: u64,
+        checkpoint: &dyn VenueLegCheckpoint,
+    ) -> bool {
         if route.next_plan_at_nanos.is_some_and(|ready_at| now_nanos < ready_at) {
             return false;
         }
-        match self.next_step(route).await {
+        match self.next_step(route, checkpoint).await {
             Ok(next) => {
                 let done = std::mem::replace(&mut route.current, next);
                 route.finished.push(done);
@@ -674,7 +732,11 @@ impl IcpswapFinalizer {
     }
 
     /// Quotes the next pool on the amount the finished step credited.
-    async fn next_step(&self, route: &IcpswapRouteState) -> Result<IcpswapRouteStep, NextStepError> {
+    async fn next_step(
+        &self,
+        route: &IcpswapRouteState,
+        checkpoint: &dyn VenueLegCheckpoint,
+    ) -> Result<IcpswapRouteStep, NextStepError> {
         let done = &route.current;
         let received = done
             .state
@@ -708,6 +770,10 @@ impl IcpswapFinalizer {
         hold_to_floor(&mut plan, route.floors.get(index))?;
         let execution_id = crate::utils::new_venue_execution_id(VENUE_ID);
         let state = self.prepare_execution_state(&execution_id, &route.identity.liquidation_id, &request, plan)?;
+        // Rechecks after quoting because a deposit can commit before the previous hop records its credit.
+        checkpoint
+            .check_hop(state.plan.token_in, &request.pay_amount.value)
+            .await?;
         Ok(IcpswapRouteStep { request, state })
     }
 

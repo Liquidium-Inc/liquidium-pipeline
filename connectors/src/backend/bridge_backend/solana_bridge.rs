@@ -175,7 +175,7 @@ where
     pub cksol_minter_canister: Principal,
     pub cksol_ledger_canister: Principal,
     pub bridge_ic_owner_principal: Principal,
-    pub repayment_owner: Option<Principal>,
+    pub repayment_owners: Vec<Principal>,
     pub bridge_proxy_canister: Option<Principal>,
     pub bridge_solana_source_address: String,
     pub fee_buffer_lamports: u64,
@@ -205,16 +205,16 @@ where
             cksol_minter_canister,
             cksol_ledger_canister,
             bridge_ic_owner_principal,
-            repayment_owner: None,
+            repayment_owners: Vec::new(),
             bridge_proxy_canister,
             bridge_solana_source_address: bridge_solana_source_address.trim().to_string(),
             fee_buffer_lamports,
         }
     }
 
-    /// Adds the liquidator as a permitted mint destination alongside the bridge owner.
+    /// Allows a configured repayment account to receive mints alongside the bridge owner.
     pub fn with_repayment_owner(mut self, owner: Principal) -> Self {
-        self.repayment_owner = Some(owner);
+        self.repayment_owners.push(owner);
         self
     }
 
@@ -515,18 +515,17 @@ where
         }
     }
 
-    /// The minter deposit account for a mint to `destination`. Only the bridge
-    /// owner and the repayment owner may receive the mint.
+    /// Checks the mint recipient against the configured bridge and repayment accounts.
     fn deposit_account(
         &self,
         route: &BridgeRouteSpec,
         destination: &BridgeDestination,
     ) -> Result<CkSolGetDepositAddressArgs, String> {
         let destination = Self::expect_icp_destination(route, destination)?;
-        if destination.owner != self.bridge_ic_owner_principal && self.repayment_owner != Some(destination.owner) {
+        if destination.owner != self.bridge_ic_owner_principal && !self.repayment_owners.contains(&destination.owner) {
             return Err(format!(
                 "destination ICP account owner {} is neither configured bridge owner {} nor repayment owner {:?}",
-                destination.owner, self.bridge_ic_owner_principal, self.repayment_owner,
+                destination.owner, self.bridge_ic_owner_principal, self.repayment_owners,
             ));
         }
         Ok(CkSolGetDepositAddressArgs {
@@ -1408,7 +1407,7 @@ mod tests {
     #[tokio::test]
     async fn solana_to_icp_default_restricts_recipient_to_bridge_owner() {
         let mut backend = backend(MockPipelineAgent::new(), MockIcpBackend::new(), MockSolanaBackend::new());
-        backend.repayment_owner = None;
+        backend.repayment_owners.clear();
         let request = sol_to_icp_request(Principal::from_slice(&[42]), None);
         assert!(backend.submit_bridge(request).await.is_err());
     }
@@ -1433,16 +1432,20 @@ mod tests {
 
     #[tokio::test]
     async fn solana_to_icp_mints_to_requested_repayment_account() {
-        assert_deposit_notification_handle(Ok(Ok(77)), Some(77)).await;
+        for owner in [42, 43] {
+            assert_deposit_notification_handle(Principal::from_slice(&[owner]), Ok(Ok(77)), Some(77)).await;
+        }
     }
 
     #[tokio::test]
     async fn a_failed_notification_keeps_the_signature_and_parks_the_status_read() {
-        assert_deposit_notification_handle(Err("timeout".into()), None).await;
-        assert_deposit_notification_handle(Ok(Err(DepositSolError::AlreadyProcessing)), None).await;
+        let owner = Principal::from_slice(&[42]);
+        assert_deposit_notification_handle(owner, Err("timeout".into()), None).await;
+        assert_deposit_notification_handle(owner, Ok(Err(DepositSolError::AlreadyProcessing)), None).await;
     }
 
     async fn assert_deposit_notification_handle(
+        recipient: Principal,
         result: Result<Result<u64, DepositSolError>, String>,
         expected_id: Option<u64>,
     ) {
@@ -1451,7 +1454,6 @@ mod tests {
         let query_deposit = derived_deposit.clone();
         let transfer_deposit = derived_deposit.clone();
         let subaccount = Some([9u8; 32]);
-        let recipient = Principal::from_slice(&[42]);
         let mut request = sol_to_icp_request(recipient, subaccount);
         request.source_address = source.clone();
         request.amount = 2.0;
@@ -1509,7 +1511,7 @@ mod tests {
                 Ok("sig-123".to_string())
             });
 
-        let backend = backend(mock_agent, mock_icp, mock_solana);
+        let backend = backend(mock_agent, mock_icp, mock_solana).with_repayment_owner(Principal::from_slice(&[43]));
         let submission = backend.submit_bridge(request).await.expect("bridge must submit");
         assert_eq!(
             events.lock().expect("mutex").as_slice(),

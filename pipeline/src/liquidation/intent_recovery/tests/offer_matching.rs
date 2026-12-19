@@ -13,6 +13,32 @@ fn query() -> OfferQuery {
 }
 
 #[test]
+fn competing_liquidations_of_the_same_debt_only_match_the_original_terms() {
+    let offer = request(true).liquidation;
+    let original = liquidium_pipeline_core::types::lending_bindings::LiquidationRequest {
+        borrower: offer.borrower,
+        debt_pool_id: offer.debt_pool_id,
+        collateral_pool_id: offer.collateral_pool_id,
+        debt_amount: offer.debt_amount.clone(),
+        receiver_address: offer.receiver_address,
+        collateral_share_receiver: offer.collateral_share_receiver,
+        buy_bad_debt: offer.buy_bad_debt,
+    };
+    assert!(same_offer(&original, &offer));
+    for field in 0..5 {
+        let mut other = original.clone();
+        match field {
+            0 => other.debt_amount += 1u8,
+            1 => other.collateral_pool_id = Principal::from_slice(&[51]),
+            2 => other.receiver_address = Principal::from_slice(&[52]),
+            3 => other.collateral_share_receiver = None,
+            _ => other.buy_bad_debt = !offer.buy_bad_debt,
+        }
+        assert!(!same_offer(&other, &offer));
+    }
+}
+
+#[test]
 fn a_memo_is_a_liquidation_id_only_with_16_bytes() {
     assert_eq!(liquidation_id_from_memo(&1833u128.to_be_bytes()), Some(1833));
     assert_eq!(liquidation_id_from_memo(b"withdraw_7"), None);

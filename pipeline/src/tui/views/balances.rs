@@ -14,14 +14,6 @@ use crate::liquidation::supply_service::SupplyPhase;
 
 pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
-    if let Some(b) = &app.balances {
-        lines.push(Line::from(format!("Updated @ {}", b.at.format("%H:%M:%S"))));
-        lines.push(Line::from(
-            "Keys: ↑/↓ select · w transfer · d MEXC address · b refresh",
-        ));
-    } else {
-        lines.push(Line::from("No balances yet (press 'b' to refresh)"));
-    }
     if let Some(err) = &app.balances_error {
         lines.push(Line::from(Span::styled(
             format!("Balances error: {}", err),
@@ -36,15 +28,6 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         )));
     }
 
-    if app.supplies_loading {
-        lines.push(Line::from("Supplies: refreshing…"));
-    }
-    if let Some(snapshot) = &app.supplies {
-        lines.push(Line::from(format!(
-            "Supplies updated @ {}",
-            snapshot.at.format("%H:%M:%S")
-        )));
-    }
     if let Some(error) = &app.supplies_error {
         lines.push(Line::from(Span::styled(
             format!("Supplies error: {error}"),
@@ -52,14 +35,40 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         )));
     }
 
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(lines.len() as u16 + 2), Constraint::Min(0)])
-        .split(area);
+    if app.supplies_loading {
+        lines.push(Line::from("Supplies: refreshing…"));
+    }
+    if let Some(b) = &app.balances {
+        let mut updated = format!("Updated @ {}", b.at.format("%H:%M:%S"));
+        if let Some(snapshot) = &app.supplies {
+            updated.push_str(&format!(" · Supplies updated @ {}", snapshot.at.format("%H:%M:%S")));
+        }
+        lines.push(Line::from(updated));
+        if let Some(details) = b.rows.get(app.balances_selected).and_then(|row| row.funding.as_ref()) {
+            lines.push(Line::from(details.clone()));
+        }
+        lines.push(Line::from("Keys: ↑/↓ select · w transfer · d MEXC address · b refresh"));
+    } else {
+        lines.push(Line::from("No balances yet (press 'b' to refresh)"));
+    }
 
+    // Reserves six form rows, a wrapped ID, borders and the address panel.
+    const FORM_HEIGHT: u16 = 10;
+    const ADDRESS_HEIGHT: u16 = 5;
+    let header_limit = if app.balances.is_some() {
+        area.height.saturating_sub(FORM_HEIGHT + ADDRESS_HEIGHT).max(3)
+    } else {
+        area.height
+    };
     let header = Paragraph::new(lines)
         .block(super::panel_block("Balances"))
         .wrap(Wrap { trim: false });
+    let rows = header.line_count(area.width.saturating_sub(2)) + 2;
+    let header_height = rows.min(header_limit as usize) as u16;
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(header_height), Constraint::Min(0)])
+        .split(area);
     f.render_widget(header, layout[0]);
 
     let Some(b) = &app.balances else {
@@ -68,7 +77,7 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     let address_lines = balance_address_lines(app);
     // Keeps every panel in the same place when opening or closing a transfer.
-    let address_height = layout[1].height.saturating_sub(10).clamp(5, 18);
+    let address_height = layout[1].height.saturating_sub(FORM_HEIGHT).clamp(ADDRESS_HEIGHT, 18);
     let content = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(address_height)])
@@ -253,6 +262,9 @@ fn balance_address_lines(app: &App) -> Vec<Line<'static>> {
                     Style::default().fg(Color::Green),
                 )));
                 append_pool_deposit_address(&mut pools, entry);
+                if let Some(claims) = &entry.claims {
+                    pools.push(Line::from(claims.clone()));
+                }
                 pools.push(Line::from(""));
             }
         }
@@ -409,6 +421,7 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let destination = match app.withdraw.destination {
         WithdrawDestination::Main => "main".to_string(),
+        WithdrawDestination::Resupply => "resupply (auto deposit)".to_string(),
         WithdrawDestination::Trader => if is_icp_asset { "trader" } else { "trader (ICP-only)" }.to_string(),
         WithdrawDestination::Recovery => if is_icp_asset {
             "recovery"
@@ -484,7 +497,15 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
     }
     if let Some(operation) = operation {
         match &operation.phase {
-            SupplyPhase::Rejected { reason } | SupplyPhase::NeedsReview { reason, .. } => {
+            SupplyPhase::Accepted { withdrawal } => {
+                if let Some(token) = &operation.token {
+                    let amount = ChainTokenAmount::from_raw(token.clone(), withdrawal.amount.clone());
+                    status_lines.push(Line::from(format!("Accepted: {}", amount.formatted())));
+                }
+                status_lines.push(Line::from(format!("Outflow: {}", withdrawal.outflow_id)));
+            }
+            SupplyPhase::Rejected { reason }
+            | SupplyPhase::NeedsReview { reason, .. } => {
                 status_lines.push(Line::from(reason.clone()));
             }
             SupplyPhase::Completed { receipt } | SupplyPhase::Refunded { receipt } => {
@@ -492,22 +513,7 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
             }
             _ => {}
         }
-        if let Some(outflow_id) = operation.payout_outflow_id() {
-            status_lines.push(Line::from(format!("Outflow: {outflow_id}")));
-        }
         status_lines.push(Line::from(format!("Requested amount: {}", operation.request.amount)));
-    }
-    if let Some(pool) = pool {
-        for earlier in app.supply_operations_for_pool(pool) {
-            if let Some(outflow_id) = earlier.payout_outflow_id()
-                && operation.is_none_or(|shown| shown.request.id != earlier.request.id)
-            {
-                status_lines.push(Line::from(format!(
-                    "Unresolved payout: {} ({outflow_id})",
-                    earlier.request.id
-                )));
-            }
-        }
     }
     if pool.is_none()
         && let Some(result) = &app.withdraw.last_result

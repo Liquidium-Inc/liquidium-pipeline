@@ -3,7 +3,7 @@ use super::{
     CLOCK_MARGIN_SECS, LEDGER_WINDOW_SECS, SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyPhase,
     SupplyRequest, supply_lock,
 };
-use crate::{outbound::driver::OperatorDecision, persistance::supply_records::SupplyPayoutConflict, utils::now_ts};
+use crate::{outbound::driver::OperatorDecision, utils::now_ts};
 use std::time::Duration;
 
 const MAX_OPERATION_ID_LEN: usize = 64;
@@ -16,9 +16,9 @@ enum SupplyUpdate {
     Resolve { decision: OperatorDecision },
 }
 
-fn storage_error(error: anyhow::Error) -> SupplyError {
-    if let Some(conflict) = error.downcast_ref::<SupplyPayoutConflict>() {
-        return SupplyError::Invalid(conflict.to_string());
+pub(super) fn storage_error(error: anyhow::Error) -> SupplyError {
+    if let Some(error) = error.downcast_ref::<SupplyError>() {
+        return error.clone();
     }
     SupplyError::Storage(error.to_string())
 }
@@ -42,20 +42,12 @@ impl SupplyOperations {
 
     /// Journals a new operation or returns its existing record when the request matches.
     async fn submit(&self, request: SupplyRequest) -> Result<SupplyOperation, SupplyError> {
-        let _guard = supply_lock::acquire(request.pool).await;
-        // Returns the original intent for repeated submissions of the same request.
-        if let Some(saved) = self.wal.supply_operation(&request.id).map_err(storage_error)? {
-            return if saved.request == request {
-                Ok(saved)
-            } else {
-                Err(SupplyError::Invalid("operation id belongs to another request".into()))
-            };
+        if request.action.uses_resupply() {
+            return Err(SupplyError::Invalid("only automatic refills can spend Resupply".into()));
         }
+        let _guard = supply_lock::acquire(request.pool).await;
         if request.amount.len() > MAX_AMOUNT_TEXT_LEN {
             return Err(SupplyError::Invalid("amount is too long".into()));
-        }
-        if self.wal.supply_pool_busy(request.pool).map_err(storage_error)? {
-            return Err(SupplyError::Busy);
         }
         self.wal
             .insert_supply_operation(
@@ -79,6 +71,11 @@ impl SupplyOperations {
         let _guard = supply_lock::acquire(pool).await;
         // Reloads after locking so a concurrent worker's saved phase is respected.
         let mut operation = self.load_operation(id)?;
+        if !self.matches_config(&operation) {
+            return Err(SupplyError::Invalid(
+                "restore the original owner, network and Lending canister before reconciliation".into(),
+            ));
+        }
         match update {
             SupplyUpdate::Recheck => operation.recheck(),
             SupplyUpdate::Refunded { receipt } => operation.confirm_refund(receipt)?,
@@ -120,12 +117,14 @@ impl SupplyOperations {
             return Err(SupplyError::Invalid("a confirmed receipt is required".into()));
         }
         operation.phase = match previous {
-            SupplyPhase::Funding { profile, .. } => {
+            SupplyPhase::Funding { profile, prepared, .. } => {
                 let receipt = super::ledger_block(&receipt)?.to_string();
-                let subaccount = self
-                    .deposit_subaccount(profile, operation.request.pool)
-                    .await
-                    .map_err(SupplyError::Unavailable)?;
+                let send = liquidium_pipeline_connectors::outbound::IcpSend::from_prepared(&prepared)
+                    .map_err(SupplyError::Invalid)?;
+                let subaccount = operation
+                    .saved_deposit_subaccount(&send)
+                    .map_err(SupplyError::Invalid)?
+                    .to_vec();
                 operation.restart_review();
                 SupplyPhase::Crediting {
                     profile,
@@ -134,31 +133,40 @@ impl SupplyOperations {
                 }
             }
             SupplyPhase::Withdrawing {
-                amount, after_index, ..
-            } => SupplyPhase::AwaitingPayout {
+                profile,
                 amount,
-                outflow_id: receipt,
-                after_index,
-            },
-            SupplyPhase::AwaitingPayout {
-                amount,
-                outflow_id,
-                after_index,
+                expiry,
+                ..
             } => {
-                if operation.ic_url != self.ctx.config.ic_url
-                    || operation.lending_canister != self.ctx.config.lending_canister
-                {
-                    return Err(SupplyError::Invalid(
-                        "restore the original network before checking the payout".into(),
-                    ));
+                let id = operation
+                    .withdrawal_ingress
+                    .as_ref()
+                    .ok_or_else(|| SupplyError::Invalid("missing withdrawal request ID".into()))?;
+                let attempt = super::WithdrawalAttempt {
+                    id,
+                    key: crate::liquidation::supply_reservations::SupplyPositionKey {
+                        profile,
+                        pool: operation.request.pool,
+                    },
+                    destination: operation.owner,
+                    amount: &amount,
+                    shares_before: None,
+                    token: None,
+                    expiry: Some(expiry),
+                };
+                let accepted = self
+                    .landed_withdrawal(attempt, &receipt)
+                    .await
+                    .map_err(SupplyError::Invalid)?;
+                Self::apply_withdrawal(operation, Ok(accepted));
+                if !matches!(operation.phase, SupplyPhase::Accepted { .. }) {
+                    return Err(SupplyError::Invalid("outflow does not match the saved request".into()));
                 }
-                return self
-                    .confirm_payout_block(operation, &amount, &outflow_id, after_index, &receipt)
-                    .await;
+                return Ok(());
             }
             _ => {
                 return Err(SupplyError::Invalid(
-                    "this phase has no pending funding, withdrawal, or payout to confirm".into(),
+                    "this phase has no pending funding or withdrawal to confirm".into(),
                 ));
             }
         };

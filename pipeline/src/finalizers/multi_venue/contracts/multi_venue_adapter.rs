@@ -105,6 +105,11 @@ pub struct OperatorQuestion {
 /// inside the complete committed `meta_v2` envelope.
 #[async_trait]
 pub trait VenueLegCheckpoint: Send + Sync {
+    /// Refuses a second Trader debit unless the parent verifies the intermediate credit.
+    async fn check_hop(&self, _ledger: candid::Principal, _amount: &Nat) -> Result<(), String> {
+        Err("Missing Trader accounting for intermediate payment".into())
+    }
+
     async fn checkpoint(&self, progress: VenueLegProgress) -> Result<(), String>;
 }
 
