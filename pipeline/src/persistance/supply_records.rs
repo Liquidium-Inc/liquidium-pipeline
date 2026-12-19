@@ -137,10 +137,7 @@ impl SqliteWalStore {
         .bind::<Text, _>(key.pool.to_text())
         .bind::<Text, _>(destination.to_text())
         .bind::<BigInt, _>(at.saturating_sub(crate::liquidation::supply_service::CLOCK_MARGIN_SECS))
-        .bind::<BigInt, _>(at.saturating_add(
-            crate::liquidation::supply_service::CLOCK_MARGIN_SECS
-                + crate::liquidation::share_position_adapter::WITHDRAW_EXPIRY_SECS,
-        ))
+        .bind::<BigInt, _>(at.saturating_add(crate::liquidation::supply_service::WITHDRAW_LOOKBACK_SECS))
         .get_result::<CountRow>(&mut self.get_conn()?)?;
         Ok(rows.count == 1)
     }

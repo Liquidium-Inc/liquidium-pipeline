@@ -46,6 +46,8 @@ const OPERATION_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const TICK_BUDGET: Duration = Duration::from_secs(60);
 const OPERATION_REVIEW_SECS: i64 = 3_600;
 pub(crate) const CLOCK_MARGIN_SECS: i64 = 120;
+/// Covers Lending's full acceptance window even when the signer uses a shorter lifetime.
+pub(crate) const WITHDRAW_LOOKBACK_SECS: i64 = 300 + CLOCK_MARGIN_SECS;
 const LEDGER_WINDOW_SECS: i64 = 86_400;
 
 pub(crate) fn ledger_block(receipt: &str) -> Result<u64, SupplyError> {

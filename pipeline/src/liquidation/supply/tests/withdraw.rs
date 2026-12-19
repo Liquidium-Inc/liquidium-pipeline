@@ -38,7 +38,7 @@ fn event(id: u8, timestamp: u64, event_type: ProtocolEventType) -> ProtocolEvent
 }
 
 fn quiet_history() -> Vec<ProtocolEvent> {
-    vec![event(0, 700, ProtocolEventType::EmergencyPauseUpdated(false))]
+    vec![event(0, 500, ProtocolEventType::EmergencyPauseUpdated(false))]
 }
 
 fn credit() -> ProtocolEvent {
@@ -297,7 +297,7 @@ async fn an_outflow_must_belong_to_this_request_alone() {
     let mut events = quiet_history();
     events.push(event(
         1,
-        970,
+        580,
         ProtocolEventType::WithdrawalConfirmed {
             pool: pool(),
             details: OutflowDetails {

@@ -102,9 +102,7 @@ impl WithdrawalAttempt<'_> {
             return Ok(None);
         }
 
-        let start = expiry.saturating_sub(
-            (crate::liquidation::share_position_adapter::WITHDRAW_EXPIRY_SECS + CLOCK_MARGIN_SECS) as u64,
-        );
+        let start = expiry.saturating_sub(super::WITHDRAW_LOOKBACK_SECS as u64);
         let window = history(agent, lending, start, end).await?;
         if !window.covers_withdrawal() {
             return Ok(None);

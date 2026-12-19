@@ -736,7 +736,7 @@ fn an_earlier_withdrawal_cannot_prove_a_later_attempt() {
     assert!(wal.unique_withdrawal(&first, key, owner, 999).unwrap());
     assert!(!wal.unique_withdrawal(&second, key, owner, 999).unwrap());
     assert!(wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());
-    wal.track_withdrawal(ic_agent::RequestId::new(&[3; 32]), key.profile, key.pool, owner, 2_001)
+    wal.track_withdrawal(ic_agent::RequestId::new(&[3; 32]), key.profile, key.pool, owner, 2_419)
         .unwrap();
     assert!(!wal.unique_withdrawal(&second, key, owner, 1_999).unwrap());
 }
