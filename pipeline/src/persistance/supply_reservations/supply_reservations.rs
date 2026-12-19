@@ -264,7 +264,17 @@ pub(super) fn reserve_withdrawal(
     let shares_before = shares_before.as_ref().ok_or_else(invalid)?;
     anyhow::ensure!(reserved + amount.clone() <= *shares_before, invalid());
     let id = operation.withdrawal_ingress.ok_or_else(invalid)?;
-    record_attempt(conn, id, key.profile, key.pool, operation.owner, *expiry)
+    record_attempt(
+        conn,
+        id,
+        key,
+        operation.owner,
+        *expiry,
+        &crate::persistance::WithdrawalNetwork {
+            ic_url: saved.ic_url.clone(),
+            lending_canister: saved.lending_canister,
+        },
+    )
 }
 
 /// Calculates the share limit once inside the transaction that saves the signed request.

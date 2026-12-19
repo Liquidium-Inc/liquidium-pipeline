@@ -2,6 +2,7 @@
 use crate::{
     liquidation::supply_adapter::check_subaccount,
     persistance::{
+        WithdrawalNetwork,
         sqlite::SqliteWalStore,
         supply_records::recovery::{CheckResult, DueCheck},
     },
@@ -26,10 +27,11 @@ async fn check<A: PipelineAgent>(agent: &A, due: &DueCheck) -> Result<(), String
 pub(crate) async fn tick<A: PipelineAgent>(
     wal: &SqliteWalStore,
     agent: &A,
+    network: &WithdrawalNetwork,
     watchdog: &dyn Watchdog,
     now: i64,
 ) -> anyhow::Result<()> {
-    let mut checks = stream::iter(wal.due_checks(now)?)
+    let mut checks = stream::iter(wal.due_checks(network, now)?)
         .map(|due| async move {
             let attempt = AssertUnwindSafe(check(agent, &due)).catch_unwind();
             let error = match tokio::time::timeout(Duration::from_secs(10), attempt).await {

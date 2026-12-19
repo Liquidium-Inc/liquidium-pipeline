@@ -6,7 +6,7 @@ use crate::{
         SupplyCommand, SupplyError, SupplyOperation, SupplyOperations, SupplyPhase, SupplyRequest,
     },
     outbound::main_wallet,
-    persistance::sqlite::SqliteWalStore,
+    persistance::{WithdrawalNetwork, sqlite::SqliteWalStore},
     watchdog::{Watchdog, balance_monitor::DEFAULT_LOW_BALANCE_ALERT_COOLDOWN, slack_watchdog_from_env},
 };
 use std::{
@@ -70,6 +70,7 @@ pub(super) async fn poll_history(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let alerts =
         (backend == SupplyBackend::Standalone).then(|| slack_watchdog_from_env(DEFAULT_LOW_BALANCE_ALERT_COOLDOWN));
+    let network = WithdrawalNetwork::from_config(&ctx.config);
     let mut local_store = None;
     let mut cursor = 0;
     let mut next_wallet_check = Instant::now();
@@ -93,13 +94,19 @@ pub(super) async fn poll_history(
                 if check_wallet {
                     next_wallet_check = started_at + Duration::from_secs(main_wallet::RECOVERY_DELAY_SECS as u64);
                 }
-                local_history(&ctx.config.db_path, &mut local_store, ids, check_wallet)
-                    .await
-                    .map(|(operations, pending, due)| {
-                        check_due = due;
-                        work = pending;
-                        operations
-                    })
+                local_history(
+                    &ctx.config.db_path,
+                    &mut local_store,
+                    ids,
+                    check_wallet,
+                    network.clone(),
+                )
+                .await
+                .map(|(operations, pending, due)| {
+                    check_due = due;
+                    work = pending;
+                    operations
+                })
             }
         };
         if ui_tx.send(UiEvent::SupplyHistory { started_at, result }).is_err() {
@@ -119,6 +126,7 @@ async fn local_history(
     saved_store: &mut Option<Arc<SqliteWalStore>>,
     ids: Vec<String>,
     check_wallet: bool,
+    network: WithdrawalNetwork,
 ) -> Result<(Vec<SupplyOperation>, LocalWork, bool), String> {
     let db_path = db_path.to_owned();
     let store = saved_store.take();
@@ -142,7 +150,7 @@ async fn local_history(
         } else {
             LocalWork::Idle
         };
-        let due = !store.due_checks(crate::utils::now_ts())?.is_empty();
+        let due = !store.due_checks(&network, crate::utils::now_ts())?.is_empty();
         Ok::<_, anyhow::Error>((store, (operations, work, due)))
     })
     .await

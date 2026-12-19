@@ -121,11 +121,14 @@ pub(crate) enum CheckResult {
 }
 
 impl SqliteWalStore {
-    pub(crate) fn due_checks(&self, now: i64) -> Result<Vec<DueCheck>> {
+    pub(crate) fn due_checks(&self, network: &WithdrawalNetwork, now: i64) -> Result<Vec<DueCheck>> {
         Ok(diesel::sql_query(
             "SELECT request_id, outflow_id, pool, destination, accepted_at, check_after
-            FROM withdrawal_attempts WHERE check_after <= ? ORDER BY check_after, request_id LIMIT 32",
+            FROM withdrawal_attempts WHERE ic_url = ? AND lending_canister = ? AND check_after <= ?
+            ORDER BY check_after, request_id LIMIT 32",
         )
+        .bind::<Text, _>(&network.ic_url)
+        .bind::<Text, _>(network.lending_canister.to_text())
         .bind::<BigInt, _>(now)
         .load(&mut self.get_conn()?)?)
     }

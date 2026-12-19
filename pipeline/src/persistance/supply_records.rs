@@ -1,7 +1,7 @@
 //! Stores manual supply operations separately from liquidation results.
 use super::{
-    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, main_transfers, sqlite::SqliteWalStore,
-    supply_reservations,
+    LiqMetaWrapper, LiquidationIntentStatus, ResultStatus, ShareHolding, WithdrawalNetwork, main_transfers,
+    sqlite::SqliteWalStore, supply_reservations,
 };
 use crate::accounting::wallet::Wallet;
 use crate::liquidation::{
@@ -49,12 +49,14 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
              CREATE TABLE IF NOT EXISTS withdrawal_attempts(
                 request_id TEXT PRIMARY KEY NOT NULL, profile TEXT NOT NULL, pool TEXT NOT NULL,
                 destination TEXT NOT NULL, expiry BIGINT NOT NULL,
+                ic_url TEXT NOT NULL, lending_canister TEXT NOT NULL,
                 absent INTEGER NOT NULL DEFAULT 0,
                 outflow_id TEXT, accepted_at BIGINT, check_after BIGINT, check_failed INTEGER NOT NULL DEFAULT 0
              );
              CREATE UNIQUE INDEX IF NOT EXISTS idx_withdrawal_outflow ON withdrawal_attempts(pool, outflow_id)
                 WHERE outflow_id IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS idx_withdrawal_checks ON withdrawal_attempts(check_after)
+             CREATE INDEX IF NOT EXISTS idx_withdrawal_checks
+                ON withdrawal_attempts(ic_url, lending_canister, check_after, request_id)
                 WHERE check_after IS NOT NULL;
              CREATE TABLE IF NOT EXISTS liquidation_holding_scope (
                 liq_id TEXT PRIMARY KEY NOT NULL,
@@ -91,18 +93,23 @@ struct CountRow {
 pub(super) fn record_attempt(
     conn: &mut SqliteConnection,
     id: ic_agent::RequestId,
-    profile: Principal,
-    pool: Principal,
+    key: SupplyPositionKey,
     destination: Principal,
     expiry: u64,
+    network: &WithdrawalNetwork,
 ) -> Result<()> {
-    diesel::sql_query("INSERT INTO withdrawal_attempts(request_id,profile,pool,destination,expiry) VALUES (?,?,?,?,?)")
-        .bind::<Text, _>(id.to_string())
-        .bind::<Text, _>(profile.to_text())
-        .bind::<Text, _>(pool.to_text())
-        .bind::<Text, _>(destination.to_text())
-        .bind::<BigInt, _>(i64::try_from(expiry)?)
-        .execute(conn)?;
+    diesel::sql_query(
+        "INSERT INTO withdrawal_attempts(request_id,profile,pool,destination,expiry,ic_url,lending_canister)
+         VALUES (?,?,?,?,?,?,?)",
+    )
+    .bind::<Text, _>(id.to_string())
+    .bind::<Text, _>(key.profile.to_text())
+    .bind::<Text, _>(key.pool.to_text())
+    .bind::<Text, _>(destination.to_text())
+    .bind::<BigInt, _>(i64::try_from(expiry)?)
+    .bind::<Text, _>(&network.ic_url)
+    .bind::<Text, _>(network.lending_canister.to_text())
+    .execute(conn)?;
     Ok(())
 }
 
@@ -125,28 +132,53 @@ impl SqliteWalStore {
         expiry: u64,
     ) -> Result<()> {
         self.ensure_writable()?;
-        record_attempt(&mut *self.get_conn()?, id, profile, pool, destination, expiry)
+        record_attempt(
+            &mut *self.get_conn()?,
+            id,
+            SupplyPositionKey { profile, pool },
+            destination,
+            expiry,
+            &WithdrawalNetwork::test(),
+        )
     }
 
-    /// Checks the original signed recipient before interpreting a reply or an empty history.
+    /// Stops recovery on a different network before an empty history can rule out a debit.
     pub(crate) fn matches_withdrawal(
         &self,
         id: &ic_agent::RequestId,
         key: SupplyPositionKey,
         destination: Principal,
         expiry: u64,
+        network: &WithdrawalNetwork,
     ) -> Result<bool> {
-        let row = diesel::sql_query(
-            "SELECT COUNT(*) AS count FROM withdrawal_attempts
-            WHERE request_id = ? AND profile = ? AND pool = ? AND destination = ? AND expiry = ? AND absent = 0",
+        #[derive(QueryableByName)]
+        struct Scope {
+            #[diesel(sql_type = Bool)]
+            same_network: bool,
+            #[diesel(sql_type = Bool)]
+            same_request: bool,
+        }
+
+        let scope = diesel::sql_query(
+            "SELECT ic_url = ? AND lending_canister = ? AS same_network,
+                    profile = ? AND pool = ? AND destination = ? AND expiry = ? AS same_request
+             FROM withdrawal_attempts WHERE request_id = ? AND absent = 0",
         )
-        .bind::<Text, _>(id.to_string())
+        .bind::<Text, _>(&network.ic_url)
+        .bind::<Text, _>(network.lending_canister.to_text())
         .bind::<Text, _>(key.profile.to_text())
         .bind::<Text, _>(key.pool.to_text())
         .bind::<Text, _>(destination.to_text())
         .bind::<BigInt, _>(i64::try_from(expiry)?)
-        .get_result::<CountRow>(&mut self.get_conn()?)?;
-        Ok(row.count == 1)
+        .bind::<Text, _>(id.to_string())
+        .get_result::<Scope>(&mut self.get_conn()?)
+        .optional()?;
+        let Some(scope) = scope else { return Ok(false) };
+        anyhow::ensure!(
+            scope.same_network,
+            "withdrawal belongs to another network or Lending canister"
+        );
+        Ok(scope.same_request)
     }
 
     /// Excludes proven outflows and checks which remaining requests could have produced this event.

@@ -588,6 +588,7 @@ async fn a_duplicate_signed_attempt_rolls_back_the_holding_update() {
     let row = held_record("7", SEIZED, 1, true);
     let fixture = Fixture::with_rows(vec![row.clone()]).await;
     let attempt = HoldingAttempt {
+        network: crate::persistance::WithdrawalNetwork::test(),
         id: ic_agent::RequestId::new(&[5; 32]),
         profile: liquidator(),
         pool: pool(),

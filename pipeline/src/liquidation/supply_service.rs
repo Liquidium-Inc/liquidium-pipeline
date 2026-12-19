@@ -2,7 +2,7 @@
 use super::{share_position_adapter::LendingSharePositions, supply_lock};
 use crate::{
     context::PipelineContext,
-    persistance::sqlite::SqliteWalStore,
+    persistance::{WithdrawalNetwork, sqlite::SqliteWalStore},
 };
 use liquidium_pipeline_connectors::backend::ledger_history_backend::IndexLedgerHistory;
 use std::{
@@ -65,10 +65,15 @@ pub struct SupplyOperations {
 }
 
 impl SupplyOperations {
+    pub(crate) fn withdrawal_network(&self) -> WithdrawalNetwork {
+        WithdrawalNetwork::from_config(&self.ctx.config)
+    }
+
     pub(crate) async fn recover_payouts(&self, watchdog: &dyn crate::watchdog::Watchdog) -> anyhow::Result<()> {
         crate::stages::share_withdraw_watcher::payout_recovery::tick(
             self.wal.as_ref(),
             self.ctx.agent.as_ref(),
+            &self.withdrawal_network(),
             watchdog,
             crate::utils::now_ts(),
         )

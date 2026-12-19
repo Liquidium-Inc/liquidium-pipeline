@@ -276,10 +276,13 @@ impl WalStore for SqliteWalStore {
                 crate::persistance::supply_records::record_attempt(
                     conn,
                     attempt.id,
-                    attempt.profile,
-                    attempt.pool,
+                    crate::liquidation::supply_reservations::SupplyPositionKey {
+                        profile: attempt.profile,
+                        pool: attempt.pool,
+                    },
                     attempt.destination,
                     attempt.expiry,
+                    &attempt.network,
                 )?;
             }
             Ok(())

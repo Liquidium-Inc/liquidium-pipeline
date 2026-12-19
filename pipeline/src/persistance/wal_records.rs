@@ -181,8 +181,33 @@ pub struct LiqResultRecord {
     pub meta_json: String,
 }
 
+/// Identifies the network that can check a signed withdrawal.
+#[derive(Clone)]
+pub struct WithdrawalNetwork {
+    pub ic_url: String,
+    pub lending_canister: candid::Principal,
+}
+
+impl WithdrawalNetwork {
+    pub(crate) fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            ic_url: config.ic_url.clone(),
+            lending_canister: config.lending_canister,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test() -> Self {
+        Self {
+            ic_url: "http://localhost:8000".into(),
+            lending_canister: candid::Principal::from_slice(&[2]),
+        }
+    }
+}
+
 /// Identifies a signed watcher request saved with its share claim.
 pub struct HoldingAttempt {
+    pub network: WithdrawalNetwork,
     pub id: ic_agent::RequestId,
     pub profile: candid::Principal,
     pub pool: candid::Principal,

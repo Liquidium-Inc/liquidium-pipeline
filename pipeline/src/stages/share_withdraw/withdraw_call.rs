@@ -116,32 +116,32 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     ) -> Result<SavedIntent, String> {
         let destination = self.destination(entry);
         let expiry_timestamp = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
-        let update = self
-            .supply
-            .as_ref()
-            .map(|service| {
-                service.sign_withdrawal(
-                    entry.holding.profile,
-                    entry.holding.pool,
-                    amount.clone(),
-                    destination,
-                    expiry_timestamp,
-                )
-            })
-            .transpose()?;
+        let (update, attempt) = if let Some(service) = &self.supply {
+            let signed = service.sign_withdrawal(
+                entry.holding.profile,
+                entry.holding.pool,
+                amount.clone(),
+                destination,
+                expiry_timestamp,
+            )?;
+            let attempt = crate::persistance::HoldingAttempt {
+                network: service.withdrawal_network(),
+                id: signed.request_id,
+                profile: entry.holding.profile,
+                pool: entry.holding.pool,
+                destination,
+                expiry: expiry_timestamp,
+            };
+            (Some(signed), Some(attempt))
+        } else {
+            (None, None)
+        };
         entry.holding.withdrawal_ingress = update.as_ref().map(|update| update.request_id);
         entry.holding.open = Some(OpenWithdraw::Submitting {
             amount: amount.clone(),
             shares_before,
             expiry_timestamp: Some(expiry_timestamp),
             at,
-        });
-        let attempt = update.as_ref().map(|signed| crate::persistance::HoldingAttempt {
-            id: signed.request_id,
-            profile: entry.holding.profile,
-            pool: entry.holding.pool,
-            destination,
-            expiry: expiry_timestamp,
         });
         self.persist_holding(entry, ResultStatus::HeldAsShares, None, attempt)
             .await?;

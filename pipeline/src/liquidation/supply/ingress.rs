@@ -69,7 +69,7 @@ impl SupplyOperations {
         &self,
         attempt: WithdrawalAttempt<'_>,
     ) -> Result<Option<Result<WithdrawAccepted, WithdrawFailure>>, String> {
-        if !attempt.matches_scope(&self.wal)? {
+        if !attempt.matches_scope(self)? {
             return Ok(None);
         }
         attempt
@@ -83,7 +83,7 @@ impl SupplyOperations {
         attempt: WithdrawalAttempt<'_>,
         receipt: &str,
     ) -> Result<WithdrawAccepted, String> {
-        if !attempt.matches_scope(&self.wal)? {
+        if !attempt.matches_scope(self)? {
             return Err("withdrawal scope differs from the signed request".into());
         }
         tokio::time::timeout(
@@ -111,9 +111,17 @@ pub(crate) struct WithdrawalAttempt<'a> {
 }
 
 impl WithdrawalAttempt<'_> {
-    fn matches_scope(&self, wal: &SqliteWalStore) -> Result<bool, String> {
+    fn matches_scope(&self, service: &SupplyOperations) -> Result<bool, String> {
         let Some(expiry) = self.expiry else { return Ok(false) };
-        wal.matches_withdrawal(self.id, self.key, self.destination, expiry)
+        service
+            .wal
+            .matches_withdrawal(
+                self.id,
+                self.key,
+                self.destination,
+                expiry,
+                &service.withdrawal_network(),
+            )
             .map_err(|e| e.to_string())
     }
 

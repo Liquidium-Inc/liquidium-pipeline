@@ -532,8 +532,14 @@ fn fresh_positions_reflect_external_deposits_and_withdrawals_while_a_claim_is_pe
     assert_eq!(attribution(), WithdrawalAttribution::Unique);
     assert!(wal.save_supply_operation(&stale).is_err());
     assert!(
-        !wal.matches_withdrawal(&withdrawal.withdrawal_ingress.unwrap(), key, withdrawal.owner, 100)
-            .unwrap()
+        !wal.matches_withdrawal(
+            &withdrawal.withdrawal_ingress.unwrap(),
+            key,
+            withdrawal.owner,
+            100,
+            &crate::persistance::WithdrawalNetwork::test(),
+        )
+        .unwrap()
     );
 }
 
@@ -552,9 +558,10 @@ fn an_earlier_withdrawal_cannot_prove_a_later_attempt() {
         .unwrap();
     wal.track_withdrawal(second, key.profile, key.pool, owner, 2_000)
         .unwrap();
-    assert!(wal.matches_withdrawal(&first, key, owner, 1_000).unwrap());
-    assert!(!wal.matches_withdrawal(&first, key, owner, 2_000).unwrap());
-    assert!(!wal.matches_withdrawal(&first, key, pool(), 1_000).unwrap());
+    let network = crate::persistance::WithdrawalNetwork::test();
+    assert!(wal.matches_withdrawal(&first, key, owner, 1_000, &network).unwrap());
+    assert!(!wal.matches_withdrawal(&first, key, owner, 2_000, &network).unwrap());
+    assert!(!wal.matches_withdrawal(&first, key, pool(), 1_000, &network).unwrap());
     assert_eq!(
         wal.withdrawal_attribution(&first, key, owner, 999, "outflow").unwrap(),
         WithdrawalAttribution::Unique
@@ -602,12 +609,28 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
         fee: 1u8.into(),
     });
     op.withdrawal_claim = Some((key.profile, 40u8.into()));
+    let network = crate::persistance::WithdrawalNetwork {
+        ic_url: op.ic_url.clone(),
+        lending_canister: op.lending_canister,
+    };
     let first = ic_agent::RequestId::new(&[3; 32]);
     op.withdrawal_ingress = Some(first);
     wal.save_withdrawal(&op, &before).unwrap();
     assert_eq!(free_shares(&wal, pool()).unwrap(), 160u8);
     let stale = wal.position_checkpoint(key).unwrap();
     let pending = op.clone();
+    let other_url = crate::persistance::WithdrawalNetwork {
+        ic_url: "https://other.invalid".into(),
+        ..network.clone()
+    };
+    let other_lending = crate::persistance::WithdrawalNetwork {
+        lending_canister: Principal::anonymous(),
+        ..network.clone()
+    };
+    assert!(wal.matches_withdrawal(&first, key, op.owner, 1_000, &network).unwrap());
+    for foreign in [&other_url, &other_lending] {
+        assert!(wal.matches_withdrawal(&first, key, op.owner, 1_000, foreign).is_err());
+    }
     for (outflow, amount) in [("", 40u8), ("paid", 0), ("paid", 41), ("paid", 37)] {
         super::super::SupplyOperations::apply_withdrawal(
             &mut op,
@@ -619,7 +642,7 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
         );
         if amount != 37 {
             assert!(op.active());
-            assert!(wal.due_checks(i64::MAX).unwrap().is_empty());
+            assert!(wal.due_checks(&network, i64::MAX).unwrap().is_empty());
         }
     }
     assert_eq!(op.status(), "accepted");
@@ -632,8 +655,10 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
     wal.save_supply_operation(&op).unwrap();
     assert!(wal.save_supply_operation(&pending).is_err());
     let wal = SqliteWalStore::new(_file.path().to_str().unwrap()).unwrap();
-    assert!(wal.due_checks(1058).unwrap().is_empty());
-    let checks = wal.due_checks(1059).unwrap();
+    assert!(wal.due_checks(&network, 1058).unwrap().is_empty());
+    assert!(wal.due_checks(&other_url, i64::MAX).unwrap().is_empty());
+    assert!(wal.due_checks(&other_lending, i64::MAX).unwrap().is_empty());
+    let checks = wal.due_checks(&network, 1059).unwrap();
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].outflow_id, "paid");
     assert!(
@@ -644,7 +669,7 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
         .unwrap()
     );
     wal.save_supply_operation(&op).unwrap();
-    assert!(wal.due_checks(i64::MAX).unwrap().is_empty());
+    assert!(wal.due_checks(&network, i64::MAX).unwrap().is_empty());
     assert_ne!(wal.position_checkpoint(key).unwrap(), stale);
     assert_eq!(free_shares(&wal, pool()).unwrap(), 200u8);
     let mut next = save_new(
