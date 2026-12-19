@@ -235,5 +235,6 @@ fn payout(arrived: Option<u64>) -> MockSharePositions {
     positions
 }
 
+mod trader;
 mod withdraw_flows;
 mod withdraw_rules;

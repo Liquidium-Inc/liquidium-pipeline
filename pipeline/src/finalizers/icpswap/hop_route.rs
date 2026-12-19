@@ -23,10 +23,13 @@ use crate::{
             VENUE_ID,
             identity::IcpswapExecutionIdentity,
             listed_paths,
-            plan::{amount_out_minimum, net_forwarded_output},
+            plan::{amount_out_minimum, input_fee_budget, net_forwarded_output},
             state::POOL_CLOSED_RETRY_NANOS,
+            types::{
+                IcpswapExecutionPlan, IcpswapExecutionState, IcpswapQuoteError, IcpswapRoutePreview, IcpswapSettlementKind,
+                IcpswapStep,
+            },
             unsupported_pair,
-            types::{IcpswapExecutionPlan, IcpswapExecutionState, IcpswapQuoteError, IcpswapRoutePreview, IcpswapStep},
         },
         model::{SwapExecution, SwapQuote, SwapRequest, adverse_price_impact_bps},
     },
@@ -222,6 +225,57 @@ impl IcpswapLegState {
             }
         }
     }
+}
+
+/// Tracks the pay token of the current hop and its output before the next hop starts.
+pub(crate) fn trader_budget(execution: &VenueExecutionState, ledger: Principal) -> Result<Option<Nat>, String> {
+    let leg = IcpswapLegState::decode(execution)?;
+    let state = leg.current();
+    if let IcpswapLegState::Route(route) = &leg {
+        if !route.is_last_step()
+            && state.plan.token_out == ledger
+            && (state.step == IcpswapStep::Completed
+                || matches!(
+                    state.settlement.kind,
+                    Some(IcpswapSettlementKind::Output | IcpswapSettlementKind::OutputRecovery)
+                ))
+        {
+            let transfer = &state.settlement.transfer;
+            if let Some(amount) = transfer
+                .credited_amount
+                .clone()
+                .or_else(|| transfer.args.as_ref().map(|args| args.amount.clone()))
+            {
+                return Ok(Some(amount));
+            }
+        }
+        if route.finished.iter().any(|step| step.state.plan.token_in == ledger) {
+            return Ok(Some(Nat::default()));
+        }
+    }
+    if state.plan.token_in != ledger {
+        return Ok(None);
+    }
+    let pending = state.operator_pending_step.unwrap_or(state.step);
+    let funded = state.funding.transfer.block_index.is_some()
+        || state.funding.transfer.credited_amount.is_some()
+        || !matches!(
+            pending,
+            IcpswapStep::Funding | IcpswapStep::FundingPending | IcpswapStep::OperatorRequired
+        );
+    Ok(Some(if funded {
+        Nat::default()
+    } else if pending == IcpswapStep::FundingPending
+        && let Some(args) = &state.funding.transfer.args
+    {
+        args.amount.clone()
+            + args
+                .fee
+                .clone()
+                .unwrap_or_else(|| state.plan.input_ledger_fee.value.clone())
+    } else {
+        state.plan.amount_in.value.clone() + input_fee_budget(&state.plan.input_ledger_fee.value)
+    }))
 }
 
 fn decode_payload<T: serde::de::DeserializeOwned>(execution: &VenueExecutionState) -> Result<T, String> {

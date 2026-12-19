@@ -361,6 +361,9 @@ fn deposit_wallet(operation: &SupplyOperation) -> Option<(Wallet, Principal)> {
         SupplyAction::Deposit {
             source: SupplyWallet::Resupply,
         } => Wallet::Resupply(source_account.owner),
+        SupplyAction::Deposit {
+            source: SupplyWallet::Trader,
+        } => Wallet::Trader(source_account.owner),
         _ => return None,
     };
     Some((wallet, ledger_of(operation.token.as_ref()?).ok()?))
@@ -390,7 +393,9 @@ pub(super) fn pending_deposits(
                     Some(SupplyAction::Withdraw) => true,
                     Some(SupplyAction::Deposit { source }) => !matches!(
                         (source, wallet),
-                        (SupplyWallet::Main, Wallet::Main(_)) | (SupplyWallet::Resupply, Wallet::Resupply(_))
+                        (SupplyWallet::Main, Wallet::Main(_))
+                            | (SupplyWallet::Resupply, Wallet::Resupply(_))
+                            | (SupplyWallet::Trader, Wallet::Trader(_))
                     ),
                     None => false,
                 };
@@ -404,7 +409,7 @@ pub(super) fn pending_deposits(
             && matches!(
                 op.request.action,
                 SupplyAction::Deposit {
-                    source: SupplyWallet::Main | SupplyWallet::Resupply
+                    source: SupplyWallet::Main | SupplyWallet::Resupply | SupplyWallet::Trader
                 }
             )
         {

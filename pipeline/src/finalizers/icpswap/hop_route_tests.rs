@@ -621,6 +621,11 @@ async fn every_step_has_a_floor_fixed_at_planning() {
 async fn a_middle_step_does_not_run_below_its_floor() {
     let harness = harness(three_step_pools());
     let preview = preview(&harness, &request(&ckbtc(), &ckusdt())).await;
+    let planned = route_of(&preview.initial_execution_state);
+    assert_eq!(
+        super::trader_budget(&preview.initial_execution_state, token_ledger(&ckbtc())).unwrap(),
+        Some(planned.current.request.pay_amount.value.clone())
+    );
     // The middle pool now pays 20% less than at planning.
     harness.workflow.set_pool(&icp(), &ckusdc(), pool(8, 10, 40.0));
 
@@ -631,6 +636,14 @@ async fn a_middle_step_does_not_run_below_its_floor() {
     assert!(error.contains("below the route floor"), "{error}");
     // The first step paid, and nothing was swapped after it.
     let route = route_of(&progress.execution);
+    assert_eq!(
+        super::trader_budget(&progress.execution, token_ledger(&ckbtc())).unwrap(),
+        Some(Nat::default())
+    );
+    assert_eq!(
+        super::trader_budget(&progress.execution, token_ledger(&icp())).unwrap(),
+        route.current.state.settlement.transfer.credited_amount
+    );
     assert!(route.finished.is_empty());
     assert_eq!(route.current.state.plan.token_in, token_ledger(&ckbtc()));
 }

@@ -248,7 +248,7 @@ fn settled(conn: &mut SqliteConnection, wallet: Wallet, ledger: Principal) -> Re
     .bind::<Text, _>(ledger.to_text())
         .bind::<Text, _>(wallet.deposit_source())
         .get_result::<Count>(conn)?.total;
-    if matches!(wallet, Wallet::Resupply(_)) {
+    if !matches!(wallet, Wallet::Main(_)) {
         return Ok(deposits);
     }
     let main = diesel::sql_query("SELECT
@@ -302,6 +302,12 @@ pub(in crate::persistance) fn obligations(
         Wallet::Main(owner) => {
             let open = open_intents(conn)?;
             obligations_with_open(conn, owner, ledger, open)
+        }
+        Wallet::Trader(_) => {
+            let (debits, settled) = crate::persistance::sqlite::trader::claims(conn, ledger)?;
+            let mut snapshot = with_deposits(conn, wallet, ledger, debits)?;
+            snapshot.settled += settled;
+            Ok(snapshot)
         }
         Wallet::Resupply(_) => with_deposits(conn, wallet, ledger, Vec::new()),
     }

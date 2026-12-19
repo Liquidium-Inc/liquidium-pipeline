@@ -132,7 +132,7 @@ impl SqliteWalStore {
         }
     }
 
-    fn from_row(r: Row) -> LiqResultRecord {
+    pub(super) fn from_row(r: Row) -> LiqResultRecord {
         LiqResultRecord {
             id: r.liq_id,
             status: r.status.into(),

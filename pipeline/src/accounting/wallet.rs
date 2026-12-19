@@ -31,6 +31,7 @@ pub(crate) enum WalletHold {
 pub(crate) enum Wallet {
     Main(Principal),
     Resupply(Principal),
+    Trader(Principal),
 }
 
 impl Wallet {
@@ -39,12 +40,13 @@ impl Wallet {
         match self {
             Self::Main(_) => "Main",
             Self::Resupply(_) => "Resupply",
+            Self::Trader(_) => "Trader",
         }
     }
 
     pub fn owner(self) -> Principal {
         match self {
-            Self::Main(owner) | Self::Resupply(owner) => owner,
+            Self::Main(owner) | Self::Resupply(owner) | Self::Trader(owner) => owner,
         }
     }
 }
@@ -65,12 +67,13 @@ impl<T: WalletJournal> WalletJournal for Arc<T> {
 pub(crate) enum DebitId {
     Intent(String),
     Deposit(String),
+    Swap(String),
 }
 
 impl DebitId {
     pub fn id(&self) -> &str {
         match self {
-            Self::Intent(id) | Self::Deposit(id) => id,
+            Self::Intent(id) | Self::Deposit(id) | Self::Swap(id) => id,
         }
     }
 }
@@ -119,6 +122,9 @@ impl WalletFunds {
             wallet == self.wallet && ledger == self.ledger && current.settled == self.journal.settled,
             WalletHold::Unverified(ledger)
         );
+        if matches!(wallet, Wallet::Trader(_)) {
+            ensure!(self.unchanged(current), WalletHold::Unverified(ledger));
+        }
         let available = nat_saturating_sub(&self.observed, &current.claimed()).min(self.available());
         ensure!(
             *required <= available,
@@ -147,9 +153,14 @@ impl WalletFunds {
         })
     }
 
+    /// Rejects a stale Trader quote when a competing debit changed during the read.
+    pub(super) fn unchanged(&self, current: &Obligations) -> bool {
+        &self.journal == current
+    }
+
     /// Reads the balance after saving the claims that must still hold at admission.
     pub(crate) async fn read<A: PipelineAgent>(
-        store: &impl WalletJournal,
+        store: &(impl WalletJournal + ?Sized),
         agent: &A,
         wallet: Wallet,
         ledger: Principal,

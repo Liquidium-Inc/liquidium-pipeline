@@ -1,0 +1,103 @@
+//! Sizes a swap from the Trader ledger and outstanding journal debits.
+use super::wallet::{Wallet, WalletFunds, WalletHold, WalletJournal};
+use crate::persistance::{
+    FinalizerMetaPayload, LiqMetaWrapper, LiqResultRecord, RecoverySweepStatus, ResultStatus, VenueLegStatus,
+};
+use anyhow::{Result, ensure};
+use candid::{Nat, Principal};
+use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
+
+pub(crate) trait TraderJournal: WalletJournal + Send + Sync {
+    /// Reserves a fresh swap budget in the same transaction that starts the row.
+    fn start_swap(
+        &self,
+        row: &LiqResultRecord,
+        trader: Principal,
+        ledger: Principal,
+        budget: &Nat,
+        funds: &WalletFunds,
+    ) -> Result<()>;
+}
+
+pub(crate) async fn funds<A: PipelineAgent>(
+    store: &dyn TraderJournal,
+    agent: &A,
+    trader: Principal,
+    ledger: Principal,
+) -> Result<WalletFunds> {
+    let wallet = Wallet::Trader(trader);
+    let funds = WalletFunds::read(store, agent, wallet, ledger).await?;
+    ensure!(
+        funds.unchanged(&store.obligations(wallet, ledger)?),
+        WalletHold::Unverified(ledger)
+    );
+    Ok(funds)
+}
+
+/// Identifies work that must resume even if the venue already took the tokens.
+pub(crate) fn committed(meta: &LiqMetaWrapper) -> bool {
+    meta.meta_v2.is_some() || meta.venue_execution.is_some() || !meta.meta.is_empty()
+}
+
+/// Returns a marker with zero units after funding so a concurrent read sees the debit.
+pub(crate) fn debit(meta: &LiqMetaWrapper, status: ResultStatus, ledger: Principal) -> Option<Nat> {
+    let request = &meta.receipt.request;
+    let original =
+        crate::liquidation::share_position_adapter::ledger_of(&request.collateral_asset).ok() == Some(ledger);
+    match meta.meta_v2.as_ref().map(|saved| &saved.payload) {
+        Some(FinalizerMetaPayload::MultiVenueSwap(plan)) => {
+            let mut total = original.then(Nat::default);
+            for leg in &plan.legs {
+                let active = matches!(
+                    leg.status,
+                    VenueLegStatus::Planned | VenueLegStatus::Running | VenueLegStatus::OperatorRequired
+                );
+                if leg.execution.is_venue(crate::swappers::icpswap::VENUE_ID)
+                    && let Ok(budget) = crate::finalizers::icpswap::trader_budget(&leg.execution, ledger)
+                {
+                    if let Some(amount) = budget {
+                        let value = total.get_or_insert_default();
+                        if active {
+                            *value += amount;
+                        }
+                    }
+                } else if original && active && !funded(&leg.execution) {
+                    *total.get_or_insert_default() += leg.request.pay_amount.value.clone();
+                }
+            }
+            total
+        }
+        Some(FinalizerMetaPayload::RecoverySweep(sweep)) if original => Some(match sweep.status {
+            RecoverySweepStatus::Completed => Nat::default(),
+            _ => sweep.amount.value.clone() + sweep.amount.token.fee(),
+        }),
+        None if original && request.swap_args.is_some() => {
+            let liq = meta.receipt.liquidation_result.as_ref()?;
+            let direct = meta.share_holding.is_none()
+                && matches!(status, ResultStatus::Enqueued | ResultStatus::FailedRetryable)
+                && crate::liquidation::collateral_payout_utils::collateral_landed(request, liq);
+            (direct || status == ResultStatus::InFlight || committed(meta))
+                .then(|| liq.amounts.collateral_received.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Reads the venue's durable transfer evidence without guessing from a leg's error text.
+fn funded(execution: &crate::persistance::VenueExecutionState) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Funding {
+        Cex {
+            cex: crate::finalizers::cex::state::CexState,
+        },
+        Rift {
+            rift: crate::finalizers::rift::state::RiftState,
+        },
+    }
+    match serde_json::from_value::<Funding>(execution.state.clone()) {
+        Ok(Funding::Cex { cex }) => cex.funds_left_trader_account(),
+        Ok(Funding::Rift { rift }) => rift.funds_left_trader_account(),
+        Err(_) => false,
+    }
+}

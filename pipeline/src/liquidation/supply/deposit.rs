@@ -304,9 +304,11 @@ impl SupplyOperations {
         let asset = token.asset_id();
         let mut wallet_funds = None;
         let spendable = match source {
-            SupplyWallet::Main | SupplyWallet::Resupply => {
+            SupplyWallet::Main | SupplyWallet::Resupply | SupplyWallet::Trader => {
                 let wallet = if source == SupplyWallet::Main {
                     Wallet::Main(operation.owner)
+                } else if source == SupplyWallet::Trader {
+                    Wallet::Trader(self.ctx.config.trader_principal)
                 } else {
                     Wallet::Resupply(self.ctx.config.resupply_principal)
                 };
@@ -317,7 +319,6 @@ impl SupplyOperations {
                 wallet_funds = Some(funds);
                 available
             }
-            SupplyWallet::Trader => self.ctx.trader_service.get_balance(&asset).await?.value,
             SupplyWallet::Recovery => self.ctx.recovery_service.get_balance(&asset).await?.value,
             SupplyWallet::Bridge => self.ctx.bridge_service.get_balance(&asset).await?.value,
         };
