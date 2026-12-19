@@ -113,6 +113,29 @@ async fn a_live_transfer_never_uses_the_balance_fallback() {
 }
 
 #[tokio::test]
+async fn an_incomplete_replicated_window_cannot_release_a_main_debit() {
+    let op = withdrawal();
+    let send = send();
+    let mut tx = incoming(op.owner);
+    tx.timestamp_nanos = Some(send.created_at_time_nanos + LEDGER_EXPIRY_NANOS + 1);
+    let after_expiry = AccountEntry {
+        index: tx.index,
+        timestamp_nanos: tx.timestamp_nanos,
+        created_at: None,
+        transfer: Some((tx, None)),
+        other: None,
+    };
+    let page = |before| {
+        std::future::ready(match before {
+            None => Ok(vec![after_expiry.clone()]),
+            Some(22) => Err("replicated page unavailable".into()),
+            _ => panic!("unexpected cursor"),
+        })
+    };
+    assert!(transfer_evidence(page, op.owner, &send).await.is_err());
+}
+
+#[tokio::test]
 async fn a_later_mint_does_not_hide_a_landed_withdrawal() {
     use liquidium_pipeline_connectors::backend::ledger_history_backend::{AccountEntry, OtherMovement};
     let op = withdrawal();

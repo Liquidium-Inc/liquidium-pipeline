@@ -93,6 +93,21 @@ pub struct IndexLedgerHistory<A: PipelineAgent> {
     index_by_ledger: Mutex<HashMap<Principal, Principal>>,
 }
 
+/// Keeps one replicated index for a complete account history scan.
+pub struct ReplicatedPages<'a, A: PipelineAgent> {
+    history: &'a IndexLedgerHistory<A>,
+    index: Principal,
+    account: Account,
+}
+
+impl<A: PipelineAgent> ReplicatedPages<'_, A> {
+    pub async fn page(&self, before: Option<u64>, limit: u64) -> Result<Vec<AccountEntry>, String> {
+        self.history
+            .account_page(self.index, self.account, before, limit, IndexRead::Replicated)
+            .await
+    }
+}
+
 impl<A: PipelineAgent> IndexLedgerHistory<A> {
     pub fn new(agent: Arc<A>) -> Self {
         Self {
@@ -163,6 +178,19 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             }
         }
         Err("account history exceeds the verification window".into())
+    }
+
+    /// Pins the index for this scan so a lagging replacement cannot hide a debit between pages.
+    pub async fn replicated_pages(
+        &self,
+        ledger: Principal,
+        account: Account,
+    ) -> Result<ReplicatedPages<'_, A>, String> {
+        Ok(ReplicatedPages {
+            history: self,
+            index: self.replicated_index(ledger).await?,
+            account,
+        })
     }
 
     async fn replicated_index(&self, ledger: Principal) -> Result<Principal, String> {
@@ -414,7 +442,7 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
             .collect())
     }
 
-    /// Returns the transfer in a block and its client-supplied creation time.
+    /// Reads the transfer and its creation time from a replicated index response.
     pub async fn transfer_at(
         &self,
         ledger: Principal,
@@ -423,10 +451,11 @@ impl<A: PipelineAgent> IndexLedgerHistory<A> {
     ) -> Result<Option<(LedgerTransfer, Option<u64>)>, String> {
         let before = block.checked_add(1).ok_or("invalid ledger block index")?;
         Ok(self
-            .transfer_page(ledger, account, Some(before), 1)
+            .replicated_page(ledger, account, Some(before), 1)
             .await?
             .into_iter()
-            .find(|(transfer, _)| transfer.index == block))
+            .find(|entry| entry.index == block)
+            .and_then(|entry| entry.transfer.map(|(transfer, _)| (transfer, entry.created_at))))
     }
 
     /// Returns transfers before the given block, newest first.
@@ -470,9 +499,7 @@ impl<A: PipelineAgent> LedgerHistoryBackend for IndexLedgerHistory<A> {
         before: Option<u64>,
         limit: u64,
     ) -> Result<Vec<AccountEntry>, String> {
-        let index = self.replicated_index(ledger).await?;
-        self.account_page(index, account, before, limit, IndexRead::Replicated)
-            .await
+        self.replicated_pages(ledger, account).await?.page(before, limit).await
     }
 
     async fn recent_transfers(

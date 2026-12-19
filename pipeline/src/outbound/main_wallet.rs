@@ -358,14 +358,19 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
             let send = IcpSend::from_prepared(prepared).map_err(anyhow::Error::msg)?;
             let evidence = async {
                 let history = IndexLedgerHistory::new(ctx.agent.clone());
-                let page = |before| history.evidence_page(withdrawal.ledger, withdrawal.owner.into(), before, 100);
-                if let Some(proof) = transfer_evidence(page, withdrawal.owner, &send)
+                if send.ledger != withdrawal.ledger {
+                    anyhow::bail!("prepared transfer uses a different ledger");
+                }
+                let pages = history
+                    .replicated_pages(send.ledger, withdrawal.owner.into())
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                if let Some(proof) = transfer_evidence(|before| pages.page(before, 100), withdrawal.owner, &send)
                     .await
                     .map_err(anyhow::Error::msg)?
                 {
                     return Ok::<_, anyhow::Error>(Some(proof));
                 }
-                let history = IndexLedgerHistory::new(ctx.agent.clone());
                 let unchanged = unchanged_balance(ctx.agent.as_ref(), &history, store, &withdrawal, &send).await?;
                 Ok(unchanged.then(|| MainWithdrawalResolution::Absent {
                     evidence: "expired transfer, unchanged Main balance and no intervening transfers".into(),

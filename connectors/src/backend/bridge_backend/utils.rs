@@ -332,6 +332,64 @@ pub fn validate_destination_for_route(route: &BridgeRouteSpec, destination: &Bri
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn recovery_pins_the_replicated_icrc_index_and_pages_past_newer_entries() {
+        use super::{AccountTransactions, AccountTransactionsAnswer, AccountTransactionsArgs, IndexedTransaction};
+        use crate::{backend::ledger_history_backend::IndexLedgerHistory, pipeline_agent::MockPipelineAgent};
+        use candid::{Encode, Principal};
+        use icrc_ledger_types::{
+            icrc3::transactions::{Mint, Transaction},
+            icrc106::errors::Icrc106Error,
+        };
+
+        let index = Principal::from_slice(&[42]);
+        let account = Account::from(Principal::anonymous());
+        let mut agent = MockPipelineAgent::new();
+        agent
+            .expect_call_update::<Result<Principal, Icrc106Error>>()
+            .once()
+            .return_once(move |_, method, _| {
+                assert_eq!(method, "icrc106_get_index_principal");
+                Ok(Ok(index))
+            });
+        for (start, block) in [(None, 19u64), (Some(19u64), 9)] {
+            agent
+                .expect_call_update::<AccountTransactionsAnswer>()
+                .once()
+                .return_once(move |target, method, args| {
+                    assert_eq!(*target, index);
+                    assert_eq!(method, "get_account_transactions");
+                    let request = AccountTransactionsArgs {
+                        account,
+                        start: start.map(Into::into),
+                        max_results: 1u64.into(),
+                    };
+                    assert_eq!(args, Encode!(&request).unwrap());
+                    Ok(Ok(AccountTransactions {
+                        transactions: vec![IndexedTransaction {
+                            id: block.into(),
+                            transaction: Transaction::mint(
+                                Mint {
+                                    amount: 1u8.into(),
+                                    to: account,
+                                    memo: None,
+                                    created_at_time: None,
+                                },
+                                110,
+                            ),
+                        }],
+                    }))
+                });
+        }
+        let history = IndexLedgerHistory::new(std::sync::Arc::new(agent));
+        let pages = history
+            .replicated_pages(Principal::from_slice(&[1]), account)
+            .await
+            .unwrap();
+        assert_eq!(pages.page(None, 1).await.unwrap()[0].index, 19);
+        assert_eq!(pages.page(Some(19), 1).await.unwrap()[0].index, 9);
+    }
+
     #[test]
     fn generic_lookups_cover_every_bridged_asset_without_symbol_tests() {
         for (asset, target) in [

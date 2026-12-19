@@ -84,6 +84,34 @@ async fn read_window(synced: u64, pages: Vec<Vec<IcpIndexedTransaction>>) -> Res
 }
 
 #[tokio::test]
+async fn operator_block_lookup_uses_the_replicated_index_and_checks_the_exact_block() {
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_update::<Result<IcpAccountTransactions, IcpIndexError>>()
+        .times(2)
+        .returning(|index, method, _| {
+            assert_eq!(index.to_text(), ICP_INDEX);
+            assert_eq!(method, "get_account_transactions");
+            Ok(Ok(IcpAccountTransactions {
+                transactions: vec![transfer(9, 110)],
+            }))
+        });
+    let history = IndexLedgerHistory::new(Arc::new(agent));
+    let account = Principal::anonymous().into();
+    assert_eq!(
+        history
+            .transfer_at(ledger(), account, 9)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .index,
+        9
+    );
+    assert!(history.transfer_at(ledger(), account, 10).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn main_can_identify_a_mint_by_ledger_block_and_amount() {
     let mut mint = transfer(9, 110);
     mint.transaction.operation = IcpOperation::Mint {
