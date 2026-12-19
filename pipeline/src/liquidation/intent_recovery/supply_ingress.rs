@@ -33,10 +33,13 @@ pub(crate) enum SupplyIntentDecision {
 impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D> {
     /// Reconciles supply-funded intents using saved receipts or the original certified ingress reply.
     pub async fn resolve_ambiguous_supply(&self) -> Result<RecoverySummary> {
-        let entries = self.store.list_ambiguous_supply().await?;
+        let entries = super::bounded(super::REQUEST_BUDGET, self.store.list_ambiguous_supply()).await??;
         let mut summary = RecoverySummary::default();
         for entry in &entries {
-            match self.resolve_supply_intent(entry).await {
+            let result = super::bounded(super::REQUEST_BUDGET, self.resolve_supply_intent(entry))
+                .await
+                .unwrap_or_else(|error| Err(error.into()));
+            match result {
                 Ok(Resolution::Recovered) => summary.recovered += 1,
                 Ok(Resolution::Failed) => summary.failed += 1,
                 Ok(Resolution::Open) => summary.open += 1,

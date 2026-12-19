@@ -17,7 +17,10 @@ use crate::{
         liquidation_outcome::LiquidationOutcome, multi_venue::MultiVenueFinalizer,
         profit_calculator::SimpleProfitCalculator,
     },
-    liquidation::{intent_recovery::IntentRecovery, supply_service::SupplyOperations},
+    liquidation::{
+        intent_recovery::{IntentRecovery, bounded},
+        supply_service::SupplyOperations,
+    },
     persistance::sqlite::SqliteWalStore,
     stage::PipelineStage,
     stages::{
@@ -193,15 +196,19 @@ async fn run_execution_worker(
 
 async fn poll_interrupted_supply_liquidations(recovery: Arc<RuntimeIntentRecovery>) {
     loop {
-        match recovery.resolve_ambiguous_supply().await {
-            Ok(summary) if summary.recovered + summary.failed != 0 => info!(
+        match AssertUnwindSafe(recovery.resolve_ambiguous_supply())
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(summary)) if summary.recovered + summary.failed != 0 => info!(
                 recovered = summary.recovered,
                 failed = summary.failed,
                 open = summary.open,
                 "Interrupted supply liquidations checked"
             ),
-            Ok(_) => {}
-            Err(error) => warn!("Recovery of interrupted supply liquidations failed: {error:#}"),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => warn!("Recovery of interrupted supply liquidations failed: {error:#}"),
+            Err(_) => error!("Supply recovery panicked and will reload saved operations"),
         }
         sleep(INTENT_RECOVERY_INTERVAL).await;
     }
@@ -229,13 +236,20 @@ where
     E: std::fmt::Display,
 {
     loop {
-        match AssertUnwindSafe(timeout(budget, tick())).catch_unwind().await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(error))) => warn!(name, %error, "Worker step failed"),
-            Ok(Err(_)) => warn!(name, "Worker timed out with saved operations pending"),
-            Err(_) => error!(name, "Worker panicked and will reload saved operations"),
-        }
+        worker_step(name, budget, async { tick().await }).await;
         sleep(EXECUTION_WORKER_POLL_INTERVAL).await;
+    }
+}
+
+async fn worker_step<E: std::fmt::Display>(
+    name: &'static str,
+    budget: Duration,
+    work: impl Future<Output = Result<(), E>>,
+) {
+    match bounded(budget, work).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(name, %error, "Worker step failed"),
+        Err(error) => error!(name, "Worker {error} and will reload saved operations"),
     }
 }
 

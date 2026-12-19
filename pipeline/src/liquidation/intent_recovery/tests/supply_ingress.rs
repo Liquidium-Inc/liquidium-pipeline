@@ -741,3 +741,61 @@ async fn wallet_absence_requires_both_lending_history_and_a_synced_ledger() {
         assert_eq!(available, if released { raw } else { Nat::from(9u8) });
     }
 }
+
+#[tokio::test]
+async fn a_panicking_supply_lookup_keeps_its_claim_and_allows_the_next_recovery() {
+    let fixture = SupplyRecoveryFixture::interrupted(false).await;
+    fixture.exec_sql(
+        "CREATE TRIGGER reject_handoff BEFORE INSERT ON liquidation_results
+         BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END;",
+    );
+    let reply = replied(Ok(fixture.accepted_reply(TransferStatus::Pending)));
+    assert_eq!(fixture.recover_status(reply).await.open, 1);
+    fixture.exec_sql("DROP TRIGGER reject_handoff;");
+    let mut other = fixture.request.clone();
+    other.liquidation.borrower = Principal::from_slice(&[196]);
+    other.liquidation.debt_pool_id = Principal::from_slice(&[197]);
+    let signed = signed_supply_request(&other);
+    fixture
+        .store
+        .create_supply_submitting("interrupted", &other, &signed)
+        .await
+        .unwrap();
+    fixture.store.recover_submitting_as_ambiguous("restart").await.unwrap();
+    fixture.exec_sql("UPDATE liquidation_intents SET created_at = created_at - 60 WHERE intent_id = 'interrupted'");
+    let mut agent = MockPipelineAgent::new();
+    agent.expect_read_ingress_status().once().returning(move |_, id| {
+        assert_eq!(*id, signed.request_id);
+        panic!("interrupted lookup");
+    });
+    let summary = fixture.recover(agent).await;
+    assert_eq!(summary.open, 1);
+    assert_eq!(summary.recovered, 1);
+    assert_eq!(fixture.status().await, LiquidationIntentStatus::Accepted);
+    assert_eq!(
+        fixture
+            .reopen()
+            .get_intent("interrupted")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        LiquidationIntentStatus::Ambiguous
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_leaves_the_following_recovery_runnable() {
+    use super::super::{Interruption, REQUEST_BUDGET, bounded};
+    let mut results = Vec::new();
+    for ready in [false, true] {
+        let work = async {
+            if !ready {
+                std::future::pending::<()>().await;
+            }
+            42
+        };
+        results.push(bounded(REQUEST_BUDGET, work).await);
+    }
+    assert!(matches!(results.as_slice(), [Err(Interruption::Timeout), Ok(42)]));
+}

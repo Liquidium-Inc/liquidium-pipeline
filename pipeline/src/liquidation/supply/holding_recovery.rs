@@ -39,14 +39,17 @@ impl SupplyOperations {
 
     /// Rechecks one row at a time outside liquidation intake.
     pub(crate) async fn recover_holding_scope(&self, cursor: &mut i64) -> anyhow::Result<()> {
+        crate::liquidation::intent_recovery::bounded(LOOKUP_TIMEOUT, self.recover_one_scope(cursor)).await?
+    }
+
+    async fn recover_one_scope(&self, cursor: &mut i64) -> anyhow::Result<()> {
         let Some(row) = self.wal.unscoped_holding_after(*cursor)? else {
             *cursor = 0;
             return Ok(());
         };
         *cursor = row.cursor;
         let id = row.liq_id.parse::<u128>()?;
-        let scope = tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup_holding_scope(id)).await;
-        if let Ok(Ok(Some(scope))) = scope {
+        if let Some(scope) = self.lookup_holding_scope(id).await.map_err(anyhow::Error::msg)? {
             self.wal.record_holding_scope(&row.liq_id, scope)?;
             tracing::info!(liquidation_id = %row.liq_id, ?scope, "Recovered liquidation holding scope");
         }

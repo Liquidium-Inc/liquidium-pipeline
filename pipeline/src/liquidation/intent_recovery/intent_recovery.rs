@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use candid::Principal;
-use futures::{StreamExt, stream};
+use futures::{FutureExt, StreamExt, stream};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_connectors::backend::ledger_history_backend::LedgerHistoryBackend;
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
@@ -36,6 +36,23 @@ const RECOVERY_CONCURRENCY: usize = 8;
 const REQUEST_BUDGET: Duration = Duration::from_secs(25);
 /// The recovery leaves an older entry to an operator, who possibly moved its collateral by hand already.
 const MAX_ENTRY_AGE_SECS: i64 = 7 * 24 * 3_600;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Interruption {
+    #[error("timed out")]
+    Timeout,
+    #[error("panicked")]
+    Panic,
+}
+
+/// Bounds a single operation so its caller can continue from the journal after interruption.
+pub(crate) async fn bounded<T>(budget: Duration, work: impl Future<Output = T>) -> Result<T, Interruption> {
+    std::panic::AssertUnwindSafe(timeout(budget, work))
+        .catch_unwind()
+        .await
+        .map_err(|_| Interruption::Panic)?
+        .map_err(|_| Interruption::Timeout)
+}
 
 /// What one run of the recovery did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -105,7 +122,10 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
 
     /// Checks independent offers concurrently and keeps competing transfers in one group.
     pub async fn resolve_ambiguous(&self) -> Result<RecoverySummary, String> {
-        let entries = self.store.list_ambiguous().await.map_err(|error| error.to_string())?;
+        let entries = bounded(REQUEST_BUDGET, self.store.list_ambiguous())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
         let mut indices = HashMap::new();
         let mut groups = Vec::new();
         let mut unreadable = false;
@@ -155,7 +175,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         let mut summary = RecoverySummary::default();
         let mut searched = Vec::new();
         for (entry, request) in &group {
-            match timeout(REQUEST_BUDGET, self.wallet_status(entry, request)).await {
+            match bounded(REQUEST_BUDGET, self.wallet_status(entry, request)).await {
                 Ok(Ok(Resolution::Recovered)) => {
                     summary.recovered += 1;
                     continue;
@@ -165,20 +185,31 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                     continue;
                 }
                 Ok(Ok(Resolution::Open)) => {}
+                Ok(Err(error)) if error.is::<tokio::time::error::Elapsed>() => {
+                    incomplete = true;
+                    summary.open += 1;
+                    warn!(intent_id = %entry.intent_id, "wallet status check timed out");
+                    continue;
+                }
                 Ok(Err(error)) => warn!(intent_id = %entry.intent_id, "wallet status unavailable: {error}"),
-                Err(_) => warn!(intent_id = %entry.intent_id, "wallet status check timed out"),
+                Err(error) => {
+                    incomplete = true;
+                    summary.open += 1;
+                    warn!(intent_id = %entry.intent_id, "wallet status check {error}");
+                    continue;
+                }
             }
-            match timeout(REQUEST_BUDGET, self.search(entry, request)).await {
+            match bounded(REQUEST_BUDGET, self.search(entry, request)).await {
                 Ok(Ok(found)) => searched.push(found),
                 Ok(Err(error)) => {
                     incomplete = true;
                     summary.open += 1;
                     warn!(intent_id = %entry.intent_id, "[recovery] {error}");
                 }
-                Err(_) => {
+                Err(error) => {
                     incomplete = true;
                     summary.open += 1;
-                    warn!(intent_id = %entry.intent_id, "[recovery] offer search timed out");
+                    warn!(intent_id = %entry.intent_id, "[recovery] offer search {error}");
                 }
             }
         }
@@ -189,7 +220,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                 continue;
             }
             let intent_id = &found.entry.intent_id;
-            match timeout(REQUEST_BUDGET, self.resolve(found, &shared)).await {
+            match bounded(REQUEST_BUDGET, self.resolve(found, &shared)).await {
                 Ok(Ok(Resolution::Recovered)) => summary.recovered += 1,
                 Ok(Ok(Resolution::Failed)) => summary.failed += 1,
                 Ok(Ok(Resolution::Open)) => summary.open += 1,
@@ -197,9 +228,9 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                     summary.open += 1;
                     warn!(%intent_id, "[recovery] entry stays open: {error}");
                 }
-                Err(_) => {
+                Err(error) => {
                     summary.open += 1;
-                    warn!(%intent_id, "[recovery] result lookup timed out");
+                    warn!(%intent_id, "[recovery] result lookup {error}");
                 }
             }
         }
