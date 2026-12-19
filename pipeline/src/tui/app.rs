@@ -355,6 +355,11 @@ pub(super) struct DepositState {
     pub(super) last: Option<Result<DepositAddress, String>>,
 }
 
+struct PendingSupply {
+    request: SupplyRequest,
+    uncertain: bool,
+}
+
 pub(super) struct App {
     pub(super) config: ConfigSummary,
     pub(super) bad_debt_confirmed: bool,
@@ -408,7 +413,7 @@ pub(super) struct App {
     pub(super) deposit: DepositState,
     pub(super) supply_history: Vec<SupplyOperation>,
     pub(super) supply_history_error: Option<String>,
-    supply_requests: Vec<SupplyRequest>,
+    supply_requests: Vec<PendingSupply>,
     last_supply_reply: Option<Instant>,
 
     pub(super) withdraw_assets: Vec<AssetId>,
@@ -427,7 +432,7 @@ impl App {
             operation.request.pool == pool
                 && operation.owner.to_text() == self.config.liquidator_principal
                 && operation.lending_canister.to_text() == self.config.lending_canister
-                && operation.ic_url == self.config.ic_url
+                && operation.ic_url.trim_end_matches('/') == self.config.ic_url.trim_end_matches('/')
         })
     }
 
@@ -461,6 +466,7 @@ impl App {
         let saved = self
             .supply_requests
             .iter()
+            .map(|pending| &pending.request)
             .find(|request| request.pool == pool)
             .or_else(|| {
                 self.supply_operations_for_pool(pool)
@@ -480,7 +486,10 @@ impl App {
             action,
             amount,
         };
-        self.supply_requests.push(request.clone());
+        self.supply_requests.push(PendingSupply {
+            request: request.clone(),
+            uncertain: false,
+        });
         Ok(request)
     }
 
@@ -500,16 +509,13 @@ impl App {
 
     /// Applies a matching reply without replacing the original request after an unconfirmed send.
     pub(super) fn apply_supply_reply(&mut self, id: &str, reply: Result<SupplyOperation, SupplyError>) {
-        let expected = self
-            .supply_requests
-            .iter()
-            .find(|request| request.id == id)
-            .or_else(|| {
-                self.supply_history
-                    .iter()
-                    .find(|operation| operation.request.id == id)
-                    .map(|op| &op.request)
-            });
+        let pending = self.supply_requests.iter_mut().find(|saved| saved.request.id == id);
+        let expected = pending.as_ref().map(|saved| &saved.request).or_else(|| {
+            self.supply_history
+                .iter()
+                .find(|operation| operation.request.id == id)
+                .map(|op| &op.request)
+        });
         let Some(expected) = expected else { return };
         let reply = match reply {
             Ok(operation) if operation.request != *expected => Err(SupplyError::Unavailable(
@@ -525,10 +531,16 @@ impl App {
                 !operation.reserves_pool()
             }
             Err(SupplyError::Invalid(_) | SupplyError::Busy) => true,
-            Err(_) => false,
+            Err(SupplyError::AtCapacity) => pending.is_some_and(|saved| !saved.uncertain),
+            Err(_) => {
+                if let Some(saved) = pending {
+                    saved.uncertain = true;
+                }
+                false
+            }
         };
         if forget_request {
-            self.supply_requests.retain(|request| request.id != id);
+            self.supply_requests.retain(|saved| saved.request.id != id);
         }
         self.withdraw.in_flight = false;
         self.withdraw.supply_result = Some(reply);
@@ -539,7 +551,7 @@ impl App {
         let mut ids: Vec<_> = self
             .supply_requests
             .iter()
-            .map(|request| request.id.clone())
+            .map(|saved| saved.request.id.clone())
             .chain(
                 self.supply_history
                     .iter()
@@ -569,10 +581,10 @@ impl App {
                 self.withdraw.supply_result = Some(Ok(saved.clone()));
             }
         }
-        self.supply_requests.retain(|request| {
+        self.supply_requests.retain(|saved| {
             !operations
                 .iter()
-                .any(|op| op.request.id == request.id && !op.reserves_pool())
+                .any(|op| op.request.id == saved.request.id && !op.reserves_pool())
         });
         self.supply_history = operations;
         self.supply_history_error = None;

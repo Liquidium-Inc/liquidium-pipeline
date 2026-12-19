@@ -159,6 +159,7 @@ fn lost_replies_keep_the_same_request_and_block_a_different_intent() {
         .unwrap();
     app.withdraw.supply_request = Some(request.clone());
     app.apply_supply_reply(&request.id, Err(SupplyError::Unavailable("reply lost".into())));
+    app.apply_supply_reply(&request.id, Err(SupplyError::AtCapacity));
     assert_eq!(
         app.supply_request(pool(), SupplyAction::Withdraw, "all".into())
             .unwrap(),
@@ -172,7 +173,11 @@ fn lost_replies_keep_the_same_request_and_block_a_different_intent() {
 
 #[test]
 fn definite_submit_refusals_let_the_operator_correct_the_request() {
-    for refusal in [SupplyError::Invalid("amount is too long".into()), SupplyError::Busy] {
+    for refusal in [
+        SupplyError::Invalid("amount is too long".into()),
+        SupplyError::Busy,
+        SupplyError::AtCapacity,
+    ] {
         let mut app = app();
         let refused = app
             .supply_request(pool(), SupplyAction::Withdraw, "all".into())

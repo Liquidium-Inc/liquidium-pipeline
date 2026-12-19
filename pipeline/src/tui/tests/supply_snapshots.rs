@@ -149,12 +149,11 @@ fn short_terminal_shows_refresh_errors_above_stale_claims() {
 #[test]
 fn wrapped_main_claim_keeps_the_supply_status_visible() {
     let mut app = address_app();
-    app.balances.as_mut().unwrap().rows[0].funding = Some(format!(
-        "Resupply 0.000000 · Main claimed ckBTC: 100.00000000 by {}",
-        uuid::Uuid::nil()
-    ));
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 32)).unwrap();
-    terminal.draw(|frame| draw_balances(frame, frame.size(), &app)).unwrap();
+    app.tab = Tab::Balances;
+    app.balances.as_mut().unwrap().rows[0].funding =
+        Some(format!("Main claimed ckBTC: 100.00000000 by {} · ", uuid::Uuid::nil()).repeat(3));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| crate::tui::views::draw_ui(frame, &app)).unwrap();
     let text: String = terminal
         .backend()
         .buffer()
@@ -162,7 +161,8 @@ fn wrapped_main_claim_keeps_the_supply_status_visible() {
         .iter()
         .map(|cell| cell.symbol())
         .collect();
-    assert!(text.contains("Supplies updated"));
+    assert!(text.contains("Updated @"));
+    assert!(text.contains("Supplies updated @"));
     assert!(text.contains("Main claimed ckBTC: 100.00000000"));
 }
 

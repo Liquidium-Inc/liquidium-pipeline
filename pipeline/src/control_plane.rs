@@ -48,6 +48,8 @@ pub use socket::{bind_control_listener, default_sock_path};
 /// Backoff between `accept` retries after a transient failure.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_CLIENTS: usize = 32;
+// Keeps two connections available for pause and resume during slow operator work.
+const MAX_OPERATOR_REQUESTS: usize = MAX_CLIENTS - 2;
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Consecutive transient `accept` failures tolerated before giving up. At
@@ -94,6 +96,7 @@ pub async fn serve_bound_listener_with_hook(
     operator: Option<Arc<dyn OperatorConsole>>,
 ) -> anyhow::Result<()> {
     let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let slots = Arc::new(Semaphore::new(MAX_OPERATOR_REQUESTS));
     let mut consecutive_errors: u32 = 0;
 
     loop {
@@ -125,9 +128,10 @@ pub async fn serve_bound_listener_with_hook(
         let paused = paused.clone();
         let on_transition = on_transition.clone();
         let operator = operator.clone();
+        let slots = slots.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) = handle_client(stream, paused, on_transition, operator).await {
+            if let Err(err) = handle_client(stream, paused, on_transition, operator, slots).await {
                 tracing::warn!("control client handling failed: {err}");
             }
         });
@@ -241,6 +245,7 @@ async fn handle_client(
     paused: Arc<AtomicBool>,
     on_transition: Option<TransitionHook>,
     operator: Option<Arc<dyn OperatorConsole>>,
+    slots: Arc<Semaphore>,
 ) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let line = timeout(CLIENT_IO_TIMEOUT, read_command_line(reader))
@@ -250,7 +255,19 @@ async fn handle_client(
         return Ok(());
     }
     let response = match parse_client_request(&line) {
-        Ok(request) => dispatch_client_request(request, &paused, on_transition.as_ref(), operator.as_deref()).await?,
+        Ok(request @ ClientRequest::Control(_)) => {
+            dispatch_client_request(request, &paused, on_transition.as_ref(), operator.as_deref()).await?
+        }
+        Ok(request) => match slots.try_acquire() {
+            Ok(_permit) => {
+                dispatch_client_request(request, &paused, on_transition.as_ref(), operator.as_deref()).await?
+            }
+            Err(_) if matches!(request, ClientRequest::Reconcile(_)) => "err:operator capacity exhausted\n".into(),
+            Err(_) => {
+                let busy = Err::<(), _>(SupplyError::AtCapacity);
+                format!("{}\n", serde_json::to_string(&busy)?)
+            }
+        },
         Err(error) => error.reply().to_string(),
     };
     timeout(CLIENT_IO_TIMEOUT, async {

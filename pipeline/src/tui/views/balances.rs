@@ -39,14 +39,14 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from("Supplies: refreshing…"));
     }
     if let Some(b) = &app.balances {
-        if let Some(details) = b.rows.get(app.balances_selected).and_then(|row| row.funding.as_ref()) {
-            lines.push(Line::from(details.clone()));
-        }
         let mut updated = format!("Updated @ {}", b.at.format("%H:%M:%S"));
         if let Some(snapshot) = &app.supplies {
             updated.push_str(&format!(" · Supplies updated @ {}", snapshot.at.format("%H:%M:%S")));
         }
         lines.push(Line::from(updated));
+        if let Some(details) = b.rows.get(app.balances_selected).and_then(|row| row.funding.as_ref()) {
+            lines.push(Line::from(details.clone()));
+        }
         lines.push(Line::from("Keys: ↑/↓ select · w transfer · d MEXC address · b refresh"));
     } else {
         lines.push(Line::from("No balances yet (press 'b' to refresh)"));

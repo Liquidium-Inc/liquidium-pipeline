@@ -85,6 +85,8 @@ pub enum SupplyError {
     Invalid(String),
     #[error("this pool has another supply operation in progress")]
     Busy,
+    #[error("operator capacity exhausted, retry later")]
+    AtCapacity,
     #[error("supply operation not found")]
     NotFound,
     #[error("supply storage failed: {0}")]
@@ -178,7 +180,9 @@ pub struct SupplyOperation {
 
 impl SupplyOperation {
     pub(super) fn matches_config(&self, owner: Principal, lending: Principal, url: &str) -> bool {
-        self.owner == owner && self.lending_canister == lending && self.ic_url == url
+        self.owner == owner
+            && self.lending_canister == lending
+            && self.ic_url.trim_end_matches('/') == url.trim_end_matches('/')
     }
 
     pub fn new(request: SupplyRequest, owner: Principal, lending_canister: Principal, ic_url: String) -> Self {

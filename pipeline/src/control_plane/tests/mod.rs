@@ -123,9 +123,13 @@ impl OperatorConsole for RecordingConsole {
     }
 }
 
+fn operator_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(MAX_OPERATOR_REQUESTS))
+}
+
 async fn socket_reply(request: &[u8], paused: Arc<AtomicBool>, operator: Option<Arc<dyn OperatorConsole>>) -> String {
     let (mut client, server) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(handle_client(server, paused, None, operator));
+    let task = tokio::spawn(handle_client(server, paused, None, operator, operator_slots()));
     client.write_all(request).await.unwrap();
     client.shutdown().await.unwrap();
     let mut reply = String::new();

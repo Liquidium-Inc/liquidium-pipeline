@@ -112,9 +112,15 @@ async fn supply_history_gets_daemon_completions_through_the_socket_in_bounded_ba
         async move {
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.unwrap();
-                handle_client(stream, Arc::new(AtomicBool::new(false)), None, Some(console.clone()))
-                    .await
-                    .unwrap();
+                handle_client(
+                    stream,
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    Some(console.clone()),
+                    operator_slots(),
+                )
+                .await
+                .unwrap();
             }
         }
     });

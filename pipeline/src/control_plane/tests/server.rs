@@ -19,6 +19,57 @@ fn reconcile_line() -> String {
     format!("{RECONCILE_PREFIX}{}\n", serde_json::to_string(&request).unwrap())
 }
 
+struct BlockedConsole(Arc<Semaphore>);
+
+#[async_trait::async_trait]
+impl OperatorConsole for BlockedConsole {
+    async fn reconcile(&self, _: ReconcileRequest) -> Result<String, String> {
+        self.0.add_permits(1);
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn paused_and_resumed_while_operator_slots_are_full() {
+    let tmp = TempDir::new().unwrap();
+    if skip_if_uds_unsupported(&tmp) {
+        return;
+    }
+    let path = sock_path(&tmp);
+    let listener = bind_control_listener(&path).unwrap();
+    let paused = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Semaphore::new(0));
+    let server = tokio::spawn(serve_bound_listener_with_hook(
+        listener,
+        paused.clone(),
+        None,
+        Some(Arc::new(BlockedConsole(entered.clone()))),
+    ));
+    let line = reconcile_line();
+    for _ in 0..MAX_OPERATOR_REQUESTS {
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        client.write_all(line.as_bytes()).await.unwrap();
+    }
+    timeout(CLIENT_IO_TIMEOUT, entered.acquire_many(MAX_OPERATOR_REQUESTS as u32))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    timeout(CLIENT_IO_TIMEOUT, async {
+        assert!(send_raw_command(&path, &line).await.starts_with("err:"));
+        let reply = send_raw_command(&path, "supply-history []\n").await;
+        let result = serde_json::from_str::<Result<Vec<SupplyOperation>, SupplyError>>(&reply).unwrap();
+        assert!(matches!(result, Err(SupplyError::AtCapacity)));
+        send_control_command(&path, ControlCommand::Pause).await.unwrap();
+        assert!(paused.load(Ordering::SeqCst));
+        send_control_command(&path, ControlCommand::Resume).await.unwrap();
+        assert!(!paused.load(Ordering::SeqCst));
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn io_deadlines_leave_command_execution_alone() {
     let paused = Arc::new(AtomicBool::new(false));
@@ -28,9 +79,15 @@ async fn io_deadlines_leave_command_execution_alone() {
 
     let (mut client, server) = UnixStream::pair().unwrap();
     client.write_all(line.as_bytes()).await.unwrap();
-    let err = handle_client(server, paused, None, Some(Arc::new(SlowConsole(8 << 20))))
-        .await
-        .unwrap_err();
+    let err = handle_client(
+        server,
+        paused,
+        None,
+        Some(Arc::new(SlowConsole(8 << 20))),
+        operator_slots(),
+    )
+    .await
+    .unwrap_err();
     assert!(err.is::<tokio::time::error::Elapsed>());
 }
 
