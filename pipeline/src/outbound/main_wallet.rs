@@ -30,7 +30,7 @@ use crate::{
 use super::driver::LedgerTransferAttempt;
 
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(20);
-const RECOVERY_DELAY_SECS: i64 = 30;
+pub(crate) const RECOVERY_DELAY_SECS: i64 = 30;
 const LEDGER_EXPIRY_NANOS: u64 = (86_400 + 120) * 1_000_000_000;
 
 fn owner(ctx: &PipelineContext, source: SendSource) -> Principal {

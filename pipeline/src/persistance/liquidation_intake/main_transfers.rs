@@ -13,7 +13,7 @@ use liquidium_pipeline_connectors::outbound::IcpSend;
 
 #[cfg(test)]
 #[path = "tests/main_transfers.rs"]
-pub(in crate::persistance) mod tests;
+pub(crate) mod tests;
 
 use anyhow::{Result, ensure};
 use candid::{Nat, Principal};

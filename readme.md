@@ -329,6 +329,8 @@ Use `liquidator account show` to check the addresses, and `liquidator balance` o
 
 The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
 
+In standalone mode the TUI checks for pending Main or Trader sends every 30 seconds, even when no supply operation is active. Recovering a wallet send alone leaves automatic refills idle.
+
 A pending Main or Trader withdrawal keeps its original transfer and pre-send balance in the intent journal. The worker retries the same transfer for up to one hour, then checks the ledger for the exact payment. After 24 hours plus two minutes, an unchanged balance can also rule out a debit if the index is current, there were no intervening transfers and the journal stayed stable during the read. If proof is incomplete, use the operation ID and ledger in the worker log to reconcile the send. Swaps can use the verified remainder of Trader funds. A second manual Trader send waits until the first is settled.
 
 1. Verify account wiring and balances:

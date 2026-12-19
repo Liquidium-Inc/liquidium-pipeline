@@ -2,7 +2,7 @@ use super::*;
 use crate::{liquidation::supply_service::SupplyPhase, persistance::LiquidationIntentStore};
 use liquidium_pipeline_core::account::model::ChainAccount;
 
-pub(in crate::persistance) fn send(ledger: Principal, amount: u32) -> PreparedSend {
+pub(crate) fn send(ledger: Principal, amount: u32) -> PreparedSend {
     PreparedSend {
         sender: "icp".into(),
         identity: "time".into(),
@@ -18,7 +18,7 @@ pub(in crate::persistance) fn send(ledger: Principal, amount: u32) -> PreparedSe
     }
 }
 
-pub(in crate::persistance) fn withdrawal(id: &str, owner: Principal, ledger: Principal) -> WalletWithdrawal {
+pub(crate) fn withdrawal(id: &str, owner: Principal, ledger: Principal) -> WalletWithdrawal {
     WalletWithdrawal {
         source: Default::default(),
         id: id.into(),
