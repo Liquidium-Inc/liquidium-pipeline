@@ -24,17 +24,19 @@ pub(super) fn draw_profits(f: &mut Frame<'_>, area: Rect, app: &App) {
         Cell::new("Realized"),
         Cell::new("Expected"),
         Cell::new("Δ"),
+        Cell::new("Estimated"),
     ])
     .style(super::table_header_style());
 
     let rows = p.rows.iter().map(|r| {
-        let delta = r.realized - r.expected;
+        let delta = r.realized.saturating_sub(r.expected);
         Row::new(vec![
             Cell::new(r.symbol.clone()).style(Style::default().fg(Color::Cyan)),
             Cell::new(r.count.to_string()).style(Style::default().fg(Color::DarkGray)),
             Cell::new(format_i128_amount(r.realized, r.decimals)).style(super::profit_style(r.realized)),
             Cell::new(format_i128_amount(r.expected, r.decimals)),
             Cell::new(format_i128_amount(delta, r.decimals)).style(super::profit_style(delta)),
+            Cell::new(format_i128_amount(r.estimated, r.decimals)),
         ])
     });
 
@@ -43,9 +45,10 @@ pub(super) fn draw_profits(f: &mut Frame<'_>, area: Rect, app: &App) {
         [
             Constraint::Length(12),
             Constraint::Length(8),
-            Constraint::Percentage(26),
-            Constraint::Percentage(26),
-            Constraint::Percentage(26),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
         ],
     )
     .header(header)

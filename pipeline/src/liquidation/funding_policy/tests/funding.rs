@@ -52,10 +52,10 @@ fn two_full_sources_follow_preference_and_single_source_modes_never_fall_back() 
 }
 
 #[test]
-fn partial_offers_follow_order_without_combining_wallet_and_supply() {
+fn partial_offers_use_the_largest_single_source() {
     let wallet = budget("wallet,supply", 42, 70).select(&candidate()).unwrap();
-    assert_eq!(wallet.funding, SelectedFunding::Wallet);
-    assert_eq!(wallet.repayment.value, Nat::from(40u8));
+    assert_eq!(wallet.funding, SelectedFunding::Supply { profile: profile() });
+    assert_eq!(wallet.repayment.value, Nat::from(70u8));
     assert!(wallet.partial);
     let supply = budget("supply,wallet", 42, 70).select(&candidate()).unwrap();
     assert_eq!(supply.funding, SelectedFunding::Supply { profile: profile() });

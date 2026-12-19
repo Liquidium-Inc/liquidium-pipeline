@@ -891,9 +891,9 @@ fn profit_cell_for_row(row: &ExecutionRowData, app: &App) -> Cell<'static> {
     }
 
     if let Some(outcome) = latest_outcome_for(app, &row.liq_id) {
-        let delta = outcome.realized_profit - outcome.expected_profit;
+        let delta = outcome.profit_delta();
         let style = profit_style_from_delta(delta);
-        return Cell::new(outcome.formatted_realized_profit()).style(style);
+        return Cell::new(outcome.formatted_profit()).style(style);
     }
 
     if let Some((expected, decimals, symbol)) = expected_profit_from_meta(&row.meta_json) {
@@ -922,10 +922,20 @@ fn profit_display_from_snapshot(snapshot: &WalProfitSnapshot) -> Option<(String,
     if let Some(realized_raw) = snapshot.realized_profit_raw.as_deref()
         && let Ok(realized) = realized_raw.parse::<i128>()
     {
-        let style = profit_style_from_delta(realized - expected);
+        let style = profit_style_from_delta(realized.saturating_sub(expected));
         return Some((format_profit(realized, decimals, symbol), style));
     }
 
+    if let Some(estimate) = snapshot
+        .estimated_profit_raw
+        .as_deref()
+        .and_then(|raw| raw.parse::<i128>().ok())
+    {
+        return Some((
+            format!("Est. {}", format_profit(estimate, decimals, symbol)),
+            profit_style_from_delta(estimate.saturating_sub(expected)),
+        ));
+    }
     let style = profit_style_from_delta(expected);
     Some((format_profit(expected, decimals, symbol), style))
 }
@@ -1246,6 +1256,7 @@ mod tests {
         let snapshot = WalProfitSnapshot {
             expected_profit_raw: "1000".to_string(),
             realized_profit_raw: Some("1200".to_string()),
+            estimated_profit_raw: None,
             debt_symbol: "ckUSDT".to_string(),
             debt_decimals: 2,
             updated_at: 0,
@@ -1261,6 +1272,7 @@ mod tests {
         let snapshot = WalProfitSnapshot {
             expected_profit_raw: "-250".to_string(),
             realized_profit_raw: None,
+            estimated_profit_raw: None,
             debt_symbol: "ckUSDT".to_string(),
             debt_decimals: 2,
             updated_at: 0,
@@ -1276,6 +1288,7 @@ mod tests {
         let snapshot = WalProfitSnapshot {
             expected_profit_raw: "not-a-number".to_string(),
             realized_profit_raw: Some("1200".to_string()),
+            estimated_profit_raw: None,
             debt_symbol: "ckUSDT".to_string(),
             debt_decimals: 2,
             updated_at: 0,

@@ -116,7 +116,7 @@ impl ExecutionReceipt {
         {
             fresh.amounts.collateral_received = current.amounts.collateral_received.clone();
         }
-        let collateral_landed = collateral_landed(self.request.liquidation.collateral_share_receiver, &fresh);
+        let collateral_landed = collateral_landed(&self.request, &fresh);
         let change_received = wallet_change_settled(self.request.funding, &fresh.change_tx.status);
         let mut changed = false;
         if self.change_received != change_received {

@@ -10,6 +10,20 @@ use crate::executors::executor::ExecutorRequest;
 use crate::liquidation::collateral_payout_utils::{CollateralPayoutError, classify_collateral_payout};
 use crate::liquidation::ledger_party_utils::{is_default_account, is_owned_by};
 
+/// Checks the signed liquidation terms against the request recorded by Lending.
+pub(super) fn same_offer(
+    original: &liquidium_pipeline_core::types::lending_bindings::LiquidationRequest,
+    expected: &liquidium_pipeline_core::types::protocol_types::LiquidationRequest,
+) -> bool {
+    original.borrower == expected.borrower
+        && original.debt_pool_id == expected.debt_pool_id
+        && original.collateral_pool_id == expected.collateral_pool_id
+        && original.debt_amount == expected.debt_amount
+        && original.receiver_address == expected.receiver_address
+        && original.collateral_share_receiver == expected.collateral_share_receiver
+        && original.buy_bad_debt == expected.buy_bad_debt
+}
+
 /// The canister writes the liquidation id into the memo of the offer transfer, as 16 bytes.
 const LIQUIDATION_MEMO_BYTES: usize = 16;
 /// Allows an offer transfer to precede its journal entry by this many seconds when the clocks differ.

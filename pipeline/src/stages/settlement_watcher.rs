@@ -15,6 +15,59 @@ use liquidium_pipeline_core::types::protocol_types::TransferStatus;
 /// so rows that never settle cannot hide newer ones (audit L09).
 const SETTLEMENT_PAGE_SIZE: usize = 100;
 
+/// Flags a failed supply payout for review while the watcher keeps checking for late delivery.
+fn failed_payout_due(row: &LiqResultRecord, receipt: &ExecutionReceipt) -> bool {
+    row.status == ResultStatus::WaitingCollateral
+        && crate::utils::now_ts().saturating_sub(row.created_at) >= 3_600
+        && matches!(
+            receipt.request.funding,
+            crate::liquidation::funding_policy::SelectedFunding::Supply { .. }
+        )
+        && receipt.request.liquidation.collateral_share_receiver.is_none()
+        && receipt.liquidation_result.as_ref().is_some_and(|result| {
+            result.collateral_share_receiver.is_none()
+                && result.collateral_tx.tx_id.is_none()
+                && matches!(result.collateral_tx.status, TransferStatus::Failed(_))
+        })
+}
+
+/// Records an operator's evidence of terminal failure without changing the accepted repayment.
+pub(crate) async fn record_collateral_absence(
+    wal: &dyn WalStore,
+    id: u128,
+    lending_evidence: &str,
+    ledger_evidence: &str,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        !lending_evidence.trim().is_empty() && !ledger_evidence.trim().is_empty(),
+        "both evidence references are required"
+    );
+    let mut row = wal.get_result(&id.to_string()).await?.context("missing liquidation")?;
+    let meta = decode_receipt_wrapper(&row)
+        .map_err(anyhow::Error::msg)?
+        .context("missing receipt")?;
+    ensure!(
+        failed_payout_due(&row, &meta.receipt)
+            && meta
+                .receipt
+                .liquidation_result
+                .as_ref()
+                .is_some_and(|r| r.id == id && r.supply_funding.is_some())
+            && meta.share_holding.is_none()
+            && meta.meta_v2.is_none()
+            && meta.venue_execution.is_none()
+            && meta.meta.is_empty(),
+        "expected an hour-old failed supply collateral delivery without an active swap"
+    );
+    row.status = ResultStatus::FailedPermanent;
+    row.last_error = Some(format!(
+        "Operator confirmed terminal collateral failure. Lending {lending_evidence}, ledger {ledger_evidence}"
+    ));
+    row.updated_at = crate::utils::now_ts();
+    wal.upsert_result(row).await
+}
+
 pub struct SettlementWatcher<A, D>
 where
     A: PipelineAgent,
@@ -81,7 +134,7 @@ where
     }
 
     #[instrument(name = "settlement.process_row", skip_all, err, fields(row_id = %row.id))]
-    async fn process_row(&self, row: LiqResultRecord) -> Result<(), String> {
+    async fn process_row(&self, mut row: LiqResultRecord) -> Result<(), String> {
         let meta = decode_receipt_wrapper(&row)?
             .ok_or_else(|| format!("receipt not found in WAL meta_json for {}", row.id))?;
         let mut receipt: ExecutionReceipt = meta.receipt;
@@ -101,7 +154,16 @@ where
             }
         };
 
-        if changed {
+        let review = row.last_error.is_none() && failed_payout_due(&row, &receipt);
+        if review {
+            warn!(
+                liq_id,
+                "Collateral delivery still failed after one hour. Check Lending retries and the ledger"
+            );
+            row.last_error =
+                Some("Collateral delivery failed. Verify Lending retries and the ledger before closing".into());
+        }
+        if changed || review {
             let touch_meta = row.status != ResultStatus::WaitingProfit;
             self.update_receipt_meta(&row, &receipt, touch_meta).await?;
         }
@@ -293,6 +355,28 @@ mod tests {
             burned_supply_shares: Nat::from(850u64),
         });
         ExecutionReceipt::from_result(request, liquidation)
+    }
+
+    #[tokio::test]
+    async fn closing_failed_collateral_requires_terminal_evidence_and_preserves_the_repayment() {
+        let receipt = supply_receipt(TransferStatus::Failed("delivery".into()));
+        let mut row = make_row(ResultStatus::WaitingCollateral, receipt.clone());
+        assert!(!failed_payout_due(&row, &receipt));
+        row.created_at = 0;
+        assert!(!failed_payout_due(&row, &supply_receipt(TransferStatus::Pending)));
+        assert!(!failed_payout_due(&row, &supply_receipt(TransferStatus::Success)));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::persistance::sqlite::SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+        let id = row.id.parse().unwrap();
+        db.upsert_result(row.clone()).await.unwrap();
+        assert!(record_collateral_absence(&db, id, "", "blocks").await.is_err());
+        record_collateral_absence(&db, id, "terminal job", "blocks")
+            .await
+            .unwrap();
+        let closed = db.get_result(&row.id).await.unwrap().unwrap();
+        assert_eq!(closed.status, ResultStatus::FailedPermanent);
+        assert_eq!(closed.meta_json, row.meta_json);
+        assert!(record_collateral_absence(&db, id, "job", "blocks").await.is_err());
     }
 
     #[tokio::test]
@@ -673,6 +757,7 @@ mod tests {
             profit_snapshot: Some(WalProfitSnapshot {
                 expected_profit_raw: "1000".to_string(),
                 realized_profit_raw: Some("900".to_string()),
+                estimated_profit_raw: None,
                 debt_symbol: "ckBTC".to_string(),
                 debt_decimals: 8,
                 updated_at: 123,
@@ -680,6 +765,7 @@ mod tests {
             venue_execution: None,
             meta_v2: None,
             share_holding: None,
+            shortfall_since: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
             last_retry_reason: None,

@@ -5,6 +5,7 @@ mod operator;
 
 pub use hop_route::IcpswapRouteLimits;
 pub use hop_route::leg_identity;
+pub(crate) use hop_route::trader_budget;
 
 #[cfg(test)]
 mod hop_route_tests;

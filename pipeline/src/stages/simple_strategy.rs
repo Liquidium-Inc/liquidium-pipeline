@@ -138,6 +138,14 @@ where
     R: TokenRegistryTrait,
     U: CollateralServiceTrait,
 {
+    /// Returns the account that receives the debt asset after liquidation.
+    fn proceeds_owner(&self, funding: SelectedFunding) -> Principal {
+        match funding {
+            SelectedFunding::Wallet => self.config.get_liquidator_principal(),
+            SelectedFunding::Supply { .. } => self.config.get_resupply_principal(),
+        }
+    }
+
     pub fn new(
         config: Arc<C>,
         registry: Arc<R>,
@@ -187,6 +195,25 @@ where
     pub fn with_venue_native_symbols(mut self, symbols: Vec<String>) -> Self {
         self.venue_native_symbols = symbols;
         self
+    }
+
+    /// Rounds the borrower's collateral to the shares Lending would debit for a supply repayment.
+    async fn supply_collateral(
+        &self,
+        borrower: Principal,
+        pool: Principal,
+        token: &ChainToken,
+        seized: &Nat,
+    ) -> Option<Nat> {
+        let ChainToken::Icp { ledger, .. } = token else {
+            return None;
+        };
+        self.token_payout
+            .as_ref()?
+            .rounded_collateral(borrower, pool, *ledger, seized)
+            .await
+            .inspect_err(|error| debug!("Supply collateral quote failed: {error}"))
+            .ok()
     }
 
     /// Selects collateral payout and reserves token liquidity for the accepted candidate.
@@ -348,30 +375,38 @@ where
     async fn funding_budget_for_users(&self, users: &[LiquidatebleUser]) -> Result<FundingBudget, String> {
         let preference = self.funding.preference();
 
-        // Reads wallet balances only when wallet funding is enabled.
-        let balances = if preference.contains(&FundingSource::Wallet) {
-            self.prefetch_balances_for_users(users).await?
-        } else {
-            HashMap::new()
-        };
-
-        let supply = match &self.supply_eligibility {
-            Some(reader) if preference.contains(&FundingSource::Supply) => {
-                // Collects each pool once across borrowers with outstanding debt in supported assets.
-                let pools = users
-                    .iter()
-                    .flat_map(|user| self.supported_debt_positions(user))
-                    .map(|position| position.pool_id)
-                    .unique()
-                    .collect::<Vec<_>>();
-                // Checks the bot's linked profile and its spendable supply in those pools.
-                reader.read(&pools).await
+        let wallet = async {
+            if preference.contains(&FundingSource::Wallet) {
+                self.prefetch_balances_for_users(users).await
+            } else {
+                Ok(HashMap::new())
             }
-            // Blocks supply funding for this cycle when it is disabled or has no reader.
-            _ => SupplyEligibility::blocked(SupplyBlock::ProfileMissing),
         };
-
-        Ok(FundingBudget::new(self.funding.clone(), balances, supply))
+        let supply = async {
+            match &self.supply_eligibility {
+                Some(reader) if preference.contains(&FundingSource::Supply) => {
+                    // Collects each pool once across borrowers with outstanding debt in supported assets.
+                    let pools = users
+                        .iter()
+                        .flat_map(|user| self.supported_debt_positions(user))
+                        .map(|position| position.pool_id)
+                        .unique()
+                        .collect::<Vec<_>>();
+                    // Checks the bot's linked profile and its spendable supply in those pools.
+                    tokio::time::timeout(std::time::Duration::from_secs(15), reader.read(&pools))
+                        .await
+                        .unwrap_or_else(|_| {
+                            SupplyEligibility::blocked(SupplyBlock::Unavailable(
+                                "funding profile read timed out".into(),
+                            ))
+                        })
+                }
+                // Blocks supply funding for this cycle when it is disabled or has no reader.
+                _ => SupplyEligibility::blocked(SupplyBlock::ProfileMissing),
+            }
+        };
+        let (balances, supply) = tokio::join!(wallet, supply);
+        Ok(FundingBudget::new(self.funding.clone(), balances?, supply))
     }
 
     // Helper: Prefetch balances for all debt assets we might need
@@ -382,31 +417,51 @@ where
             .filter_map(|position| resolve_token_for_position(self.registry.as_ref(), position))
             .collect::<HashSet<_>>();
 
+        use futures::{stream, StreamExt};
+        let reads = stream::iter(debt_assets)
+            .map(|asset| async move {
+                let ChainToken::Icp { ledger, .. } = asset else {
+                    return None;
+                };
+                let read = async {
+                    if let Some(reader) = &self.supply_eligibility
+                        && let Some(capacity) = reader.wallet_capacity(ledger).await
+                    {
+                        return capacity;
+                    }
+                    self.account_service
+                        .get_balance(&asset.asset_id())
+                        .await
+                        .map(|balance| balance.value)
+                        .map_err(|error| error.to_string())
+                };
+                let result = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+                    .await
+                    .unwrap_or_else(|_| Err("balance read timed out".into()));
+                Some((ledger, asset, result))
+            })
+            .buffer_unordered(8);
+        futures::pin_mut!(reads);
         let mut balances = HashMap::new();
-        for asset in debt_assets {
-            if let ChainToken::Icp { ledger, .. } = asset {
-                if let Some(eligibility) = &self.supply_eligibility
-                    && eligibility.wallet_is_reserved(ledger)?
-                {
-                    continue;
+        let mut missing = false;
+        while let Some(entry) = reads.next().await {
+            let Some((ledger, asset, result)) = entry else { continue };
+            match result {
+                Ok(available) => {
+                    balances.insert(ledger, available);
                 }
-                match self.account_service.get_balance(&asset.asset_id()).await {
-                    Ok(balance) => {
-                        balances.insert(ledger, balance.value);
-                    }
-                    Err(error) => {
-                        self.watchdog
-                            .notify(WatchdogEvent::BalanceMissing { asset: &asset.symbol() })
-                            .await;
-                        if !self.funding.preference().contains(&FundingSource::Supply) {
-                            return Err("Could not get balance".to_string());
-                        }
-                        warn!("wallet balance for {ledger} is unavailable: {error}");
-                    }
+                Err(error) => {
+                    missing = true;
+                    warn!("Wallet balance for {ledger} unavailable: {error}");
+                    self.watchdog
+                        .notify(WatchdogEvent::BalanceMissing { asset: &asset.symbol() })
+                        .await;
                 }
             }
         }
-
+        if missing && balances.is_empty() && !self.funding.preference().contains(&FundingSource::Supply) {
+            return Err("Could not get balance".into());
+        }
         Ok(balances)
     }
 
@@ -483,7 +538,7 @@ where
         funding_budget: &mut FundingBudget,
         work_users: &mut [LiquidatebleUser],
         result: &mut Vec<ExecutorRequest>,
-        cleared_debts: &HashSet<String>,
+        cleared_debts: &HashSet<(Principal, Principal)>,
     ) -> Result<(), String> {
         if bad_debts.is_empty() {
             return Ok(());
@@ -501,7 +556,7 @@ where
         }
 
         for (user_idx, debt_position) in bad_debts {
-            let debt_key = format!("{}:{}", debt_position.account, debt_position.pool_id);
+            let debt_key = (debt_position.account, debt_position.pool_id);
             if cleared_debts.contains(&debt_key) {
                 continue;
             }
@@ -565,8 +620,7 @@ where
                     debt_pool_id: debt_position.pool_id,
                     collateral_pool_id: debt_position.pool_id,
                     debt_amount: repay_amount.clone(),
-                    // No swap follows, so the main account that paid gets it back directly (audit L03).
-                    receiver_address: self.config.get_liquidator_principal(),
+                    receiver_address: self.proceeds_owner(selection.funding),
                     buy_bad_debt: true,
                     collateral_share_receiver: None,
                 },
@@ -607,7 +661,10 @@ where
         // Build all candidate (user_idx, debt_position, collateral_position) combinations,
         // and collect pure bad-debt positions.
         let (combos, bad_debts) = self.build_combos(&work_users);
-        let mut cleared_debts: HashSet<String> = HashSet::new();
+        let mut cleared_debts = match &self.supply_eligibility {
+            Some(reader) => reader.pending_debts()?,
+            None => HashSet::new(),
+        };
 
         // Price every combo before ranking. Comparing `debt_amount` directly
         // compares raw ledger integers across tokens with different decimals,
@@ -683,7 +740,7 @@ where
             );
         }
 
-        'combos: for RankedCombo {
+        for RankedCombo {
             user_idx,
             debt_position: debt_ref,
             collateral_position: collateral_ref,
@@ -693,7 +750,7 @@ where
             ..
         } in priced
         {
-            let debt_key = format!("{}:{}", debt_ref.account, debt_ref.pool_id);
+            let debt_key = (debt_ref.account, debt_ref.pool_id);
             if cleared_debts.contains(&debt_key) {
                 continue;
             }
@@ -734,7 +791,7 @@ where
                 };
 
             let candidate = self.funding_candidate(&debt_position, &repayment_token);
-            let mut selection = match funding_budget.select(&candidate) {
+            let primary = match funding_budget.select(&candidate) {
                 Ok(selection) => selection,
                 Err(error) => {
                     self.watchdog
@@ -748,15 +805,16 @@ where
                 }
             };
             // Starts each quote from the same borrower because a wallet offer can be smaller.
-            let (candidate_user, mut estimation, gross_estimated_collateral) = loop {
-                let mut user = work_users[user_idx].clone();
-                let estimate = match self
+            let mut next_offer = Some(primary);
+            while let Some(selection) = next_offer.take() {
+                let mut candidate_user = work_users[user_idx].clone();
+                let mut estimation = match self
                     .collateral_service
                     .calculate_liquidation_amounts(
                         selection.repayment.value.clone(),
                         &debt_position,
                         &collateral_position,
-                        &mut user,
+                        &mut candidate_user,
                     )
                     .await
                 {
@@ -766,231 +824,213 @@ where
                             "Skipping combo {} debt / {} collateral: estimation failed: {error}",
                             debt_position.asset, collateral_position.asset
                         );
-                        continue 'combos;
+                        break;
                     }
                 };
-                if selection.funding == SelectedFunding::Wallet {
-                    let gross = estimate.received_collateral.clone();
-                    break (user, estimate, gross);
-                }
-                if let (Some(policy), ChainToken::Icp { ledger, .. }) = (&self.token_payout, &collateral_token) {
-                    match policy
-                        .rounded_collateral(
-                            debt_position.account,
-                            collateral_position.pool_id,
-                            *ledger,
-                            &estimate.received_collateral,
-                        )
-                        .await
-                    {
-                        Ok(gross) => break (user, estimate, gross),
-                        Err(error) => debug!("Supply collateral quote failed: {error}"),
+                let gross_estimated_collateral = match selection.funding {
+                    SelectedFunding::Wallet => estimation.received_collateral.clone(),
+                    SelectedFunding::Supply { .. } => {
+                        let Some(gross) = self
+                            .supply_collateral(
+                                debt_position.account,
+                                collateral_position.pool_id,
+                                &collateral_token,
+                                &estimation.received_collateral,
+                            )
+                            .await
+                        else {
+                            next_offer = funding_budget.wallet_fallback(&candidate).ok();
+                            continue;
+                        };
+                        gross
                     }
-                }
-                let Ok(wallet) = funding_budget.wallet_fallback(&candidate) else {
-                    continue 'combos;
                 };
-                selection = wallet;
-            };
-            let debt_approval_needed =
-                selection.funding == SelectedFunding::Wallet && self.debt_approval_needed(&repayment_token);
-            let debt_fee_total = selection.funding_fee.clone();
-            let offered_repayment = selection.repayment.value.clone();
+                let debt_approval_needed =
+                    selection.funding == SelectedFunding::Wallet && self.debt_approval_needed(&repayment_token);
+                let debt_fee_total = selection.funding_fee.clone();
+                let offered_repayment = selection.repayment.value.clone();
 
-            // The estimator caps one call with the health factor before this request.
-            let repay_cap = close_cap(&debt_position.debt_amount, &work_users[user_idx].health_factor);
-
-            estimation.received_collateral = if gross_estimated_collateral < collateral_token.fee() {
-                0u64.into()
-            } else {
-                gross_estimated_collateral.clone() - collateral_token.fee()
-            };
-
-            if !self.config.should_buy_bad_debt() && estimation.received_collateral == 0u32 {
-                info!(
-                    "⛔️ Skip liquidation: net collateral {} < fee {}",
-                    estimation.received_collateral,
-                    collateral_token.fee()
-                );
-                continue;
-            }
-
-            // The canister settles at most the liquidation-ratio cap and returns
-            // the remainder as change, so the request below is deliberately
-            // oversized. `received_collateral` is paired with the repay figure
-            // the estimator actually chose -- `compute_liquidation_amounts`
-            // derives the seize from the capped repay -- so the profit basis has
-            // to stay on that figure. Charging the oversized request against
-            // collateral from a capped repayment understates profit by the
-            // change we get back, which mislabels profitable liquidations as bad
-            // debt.
-            let expected_repaid_debt = estimation.repaid_debt.clone();
-
-            let amount_in = ChainTokenAmount {
-                token: collateral_token.clone(),
-                value: estimation.received_collateral.clone(),
-            };
-
-            let same_asset = collateral_token.asset_id().address == repayment_token.asset_id().address;
-            let price_coll_ray = estimation.ref_price.clone();
-            let price_debt_ray = estimation.debt_price.clone();
-            let max_slippage_bps = self.config.get_max_allowed_dex_slippage();
-            let swap_needed = estimation.received_collateral != 0u32 && !same_asset;
-            let (swap_args, amount_received, price) = if !swap_needed {
-                (None, amount_in.value.clone(), 1f64)
-            } else {
-                let swap_request = SwapRequest {
-                    pay_asset: collateral_token.asset_id(),
-                    pay_amount: amount_in.clone(),
-                    receive_asset: repayment_token.asset_id(),
-                    receive_address: Some(self.config.get_liquidator_principal().to_string()),
-                    max_slippage_bps: Some(max_slippage_bps),
-                    venue_hint: None,
-                };
-                let price = if price_coll_ray == 0u8 || price_debt_ray == 0u8 {
-                    0.0
+                estimation.received_collateral = if gross_estimated_collateral < collateral_token.fee() {
+                    0u64.into()
                 } else {
-                    let coll_f = price_coll_ray.0.to_f64().unwrap_or(0.0);
-                    let debt_f = price_debt_ray.0.to_f64().unwrap_or(0.0);
-                    if debt_f > 0.0 { coll_f / debt_f } else { 0.0 }
+                    gross_estimated_collateral.clone() - collateral_token.fee()
                 };
 
-                // The multi-venue quote guard compares against this same
-                // conversion, so both use one implementation.
-                let amount_received = oracle_implied_output(
-                    &amount_in.value,
-                    &price_coll_ray,
-                    &price_debt_ray,
-                    u64::from(collateral_token.decimals()),
-                    u64::from(repayment_token.decimals()),
-                )
-                .unwrap_or_else(|_| Nat::from(0u8));
-
-                (Some(swap_request), amount_received, price)
-            };
-
-            let inverse_price = if price > 0.0 { 1.0 / price } else { 0.0 };
-            info!(
-                "💱 Quote: repay_debt={} {} | seized_collateral={} {} | estimated_swap_out={} {} | price={} inverse_price={} | swap={} -> {} | ranked: covers={} out={:?} back={:?}",
-                Self::native_to_units(&expected_repaid_debt, repayment_token.decimals()),
-                repayment_token.symbol(),
-                Self::native_to_units(&estimation.received_collateral, collateral_token.decimals()),
-                collateral_token.symbol(),
-                Self::native_to_units(&amount_received, repayment_token.decimals()),
-                repayment_token.symbol(),
-                price,
-                inverse_price,
-                collateral_token.symbol(),
-                repayment_token.symbol(),
-                covers_debt,
-                settlement,
-                repayment_settlement,
-            );
-
-            let profit = Int::from(amount_received)
-                - Int::from(expected_repaid_debt.clone())
-                - Int::from(debt_fee_total.clone());
-            let is_bad_debt = profit <= 0;
-            let buy_bad_debt = is_bad_debt;
-
-            let min_collateral_amount = match selection.funding {
-                SelectedFunding::Supply { .. } => {
-                    self.funding
-                        .minimum_collateral(&ChainTokenAmount::from_raw(
-                            collateral_token.clone(),
-                            gross_estimated_collateral.clone(),
-                        ))
-                        .map_err(|error| error.to_string())?
-                        .value
+                if !self.config.should_buy_bad_debt() && estimation.received_collateral == 0u32 {
+                    info!(
+                        "⛔️ Skip liquidation: net collateral {} < fee {}",
+                        estimation.received_collateral,
+                        collateral_token.fee()
+                    );
+                    break;
                 }
-                SelectedFunding::Wallet if buy_bad_debt => Self::min_collateral_for_bad_debt(
-                    gross_estimated_collateral.clone(),
-                    self.config.get_bad_debt_collateral_slippage_bps(),
-                ),
-                SelectedFunding::Wallet => 0u8.into(),
-            };
 
-            info!(
-                "📊 Profit: {} {}",
-                Self::signed_native_to_units(&profit, repayment_token.decimals()),
-                repayment_token.symbol()
-            );
+                // Prices the capped repayment because Lending returns the unused part of an oversized offer.
+                let expected_repaid_debt = estimation.repaid_debt.clone();
 
-            if is_bad_debt && !self.config.should_buy_bad_debt() {
-                continue;
-            }
+                let amount_in = ChainTokenAmount {
+                    token: collateral_token.clone(),
+                    value: estimation.received_collateral.clone(),
+                };
 
-            let collateral_share_receiver = match self
-                .plan_collateral_payout(
-                    &mut pool_liquidity,
-                    collateral_position.pool_id,
-                    &collateral_token,
-                    &gross_estimated_collateral,
-                    selection.funding,
-                )
-                .await
-            {
-                Ok(receiver) => receiver,
-                Err(error) if matches!(selection.funding, SelectedFunding::Supply { .. }) => {
-                    debug!("Skipping supply-funded candidate in {}: {error}", candidate.debt_pool);
-                    continue;
-                }
-                Err(error) => return Err(format!("collateral payout planning failed: {error}")),
-            };
-            funding_budget
-                .reserve(&candidate, &selection)
-                .map_err(|error| error.to_string())?;
+                let same_asset = collateral_token.asset_id().address == repayment_token.asset_id().address;
+                let price_coll_ray = estimation.ref_price.clone();
+                let price_debt_ray = estimation.debt_price.clone();
+                let max_slippage_bps = self.config.get_max_allowed_dex_slippage();
+                let proceeds_owner = self.proceeds_owner(selection.funding);
+                let swap_needed = estimation.received_collateral != 0u32 && !same_asset;
+                let (swap_args, amount_received, price) = if !swap_needed {
+                    (None, amount_in.value.clone(), 1f64)
+                } else {
+                    let swap_request = SwapRequest {
+                        pay_asset: collateral_token.asset_id(),
+                        pay_amount: amount_in.clone(),
+                        receive_asset: repayment_token.asset_id(),
+                        receive_address: Some(proceeds_owner.to_text()),
+                        max_slippage_bps: Some(max_slippage_bps),
+                        venue_hint: None,
+                    };
+                    let price = if price_coll_ray == 0u8 || price_debt_ray == 0u8 {
+                        0.0
+                    } else {
+                        let coll_f = price_coll_ray.0.to_f64().unwrap_or(0.0);
+                        let debt_f = price_debt_ray.0.to_f64().unwrap_or(0.0);
+                        if debt_f > 0.0 { coll_f / debt_f } else { 0.0 }
+                    };
 
-            // The trader account receives collateral for a swap (audit L03).
-            // A share payout credits the resolved lending profile; change still goes to the main account.
-            let pays_trader = swap_args.is_some() && collateral_share_receiver.is_none();
-            let collateral_receiver = if pays_trader {
-                self.config.get_trader_principal()
-            } else {
-                self.config.get_liquidator_principal()
-            };
-            result.push(ExecutorRequest {
-                funding: selection.funding,
-                debt_asset: repayment_token.clone(),
-                collateral_asset: collateral_token.clone(),
-                liquidation: LiquidationRequest {
-                    borrower: debt_position.account,
-                    debt_pool_id: debt_position.pool_id,
-                    collateral_pool_id: collateral_position.pool_id,
-                    debt_amount: offered_repayment.clone(),
-                    receiver_address: collateral_receiver,
-                    buy_bad_debt,
-                    collateral_share_receiver,
-                },
-                ref_price: estimation.ref_price,
-                debt_ref_price: estimation.debt_price,
-                // Our own clock, not the canister's: the finalizer uses this to
-                // decide whether these prices are still fresh.
-                ref_price_at: now_ts(),
-                swap_args,
-                expected_profit: profit.0.to_i128().unwrap_or(i128::MAX),
-                debt_approval_needed,
-                min_collateral_amount,
-            });
-            work_users[user_idx] = candidate_user;
+                    // The multi-venue quote guard compares against this same
+                    // conversion, so both use one implementation.
+                    let amount_received = oracle_implied_output(
+                        &amount_in.value,
+                        &price_coll_ray,
+                        &price_debt_ray,
+                        u64::from(collateral_token.decimals()),
+                        u64::from(repayment_token.decimals()),
+                    )
+                    .unwrap_or_else(|_| Nat::from(0u8));
 
-            // The padded request is no proof that the debt closed, so the expected repay decides.
-            // A repay that the collateral capped keeps the debt open for other collateral; one at the close cap does not.
-            if expected_repaid_debt >= repay_cap {
-                cleared_debts.insert(debt_key);
-            }
+                    (Some(swap_request), amount_received, price)
+                };
 
-            if is_bad_debt && self.config.should_buy_bad_debt() {
-                // The request is oversized on purpose; the canister caps the
-                // settlement and returns the difference as change. Reporting the
-                // request alone reads as if we spent twice what we did.
+                let inverse_price = if price > 0.0 { 1.0 / price } else { 0.0 };
                 info!(
-                    "🧯 Buying bad debt: expected_repaid={} {} | requested={} {}",
+                    "💱 Quote: repay_debt={} {} | seized_collateral={} {} | estimated_swap_out={} {} | price={} inverse_price={} | swap={} -> {} | ranked: covers={} out={:?} back={:?}",
                     Self::native_to_units(&expected_repaid_debt, repayment_token.decimals()),
                     repayment_token.symbol(),
-                    Self::native_to_units(&offered_repayment, repayment_token.decimals()),
+                    Self::native_to_units(&estimation.received_collateral, collateral_token.decimals()),
+                    collateral_token.symbol(),
+                    Self::native_to_units(&amount_received, repayment_token.decimals()),
+                    repayment_token.symbol(),
+                    price,
+                    inverse_price,
+                    collateral_token.symbol(),
+                    repayment_token.symbol(),
+                    covers_debt,
+                    settlement,
+                    repayment_settlement,
+                );
+
+                let profit = Int::from(amount_received)
+                    - Int::from(expected_repaid_debt.clone())
+                    - Int::from(debt_fee_total.clone());
+                let is_bad_debt = profit <= 0;
+                let buy_bad_debt = is_bad_debt;
+
+                let min_collateral_amount = match selection.funding {
+                    SelectedFunding::Supply { .. } => {
+                        self.funding
+                            .minimum_collateral(&ChainTokenAmount::from_raw(
+                                collateral_token.clone(),
+                                gross_estimated_collateral.clone(),
+                            ))
+                            .map_err(|error| error.to_string())?
+                            .value
+                    }
+                    SelectedFunding::Wallet if buy_bad_debt => Self::min_collateral_for_bad_debt(
+                        gross_estimated_collateral.clone(),
+                        self.config.get_bad_debt_collateral_slippage_bps(),
+                    ),
+                    SelectedFunding::Wallet => 0u8.into(),
+                };
+
+                info!(
+                    "📊 Profit: {} {}",
+                    Self::signed_native_to_units(&profit, repayment_token.decimals()),
                     repayment_token.symbol()
                 );
+
+                if is_bad_debt && !self.config.should_buy_bad_debt() {
+                    break;
+                }
+
+                let collateral_share_receiver = match self
+                    .plan_collateral_payout(
+                        &mut pool_liquidity,
+                        collateral_position.pool_id,
+                        &collateral_token,
+                        &gross_estimated_collateral,
+                        selection.funding,
+                    )
+                    .await
+                {
+                    Ok(receiver) => receiver,
+                    Err(error) if matches!(selection.funding, SelectedFunding::Supply { .. }) => {
+                        debug!("Supply payout unavailable in {}: {error}", candidate.debt_pool);
+                        next_offer = funding_budget.wallet_fallback(&candidate).ok();
+                        continue;
+                    }
+                    Err(error) => return Err(format!("collateral payout planning failed: {error}")),
+                };
+                funding_budget
+                    .reserve(&candidate, &selection)
+                    .map_err(|error| error.to_string())?;
+
+                // Sends unexpected token payouts to Trader even when the request asks for shares.
+                let collateral_receiver = if swap_args.is_some() {
+                    self.config.get_trader_principal()
+                } else {
+                    proceeds_owner
+                };
+                result.push(ExecutorRequest {
+                    funding: selection.funding,
+                    debt_asset: repayment_token.clone(),
+                    collateral_asset: collateral_token.clone(),
+                    liquidation: LiquidationRequest {
+                        borrower: debt_position.account,
+                        debt_pool_id: debt_position.pool_id,
+                        collateral_pool_id: collateral_position.pool_id,
+                        debt_amount: offered_repayment.clone(),
+                        receiver_address: collateral_receiver,
+                        buy_bad_debt,
+                        collateral_share_receiver,
+                    },
+                    ref_price: estimation.ref_price,
+                    debt_ref_price: estimation.debt_price,
+                    // Our own clock, not the canister's: the finalizer uses this to
+                    // decide whether these prices are still fresh.
+                    ref_price_at: now_ts(),
+                    swap_args,
+                    expected_profit: profit.0.to_i128().unwrap_or(i128::MAX),
+                    debt_approval_needed,
+                    min_collateral_amount,
+                });
+                work_users[user_idx] = candidate_user;
+
+                // Reprices partial repayments on the next scan after the first outcome is known.
+                cleared_debts.insert(debt_key);
+
+                if is_bad_debt && self.config.should_buy_bad_debt() {
+                    // The request is oversized on purpose; the canister caps the
+                    // settlement and returns the difference as change. Reporting the
+                    // request alone reads as if we spent twice what we did.
+                    info!(
+                        "🧯 Buying bad debt: expected_repaid={} {} | requested={} {}",
+                        Self::native_to_units(&expected_repaid_debt, repayment_token.decimals()),
+                        repayment_token.symbol(),
+                        Self::native_to_units(&offered_repayment, repayment_token.decimals()),
+                        repayment_token.symbol()
+                    );
+                }
             }
         }
 
@@ -1001,6 +1041,10 @@ where
         Ok(result)
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::swap_case;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1462,7 +1506,7 @@ mod tests {
     }
 
     /// A ckUSDC debt with ICP collateral, which needs a swap. The trader and the liquidator are different accounts.
-    fn swap_case() -> (
+    pub(crate) fn swap_case() -> (
         SimpleLiquidationStrategy<MockConfigTrait, MockTokenRegistryTrait, MockCollateralServiceTrait>,
         LiquidatebleUser,
     ) {
@@ -1496,6 +1540,8 @@ mod tests {
         let mut cfg = MockConfigTrait::new();
         cfg.expect_get_trader_principal().return_const(p("aaaaa-aa"));
         cfg.expect_get_liquidator_principal().return_const(p("2vxsx-fae"));
+        cfg.expect_get_resupply_principal()
+            .return_const(Principal::from_slice(&[21]));
         cfg.expect_should_buy_bad_debt().return_const(false);
         cfg.expect_get_max_allowed_dex_slippage().return_const(2000u32);
         cfg.expect_get_lending_canister()
@@ -1553,7 +1599,7 @@ mod tests {
         (strategy, mk_user(vec![debt_pos, collateral_pos], 1_000_000, 900))
     }
 
-    /// Credits shares to the resolved profile and sends change to the main account.
+    /// Requests shares for the profile and routes any token fallback to Trader.
     #[tokio::test]
     async fn a_share_payout_request_names_the_resolved_profile() {
         let (strategy, user) = swap_case();
@@ -1572,11 +1618,7 @@ mod tests {
             req.liquidation.collateral_share_receiver,
             Some(Principal::management_canister())
         );
-        assert_eq!(
-            req.liquidation.receiver_address,
-            p("2vxsx-fae"),
-            "the liquidator signs the call"
-        );
+        assert_eq!(req.liquidation.receiver_address, p("aaaaa-aa"));
         // The swap runs after the withdraw.
         assert!(req.swap_args.is_some());
     }
@@ -1639,6 +1681,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_supply_payout_requotes_only_an_enabled_wallet_from_the_original_borrower() {
+        let profile = Principal::self_authenticating(b"strategy funding profile");
+        for (preference, wallet_liquidity) in [
+            ("wallet,supply", None),
+            ("supply,wallet", Some(Ok(0u8.into()))),
+            ("supply,wallet", Some(Err("still unavailable".into()))),
+            ("supply", None),
+        ] {
+            let shares_enabled = wallet_liquidity.is_some();
+            let expect_shares = matches!(wallet_liquidity, Some(Ok(_)));
+            let (mut strategy, mut user) = swap_case();
+            user.positions[0].debt_amount = 20_000_000u64.into();
+            let wallet_enabled = preference != "supply";
+            let mut collateral = MockCollateralServiceTrait::new();
+            collateral
+                .expect_price_ray()
+                .returning(|_| Ok(liquidium_pipeline_core::ray_math::RAY.into()));
+            collateral
+                .expect_calculate_liquidation_amounts()
+                .times(if wallet_enabled { 2 } else { 1 })
+                .returning(|repay, _, _, borrower| {
+                    assert_eq!(borrower.positions[0].debt_amount, 20_000_000u64);
+                    borrower.positions[0].debt_amount -= repay.clone();
+                    let ray = Nat::from(liquidium_pipeline_core::ray_math::RAY);
+                    Ok(LiquidationEstimation {
+                        received_collateral: repay.clone() * 20u8,
+                        repaid_debt: repay,
+                        ref_price: ray.clone() * 10u8,
+                        debt_price: ray,
+                    })
+                });
+            strategy.collateral_service = Arc::new(collateral);
+            let mut positions = MockSharePositions::new();
+            positions.expect_position().once().returning(|_, _, ledger| {
+                Ok(crate::liquidation::share_position_adapter::SharePosition {
+                    ledger,
+                    shares: 200_000_000u64.into(),
+                    native: 200_000_000u64.into(),
+                    lending_index: Some(liquidium_pipeline_core::ray_math::RAY.into()),
+                })
+            });
+            positions.expect_available_liquidity().once().return_once(move |_| {
+                if shares_enabled {
+                    Err("liquidity unavailable".into())
+                } else {
+                    Ok(199_600_000u64.into())
+                }
+            });
+            if let Some(result) = wallet_liquidity {
+                positions
+                    .expect_available_liquidity()
+                    .once()
+                    .return_once(move |_| result);
+            }
+            let positions = Arc::new(positions);
+            let mut strategy = strategy.with_funding(
+                FundingConfig::parse(Some(preference), None, None, None).unwrap(),
+                eligible_supply(&user.positions[0], profile),
+                LiquidityPayoutPolicy::new(positions.clone(), 0),
+            );
+            if shares_enabled {
+                strategy = strategy.with_share_payout(profile, LiquidityPayoutPolicy::new(positions, 0));
+            }
+            let planned = strategy.process(&vec![user]).await.unwrap();
+            if !wallet_enabled {
+                assert!(planned.is_empty());
+                continue;
+            }
+            assert_eq!(planned.len(), 1);
+            let request = &planned[0];
+            assert_eq!(request.funding, SelectedFunding::Wallet);
+            assert_eq!(request.liquidation.debt_amount, 9_980_000u64);
+            assert_eq!(
+                request.liquidation.collateral_share_receiver,
+                expect_shares.then_some(profile)
+            );
+            assert_eq!(request.min_collateral_amount, 0u8);
+            assert!(request.debt_approval_needed);
+            let swap = request.swap_args.as_ref().unwrap();
+            assert_eq!(swap.pay_amount.value, 199_590_000u64);
+            assert_eq!(swap.receive_address.as_deref(), Some("2vxsx-fae"));
+            assert_eq!(request.expected_profit, 9_959_000);
+        }
+    }
+
+    #[tokio::test]
     async fn strategy_supports_all_funding_and_payout_combinations() {
         let profile = Principal::self_authenticating(b"strategy funding profile");
         for (preference, expected) in [
@@ -1646,17 +1774,20 @@ mod tests {
             ("supply,wallet", SelectedFunding::Supply { profile }),
         ] {
             for liquidity in [0u64, 200_000_000] {
-                let (strategy, user) = swap_case();
+                let (strategy, mut user) = swap_case();
+                let AssetType::CkAsset(ledger) = user.positions[0].asset_type else {
+                    panic!("expected ICP debt ledger");
+                };
                 let eligible = eligible_supply(&user.positions[0], profile);
                 let index = Nat::from(liquidium_pipeline_core::ray_math::RAY);
                 let mut positions = MockSharePositions::new();
                 positions
                     .expect_available_liquidity()
-                    .once()
+                    .times(2)
                     .returning(move |_| Ok(liquidity.into()));
                 positions
                     .expect_position()
-                    .times(usize::from(expected != SelectedFunding::Wallet))
+                    .times(2 * usize::from(expected != SelectedFunding::Wallet))
                     .returning(move |_, _, ledger| {
                         Ok(crate::liquidation::share_position_adapter::SharePosition {
                             ledger,
@@ -1666,18 +1797,30 @@ mod tests {
                         })
                     });
                 let positions = Arc::new(positions);
-                let planned = strategy
+                let strategy = strategy
                     .with_funding(
                         FundingConfig::parse(Some(preference), None, None, None).unwrap(),
                         eligible,
                         LiquidityPayoutPolicy::new(positions.clone(), 0),
                     )
-                    .with_share_payout(profile, LiquidityPayoutPolicy::new(positions, 0))
-                    .process(&vec![user])
-                    .await
-                    .unwrap();
+                    .with_share_payout(profile, LiquidityPayoutPolicy::new(positions, 0));
+                let planned = strategy.process(&vec![user.clone()]).await.unwrap();
                 assert_eq!(planned.len(), 1);
                 assert_eq!(planned[0].funding, expected);
+                let main = p("2vxsx-fae");
+                let trader = p("aaaaa-aa");
+                let owner = if expected == SelectedFunding::Wallet {
+                    main
+                } else {
+                    Principal::from_slice(&[21])
+                };
+                let request = &planned[0];
+                assert_eq!(
+                    request.swap_args.as_ref().unwrap().receive_address,
+                    Some(owner.to_text())
+                );
+                assert_eq!(request.share_withdrawal_destination(main, trader), trader);
+                assert_eq!(request.liquidation.receiver_address, trader);
                 assert_eq!(
                     planned[0].liquidation.collateral_share_receiver,
                     (liquidity == 0).then_some(profile)
@@ -1686,6 +1829,25 @@ mod tests {
                     assert!(!planned[0].debt_approval_needed);
                     assert_eq!(planned[0].min_collateral_amount, Nat::from(190_000_000u64));
                 }
+
+                user.positions[1] = mk_position(
+                    user.positions[1].pool_id,
+                    user.account,
+                    ledger,
+                    0,
+                    200_000_000,
+                    Assets::USDC,
+                );
+                let direct = strategy.process(&vec![user]).await.unwrap();
+                assert_eq!(direct.len(), 1);
+                assert_eq!(direct[0].funding, expected);
+                assert_eq!(
+                    direct[0].liquidation.collateral_share_receiver,
+                    (liquidity == 0).then_some(profile)
+                );
+                assert!(direct[0].swap_args.is_none());
+                assert_eq!(direct[0].liquidation.receiver_address, owner);
+                assert_eq!(direct[0].share_withdrawal_destination(main, trader), owner);
             }
         }
     }
@@ -3023,10 +3185,8 @@ mod tests {
         );
     }
 
-    /// A repay that the collateral capped leaves the debt open for the borrower's other collateral.
-    /// At HF 900 one call may repay the whole debt, so the half repay is the collateral's limit.
     #[tokio::test]
-    async fn a_partially_repaid_debt_stays_open_for_the_next_collateral() {
+    async fn a_partially_repaid_debt_uses_fresh_state_for_the_next_collateral() {
         // The estimator settles half of whatever it is asked to repay, and
         // seizes enough for the combo to be profitable.
         let (strategy, pairs) = ranking_probe(5_000, 2_000_000_000);
@@ -3060,17 +3220,18 @@ mod tests {
             Assets::ETH,
         );
 
-        let user = mk_user(vec![debt, ckusdt_collateral, cketh_collateral], 1_000_000_000, 900);
-        let _ = strategy.process(&vec![user]).await.unwrap();
-
-        assert_eq!(
-            pairs.lock().unwrap().clone(),
-            vec![
-                ("USDT".to_string(), "USDT".to_string()),
-                ("USDT".to_string(), "ETH".to_string()),
-            ],
-            "a half-settled debt must still be offered the borrower's other collateral"
+        let user = mk_user(
+            vec![debt.clone(), ckusdt_collateral, cketh_collateral.clone()],
+            1_000_000_000,
+            900,
         );
+        assert_eq!(strategy.process(&vec![user]).await.unwrap().len(), 1);
+        assert_eq!(pairs.lock().unwrap().len(), 1);
+        let mut remaining = debt;
+        remaining.debt_amount = Nat::from(500_000_000u64);
+        let refreshed = mk_user(vec![remaining, cketh_collateral], 500_000_000, 900);
+        let _ = strategy.process(&vec![refreshed]).await.unwrap();
+        assert_eq!(pairs.lock().unwrap().last().unwrap().1, "ETH");
     }
 
     /// Above HF 975 one call repays at most half the debt, so a half repay reaches the close cap.

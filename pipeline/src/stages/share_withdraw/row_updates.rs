@@ -2,40 +2,94 @@
 use super::*;
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
-    /// Hands the row to the finalizer with the amount that arrived as its collateral.
-    pub(super) async fn release(&self, entry: &mut HeldRow) -> Result<(), String> {
-        if entry.holding.arrived == 0u8 {
-            let note = format!(
-                "no tokens were withdrawn: the held amount {} is below the least withdraw",
-                Self::shown(entry, &entry.holding.seized)
-            );
-            return self.park(entry, "withdraw", note).await;
+    /// Releases verified same-asset collateral or unswappable dust in the funding profile.
+    pub(super) async fn retain_supply(&self, entry: &mut HeldRow) -> Result<bool, String> {
+        use crate::liquidation::funding_policy::SelectedFunding;
+        let request = &entry.wrapper.receipt.request;
+        let SelectedFunding::Supply { profile } = request.funding else {
+            return Ok(false);
+        };
+        if request.swap_args.is_some() || entry.holding.withdrawn != 0u8 {
+            return Ok(false);
         }
+        let holding = &entry.holding;
+        let same_asset = request.collateral_asset.asset_id() == request.debt_asset.asset_id();
+        if profile != holding.profile
+            || request.liquidation.collateral_share_receiver != Some(profile)
+            || request.liquidation.collateral_pool_id != holding.pool
+            || (!same_asset && holding.remaining() > Self::min_withdraw(entry))
+        {
+            self.park(
+                entry,
+                "share credit",
+                "retained shares do not match the funding profile or asset".into(),
+            )
+            .await?;
+            return Ok(true);
+        }
+        if !holding.earmarked_shares.as_ref().is_some_and(|shares| *shares != 0u8) {
+            return Ok(true);
+        }
+        self.release_no_swap(entry).await?;
+        Ok(true)
+    }
+
+    /// Includes verified shares left below the withdrawal threshold in the provisional outcome.
+    async fn release_no_swap(&self, entry: &mut HeldRow) -> Result<(), String> {
+        let holding = &mut entry.holding;
+        let rest = holding.remaining();
+        if rest != 0u8 && holding.earmarked_shares.as_ref().is_some_and(|shares| *shares != 0u8) {
+            holding.retained += rest;
+            holding.last_note = Some("retained as supplied capital".into());
+        } else {
+            holding.written_off += rest;
+        }
+        holding.released_at = Some(now_ts());
+        self.persist_holding(entry, ResultStatus::Enqueued, None, None).await
+    }
+
+    /// Hands the finalizer a budget after all material slices have been debited.
+    pub(super) async fn release(&self, entry: &mut HeldRow) -> Result<(), String> {
+        let rest = entry.holding.remaining();
+        if entry.holding.open.is_some() || rest > Self::min_withdraw(entry) {
+            return self
+                .park(
+                    entry,
+                    "withdraw",
+                    "unresolved share debit or remaining collateral".into(),
+                )
+                .await;
+        }
+        if entry.wrapper.receipt.request.swap_args.is_none() {
+            return self.release_no_swap(entry).await;
+        }
+        let budget = entry.holding.net_withdrawals();
+        if budget == 0u8 {
+            if !entry.holding.withdrawals_cover_debit() {
+                return self
+                    .park(entry, "withdraw", "missing proceeds for a recorded share debit".into())
+                    .await;
+            }
+            return self.release_no_swap(entry).await;
+        }
+        entry.holding.written_off += rest;
         let now = now_ts();
         entry.holding.released_at = Some(now);
         entry.holding.open = None;
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
-        if let Some(liquidation) = entry.wrapper.receipt.liquidation_result.as_mut() {
-            // The swap spends the amount that arrived, not the seized amount.
-            liquidation.amounts.collateral_received = entry.holding.arrived.clone();
+        if let Some(liquidation) = entry.wrapper.receipt.liquidation_result.as_mut()
+        {
+            liquidation.amounts.collateral_received = budget.clone();
         }
-        entry.wrapper.share_holding = Some(entry.holding.clone());
-        entry.row.status = ResultStatus::Enqueued;
-        entry.row.last_error = None;
-        entry.row.updated_at = now;
-        encode_meta(&mut entry.row, &entry.wrapper)?;
-        self.wal
-            .upsert_result(entry.row.clone())
-            .await
-            .map_err(|error| error.to_string())?;
+        self.persist_holding(entry, ResultStatus::Enqueued, None, None).await?;
         info!(
             event = "share_holding_released",
             liq_id = %entry.row.id,
             seized = %ChainTokenAmount::from_raw(token.clone(), entry.holding.seized.clone()).formatted(),
-            arrived = %ChainTokenAmount::from_raw(token.clone(), entry.holding.arrived.clone()).formatted(),
+            budget = %ChainTokenAmount::from_raw(token.clone(), budget).formatted(),
             interest = %ChainTokenAmount::from_raw(token, entry.holding.interest()).formatted(),
             held_secs = entry.holding.held_secs(now),
-            "[shares] ✅ tokens withdrawn; row enqueued for finalization"
+            "[shares] withdrawal budget ready for finalization"
         );
         Ok(())
     }
@@ -48,27 +102,36 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
     }
 
     pub(super) async fn save(&self, entry: &mut HeldRow) -> Result<(), String> {
-        entry.wrapper.share_holding = Some(entry.holding.clone());
-        entry.row.updated_at = now_ts();
-        encode_meta(&mut entry.row, &entry.wrapper)?;
-        self.wal
-            .upsert_result(entry.row.clone())
+        self.persist_holding(entry, ResultStatus::HeldAsShares, None, None)
             .await
-            .map_err(|error| format!("failed to save share state for {}: {error}", entry.row.id))
+    }
+
+    pub(super) async fn persist_holding(
+        &self,
+        entry: &mut HeldRow,
+        status: ResultStatus,
+        error: Option<String>,
+        attempt: Option<crate::persistance::HoldingAttempt>,
+    ) -> Result<(), String> {
+        entry.wrapper.share_holding = Some(entry.holding.clone());
+        let mut next = entry.row.clone();
+        next.status = status;
+        next.last_error = error;
+        next.updated_at = now_ts();
+        encode_meta(&mut next, &entry.wrapper)?;
+        self.wal
+            .save_holding(&entry.row, &next, attempt)
+            .await
+            .map_err(|error| error.to_string())?;
+        entry.row = next;
+        Ok(())
     }
 
     /// Stops automatic work on the row and tells an operator why.
     pub(super) async fn park(&self, entry: &mut HeldRow, step: &str, note: String) -> Result<(), String> {
         entry.holding.last_note = Some(note.clone());
-        entry.wrapper.share_holding = Some(entry.holding.clone());
-        entry.row.status = ResultStatus::OperatorRequired;
-        entry.row.last_error = Some(note.clone());
-        entry.row.updated_at = now_ts();
-        encode_meta(&mut entry.row, &entry.wrapper)?;
-        self.wal
-            .upsert_result(entry.row.clone())
-            .await
-            .map_err(|error| error.to_string())?;
+        self.persist_holding(entry, ResultStatus::OperatorRequired, Some(note.clone()), None)
+            .await?;
         warn!(liq_id = %entry.row.id, "[shares] 🛑 operator required: {note}");
         self.watchdog
             .notify(WatchdogEvent::OperatorRequired {

@@ -26,6 +26,7 @@ fn position(ledger: u8, symbol: &str) -> SupplyBalance {
         },
         supplied: Ok(ChainTokenAmount::from_raw(token, Nat::from(100_000_000u64))),
         deposit_address: SupplyDepositAddress::ProfileMissing,
+        claims: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn address_app() -> App {
     app.balances = Some(BalancesSnapshot {
         at: chrono::Local::now(),
         rows: vec![BalanceRowData {
+            funding: None,
             asset: entry.asset.clone(),
             main: "1.5".into(),
             trader: "0".into(),
@@ -109,10 +111,93 @@ fn short_terminal_can_scroll_to_the_complete_pool_address() {
 }
 
 #[test]
+fn main_claim_uses_the_assets_decimal_precision() {
+    use crate::accounting::wallet::{Debit, DebitId};
+
+    for (symbol, decimals, expected) in [("ckUSDC", 6, "12.500000"), ("ICP", 8, "0.12500000")] {
+        let token = ChainToken::Icp {
+            ledger: Principal::anonymous(),
+            symbol: symbol.into(),
+            decimals,
+            fee: Nat::from(10u8),
+        };
+        let debit = Debit {
+            id: DebitId::Intent("liq-7".into()),
+            amount: Nat::from(12_500_000u64),
+        };
+        assert_eq!(
+            crate::tui::format::main_claim(&token, debit),
+            format!(" · Main claimed {symbol}: {expected} by liq-7")
+        );
+    }
+}
+
+#[test]
+fn large_main_claims_stay_visible_in_native_units() {
+    use crate::accounting::wallet::{Debit, DebitId};
+
+    for (decimals, amount) in [(8, Nat::from(u128::MAX) + 1u8), (39, Nat::from(1u8))] {
+        let token = ChainToken::Icp {
+            ledger: Principal::anonymous(),
+            symbol: "TOKEN".into(),
+            decimals,
+            fee: Nat::from(1u8),
+        };
+        let expected = format!(" · Main claimed TOKEN: {} native units by liq-7", amount.0);
+        let debit = Debit {
+            id: DebitId::Intent("liq-7".into()),
+            amount,
+        };
+        assert_eq!(crate::tui::format::main_claim(&token, debit), expected);
+    }
+}
+
+#[test]
+fn short_terminal_shows_refresh_errors_above_stale_claims() {
+    let mut app = address_app();
+    app.tab = Tab::Balances;
+    app.balances.as_mut().unwrap().rows[0].funding = Some("Main claimed ICP: 1.00000000 ".repeat(9));
+    app.apply_supplies(Err(SupplySnapshotError::Timeout));
+    app.supply_history_error = Some("unreachable".into());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| crate::tui::views::draw_ui(frame, &app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("Supply history error: unreachable"));
+    assert!(text.contains("Supplies error:"));
+}
+
+#[test]
+fn wrapped_main_claim_keeps_the_supply_status_visible() {
+    let mut app = address_app();
+    app.tab = Tab::Balances;
+    app.balances.as_mut().unwrap().rows[0].funding =
+        Some(format!("Main claimed ckBTC: 100.00000000 by {} · ", uuid::Uuid::nil()).repeat(3));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| crate::tui::views::draw_ui(frame, &app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("Updated @"));
+    assert!(text.contains("Supplies updated @"));
+    assert!(text.contains("Main claimed ckBTC: 100.00000000"));
+}
+
+#[test]
 fn short_assets_table_scrolls_to_the_selected_balance() {
     let mut app = address_app();
     app.balances.as_mut().unwrap().rows = (1..=24)
         .map(|index| BalanceRowData {
+            funding: None,
             asset: position(index, &format!("coin{index}")).asset,
             main: format!("balance{index}"),
             trader: "0".into(),
@@ -161,6 +246,7 @@ fn a_failed_first_supply_lookup_does_not_hide_wallet_balances_or_display_zero_su
     app.balances = Some(BalancesSnapshot {
         at: chrono::Local::now(),
         rows: vec![BalanceRowData {
+            funding: None,
             asset: asset.clone(),
             main: "1.5".into(),
             trader: "0".into(),
@@ -432,6 +518,8 @@ fn short_terminal_keeps_the_complete_operation_id_above_the_review_reason() {
     for (width, height) in [(100, 35), (80, 24)] {
         let mut app = address_app();
         app.tab = Tab::Balances;
+        app.balances.as_mut().unwrap().rows[0].funding =
+            Some(format!(" · Main claimed ckBTC: 100.00000000 by {}", uuid::Uuid::nil()).repeat(2));
         crate::tui::withdraw::open_withdraw_panel(&mut app);
         let pool = app.supplies.as_ref().unwrap().positions[0].pool.principal;
         app.withdraw.source = WithdrawSource::Supplied(pool);
@@ -445,12 +533,13 @@ fn short_terminal_keeps_the_complete_operation_id_above_the_review_reason() {
             app.config.ic_url.clone(),
         );
         operation.phase = SupplyPhase::NeedsReview {
-            reason: "Lending accepted the withdrawal but its payout requires manual verification on the token ledger"
+            reason: "Lending did not return a withdrawal receipt and the outflow requires manual verification"
                 .into(),
-            previous: Box::new(SupplyPhase::AwaitingPayout {
+            previous: Box::new(SupplyPhase::Withdrawing {
                 amount: Nat::from(100u8),
-                outflow_id: "withdraw_7".into(),
-                after_index: 41,
+                profile: Principal::anonymous(),
+                shares_before: None,
+                expiry: 1000,
             }),
         };
         app.apply_supply_reply(&request.id, Ok(operation));

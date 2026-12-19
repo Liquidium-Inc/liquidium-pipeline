@@ -3,16 +3,16 @@ use super::*;
 
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     pub(super) fn destination(&self, entry: &HeldRow) -> Principal {
-        if entry.wrapper.receipt.request.swap_args.is_some() {
-            self.trader
-        } else {
-            self.liquidator
-        }
+        entry
+            .wrapper
+            .receipt
+            .request
+            .share_withdrawal_destination(self.liquidator, self.trader)
     }
 
     /// Returns the least withdraw that the bot sends for the row's collateral.
     pub(super) fn min_withdraw(entry: &HeldRow) -> Nat {
-        entry.wrapper.receipt.request.collateral_asset.fee() * Nat::from(MIN_WITHDRAW_FEES)
+        withdrawal_threshold(entry.wrapper.receipt.request.collateral_asset.fee())
     }
 
     /// Returns an amount of the row's collateral as text with its symbol.

@@ -1,6 +1,10 @@
 //! Classifies collateral payouts using the requested profile and the canister result.
+use crate::executors::executor::ExecutorRequest;
 use candid::Principal;
-use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, TransferStatus};
+use liquidium_pipeline_core::{
+    tokens::chain_token::ChainToken,
+    types::protocol_types::{AssetType, LiquidationResult, LiquidationStatus, TransferStatus},
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,11 +41,39 @@ pub fn classify_collateral_payout(
     }
 }
 
-/// True when the collateral of `result` needs no further transfer.
-/// That is a share payout, no collateral, or a token transfer that succeeded.
-/// A payout that does not fit the request is never landed.
-pub fn collateral_landed(requested: Option<Principal>, result: &LiquidationResult) -> bool {
-    match classify_collateral_payout(requested, result) {
+/// Returns the ledger for an unexpected token payout that Trader can move to Recovery.
+pub(crate) fn recovery_ledger(request: &ExecutorRequest, result: &LiquidationResult) -> Option<Principal> {
+    let ChainToken::Icp { ledger, .. } = &request.collateral_asset else {
+        return None;
+    };
+    (request.swap_args.is_some()
+        && request.liquidation.collateral_share_receiver.is_some()
+        && result.collateral_share_receiver.is_none()
+        && !matches!(result.status, LiquidationStatus::FailedLiquidation(_))
+        && result.collateral_asset == AssetType::CkAsset(*ledger)
+        && result.amounts.collateral_received != 0u8
+        && result
+            .amounts
+            .collateral_received_as_shares_native
+            .as_ref()
+            .is_none_or(|amount| amount == &0u8))
+    .then_some(*ledger)
+}
+
+/// Tracks token delivery for recovery while keeping the mismatch on the execution receipt.
+pub(crate) fn delivery_payout(
+    request: &ExecutorRequest,
+    result: &LiquidationResult,
+) -> Result<CollateralPayout, CollateralPayoutError> {
+    if recovery_ledger(request, result).is_some() {
+        return Ok(CollateralPayout::Underlying);
+    }
+    classify_collateral_payout(request.liquidation.collateral_share_receiver, result)
+}
+
+/// Returns whether the payout is ready for finalization.
+pub(crate) fn collateral_landed(request: &ExecutorRequest, result: &LiquidationResult) -> bool {
+    match delivery_payout(request, result) {
         Ok(CollateralPayout::Shares(_) | CollateralPayout::NoCollateral) => true,
         Ok(CollateralPayout::Underlying) => matches!(result.collateral_tx.status, TransferStatus::Success),
         Err(_) => false,

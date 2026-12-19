@@ -344,7 +344,7 @@ async fn canister_rejection_marks_a_definite_failure_without_handoff() {
 }
 
 #[tokio::test]
-async fn a_parked_manual_payout_does_not_stop_a_share_payout() {
+async fn an_unknown_manual_withdrawal_does_not_stop_a_share_payout() {
     use crate::liquidation::supply_service::{SupplyAction, SupplyPhase, SupplyRequest};
     use crate::persistance::sqlite::SqliteWalStore;
 
@@ -368,11 +368,12 @@ async fn a_parked_manual_payout_does_not_stop_a_share_payout() {
         )
         .unwrap();
     withdrawal.phase = SupplyPhase::NeedsReview {
-        reason: "withdrawal payout not verified".into(),
-        previous: Box::new(SupplyPhase::AwaitingPayout {
+        reason: "withdrawal reply lost".into(),
+        previous: Box::new(SupplyPhase::Withdrawing {
             amount: Nat::from(100u64),
-            outflow_id: "withdraw_7".into(),
-            after_index: 42,
+            profile,
+            shares_before: None,
+            expiry: 1000,
         }),
     };
     store.save_supply_operation(&withdrawal).unwrap();

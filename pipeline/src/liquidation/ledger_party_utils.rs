@@ -40,13 +40,6 @@ pub fn is_owned_by(party: &LedgerParty, owner: Principal) -> bool {
     }
 }
 
-/// True when `party` is an account with a subaccount that is not all zeros.
-/// An ICP account identifier does not show one.
-/// A subaccount of zeros is the default account, the same as no subaccount.
-pub fn has_nonzero_subaccount(party: &LedgerParty) -> bool {
-    matches!(party, LedgerParty::Account(account) if account.effective_subaccount() != &DEFAULT_SUBACCOUNT)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,15 +70,10 @@ mod tests {
         assert!(is_default_account(&id, owner()));
         assert!(is_owned_by(&id, owner()));
         assert!(!is_owned_by(&id, Principal::anonymous()));
-        assert!(!has_nonzero_subaccount(&id));
     }
 
     #[test]
     fn an_account_with_a_subaccount_belongs_to_its_owner() {
         assert!(is_owned_by(&account(Some([7; 32])), owner()));
-        assert!(has_nonzero_subaccount(&account(Some([7; 32]))));
-        assert!(!has_nonzero_subaccount(&account(None)));
-        // Zeros name the default account.
-        assert!(!has_nonzero_subaccount(&account(Some([0; 32]))));
     }
 }

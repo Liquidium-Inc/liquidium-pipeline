@@ -45,6 +45,7 @@ pub struct PipelineContext {
     pub config: Arc<Config>,
     pub registry: Arc<TokenRegistry>,
     pub main_service: Arc<BalanceService>,
+    pub resupply_service: Arc<BalanceService>,
     pub trader_service: Arc<BalanceService>,
     pub recovery_service: Arc<BalanceService>,
     pub bridge_service: Arc<BalanceService>,
@@ -250,6 +251,11 @@ impl<P: Provider<AnyNetwork> + WalletProvider<AnyNetwork> + Clone + 'static> Pip
             sol_info_bridge,
         ));
 
+        let resupply_accounts = Arc::new(IcpAccountInfoAdapter::new(
+            icp_backend_main.clone(),
+            config.resupply_principal.into(),
+        ));
+        let resupply_service = BalanceService::new(registry.clone(), resupply_accounts);
         let main_service = BalanceService::new(registry.clone(), main_accounts);
         let trader_service = BalanceService::new(registry.clone(), trader_accounts);
         let recovery_service = BalanceService::new(registry.clone(), recovery_accounts);
@@ -372,6 +378,7 @@ impl<P: Provider<AnyNetwork> + WalletProvider<AnyNetwork> + Clone + 'static> Pip
             icpswap_finalizer,
             registry,
             main_service: Arc::new(main_service),
+            resupply_service: Arc::new(resupply_service),
             trader_service: Arc::new(trader_service),
             recovery_service: Arc::new(recovery_service),
             bridge_service: Arc::new(bridge_service),
@@ -514,6 +521,8 @@ mod tests {
             ),
             liquidator_identity: Arc::new(AnonymousIdentity {}),
             trader_identity: Arc::new(AnonymousIdentity {}),
+            resupply_identity: Arc::new(AnonymousIdentity {}),
+            resupply_principal: Principal::from_slice(&[21]),
             bridge_ic_identity: Arc::new(AnonymousIdentity {}),
             liquidator_principal: Principal::from_text("aaaaa-aa").expect("principal"),
             trader_principal: Principal::from_text("2vxsx-fae").expect("principal"),

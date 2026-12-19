@@ -26,10 +26,10 @@ pub struct AddressEntry {
     pub address: String,
 }
 
-/// Every account of the three identities: liquidator, trader and bridge.
-/// Built from the config once, so the table and the log lines agree.
+/// Lists the public addresses derived from the configured identities.
 pub struct AddressBook {
     pub liquidator_principal: Principal,
+    pub resupply_principal: Principal,
     pub trader_principal: Principal,
     /// The account the daemon's recovery sweep pays into.
     pub recovery_account: Account,
@@ -56,6 +56,7 @@ impl AddressBook {
             .map_err(|_| "invalid EVM private key in config".to_string());
         Self {
             liquidator_principal: config.liquidator_principal,
+            resupply_principal: config.resupply_principal,
             trader_principal: config.trader_principal,
             recovery_account: config.get_recovery_account(),
             trader_evm,
@@ -80,6 +81,8 @@ impl AddressBook {
         vec![
             entry("Liquidator", "ICP principal", self.liquidator_principal.to_string()),
             entry("Liquidator", "ICP account id", icp_account_id(self.liquidator_principal)),
+            entry("Resupply", "ICP principal", self.resupply_principal.to_string()),
+            entry("Resupply", "ICP account id", icp_account_id(self.resupply_principal)),
             entry("Trader", "ICP principal", self.trader_principal.to_string()),
             entry("Trader", "ICP account id", icp_account_id(self.trader_principal)),
             entry("Trader recovery", "ICP account", self.recovery_account.to_string()),
@@ -97,6 +100,7 @@ impl AddressBook {
     pub fn simulator_identity(&self) -> serde_json::Value {
         serde_json::json!({
             "liquidator": self.liquidator_principal.to_text(),
+            "resupply": self.resupply_principal.to_text(),
             "trader": self.trader_principal.to_text(),
             "bridge": self.bridge_principal.to_text(),
             "bridgeEvm": self.bridge_evm,
@@ -220,6 +224,7 @@ mod tests {
     fn the_address_book_lists_every_identity_on_every_chain() {
         let book = AddressBook {
             liquidator_principal: Principal::management_canister(),
+            resupply_principal: Principal::from_slice(&[21]),
             trader_principal: Principal::anonymous(),
             recovery_account: Account {
                 owner: Principal::anonymous(),
@@ -237,6 +242,8 @@ mod tests {
         let entries = book.entries();
 
         let roles: Vec<&str> = entries.iter().map(|e| e.role).collect();
+        assert_eq!(roles.iter().filter(|r| **r == "Resupply").count(), 2);
+        assert_eq!(book.simulator_identity()["resupply"], book.resupply_principal.to_text());
         assert_eq!(roles.iter().filter(|r| **r == "Trader").count(), 4);
         assert_eq!(roles.iter().filter(|r| **r == "Bridge").count(), 5);
         // The sweep pays into the trader's subaccount, not the liquidator's.

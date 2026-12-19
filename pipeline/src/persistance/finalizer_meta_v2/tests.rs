@@ -170,6 +170,56 @@ fn envelope(state: MultiVenueExecutionState) -> FinalizerMetaV2 {
     }
 }
 
+#[tokio::test]
+async fn split_swaps_preserve_receipts_even_with_an_opaque_exchange_hash() {
+    use crate::persistance::{
+        LiqMetaWrapper, LiqResultRecord, ResultStatus, WalStore, liquidation_intake::tests::receipt,
+        sqlite::SqliteWalStore,
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+    let owner = Principal::from_slice(&[42]);
+    let mut swap = state_with_venues(&[("mexc", 100), ("kraken", 100), ("rift", 100)]);
+    let token = swap.plan.estimated_receive.token.clone();
+    for leg in &mut swap.legs {
+        leg.status = VenueLegStatus::Completed;
+        leg.result = Some(execution(&leg.quote.pay_amount, &leg.quote.estimated_receive));
+        leg.execution.state = match leg.venue_id.as_str() {
+            "rift" => json!({"rift": {"bridge_in": {"withdraw_bridge_mint_receipt": {
+                "transaction_hash": "0xab", "log_index": Nat::default(), "mint_block_index": Nat::from(700u64),
+                "amount": Nat::from(500u64), "recipient": icrc_ledger_types::icrc1::account::Account::from(owner),
+                "token_symbol": "ckUSDC"
+            }}}}),
+            venue => json!({"cex": {
+                "withdraw_asset": token, "withdraw_address": owner.to_text(),
+                "withdraw_txid": if venue == "mexc" { "ledger:500" } else { "opaque" }
+            }}),
+        };
+    }
+    let mut wrapper = LiqMetaWrapper::new(receipt(42));
+    wrapper.meta_v2 = Some(envelope(swap));
+    store
+        .upsert_result(LiqResultRecord {
+            id: "42".into(),
+            status: ResultStatus::InFlight,
+            attempt: 0,
+            error_count: 0,
+            last_error: None,
+            created_at: 0,
+            updated_at: 0,
+            meta_json: serde_json::to_string(&wrapper).unwrap(),
+        })
+        .await
+        .unwrap();
+    store.update_status("42", ResultStatus::Succeeded, false).await.unwrap();
+    let saved = store.get_result("42").await.unwrap().unwrap();
+    let meta: LiqMetaWrapper = serde_json::from_str(&saved.meta_json).unwrap();
+    assert_eq!(
+        serde_json::to_value(meta.meta_v2).unwrap(),
+        serde_json::to_value(wrapper.meta_v2).unwrap()
+    );
+}
+
 #[test]
 fn envelope_has_exact_version_kind_and_state_shape() {
     let encoded = serde_json::to_value(envelope(state_with_venues(&[("icpswap", 100)]))).expect("serialize envelope");

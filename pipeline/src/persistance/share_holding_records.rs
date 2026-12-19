@@ -7,6 +7,9 @@ use crate::utils::nat_saturating_sub;
 /// A withdraw that is not finished.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum OpenWithdraw {
+    /// Reads an outflow already debited by the previous watcher.
+    #[serde(rename = "Accepted")]
+    LegacyAccepted { outflow_id: String, amount: Nat, at: i64 },
     /// The bot saves this before the call. If it stays after the call, the bot does not know the outcome.
     Submitting {
         /// The amount that the call asks for.
@@ -16,17 +19,56 @@ pub enum OpenWithdraw {
         /// The expiry of the signed request, in Unix seconds. None for an intent saved before this field.
         #[serde(default)]
         expiry_timestamp: Option<u64>,
-        after_index: u64,
         at: i64,
     },
-    /// The canister accepted the withdraw. The payout comes later.
-    Accepted {
-        outflow_id: String,
-        amount: Nat,
-        /// The newest ledger transaction of the destination before the call.
-        after_index: u64,
-        at: i64,
-    },
+}
+
+/// Records a verified debit independently of when its tokens reach the destination.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcceptedWithdrawal {
+    pub outflow_id: String,
+    pub pool: Principal,
+    pub ledger: Principal,
+    pub destination: Principal,
+    pub amount: Nat,
+    pub accepted_at: i64,
+    pub budgeted_fees: Nat,
+}
+
+impl AcceptedWithdrawal {
+    /// Records the confirmed outflow and budgets fees for its route.
+    pub(crate) fn new(
+        accepted: &crate::liquidation::share_position_adapter::WithdrawAccepted,
+        token: &liquidium_pipeline_core::tokens::chain_token::ChainToken,
+        pool: Principal,
+        destination: Principal,
+        now: i64,
+    ) -> Result<Self, String> {
+        let ledger = crate::liquidation::share_position_adapter::ledger_of(token)?;
+        Ok(Self {
+            outflow_id: accepted.outflow_id.clone(),
+            pool,
+            ledger,
+            destination,
+            amount: accepted.amount.clone(),
+            // Uses observation time when the certified reply carries no event time.
+            accepted_at: accepted.accepted_at.unwrap_or(now),
+            budgeted_fees: Self::payout_fees(ledger, token.fee()),
+        })
+    }
+
+    /// Budgets one direct transfer or both transfers through a pool subaccount.
+    pub(crate) fn payout_fees(ledger: Principal, fee: Nat) -> Nat {
+        if Self::uses_subaccount(ledger) { fee * 2u8 } else { fee }
+    }
+
+    pub(crate) fn net(&self) -> Nat {
+        nat_saturating_sub(&self.amount, &self.budgeted_fees)
+    }
+
+    pub(crate) fn uses_subaccount(ledger: Principal) -> bool {
+        ledger.to_text() != crate::utils::ICP_LEDGER_PRINCIPAL
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,8 +80,12 @@ pub struct ShareHolding {
     pub seized: Nat,
     /// The amount that accepted withdraws took out of the position.
     pub withdrawn: Nat,
-    /// The amount that arrived at the destination, after the ledger fees of the pool.
-    pub arrived: Nat,
+    /// Keeps confirmed net proceeds from before the watcher started recording individual slices.
+    #[serde(default, rename = "arrived", skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_proceeds: Option<Nat>,
+    /// Records the verified native value retained in the funding position.
+    #[serde(default)]
+    pub retained: Nat,
     #[serde(default)]
     pub open: Option<OpenWithdraw>,
     pub held_since: i64,
@@ -53,29 +99,111 @@ pub struct ShareHolding {
     /// The amount that an operator declared absent from the position. The row does not wait for it.
     #[serde(default)]
     pub written_off: Nat,
+    #[serde(default)]
+    pub earmarked_shares: Option<Nat>,
+    #[serde(default)]
+    pub(crate) withdrawal_ingress: Option<ic_agent::RequestId>,
+    /// Saves the pre-signing index to bound the shares burned by the accepted amount.
+    #[serde(default)]
+    pub(crate) withdrawal_index: Option<Nat>,
+    #[serde(default)]
+    pub share_event_cursor: Option<u128>,
+    #[serde(default)]
+    pub withdrawals: Vec<AcceptedWithdrawal>,
 }
 
 impl ShareHolding {
+    /// Records one slice against the saved request before any payout or swap work.
+    pub(crate) fn record_withdrawal(
+        &mut self,
+        accepted: &crate::liquidation::share_position_adapter::WithdrawAccepted,
+        token: &liquidium_pipeline_core::tokens::chain_token::ChainToken,
+        destination: Principal,
+        now: i64,
+    ) -> Result<(), String> {
+        let Some(OpenWithdraw::Submitting { amount, .. }) = &self.open else {
+            return Err("missing submitted withdrawal".into());
+        };
+        if accepted.amount == 0u8
+            || accepted.amount > *amount
+            || accepted.outflow_id.is_empty()
+            || self
+                .withdrawals
+                .iter()
+                .any(|slice| slice.outflow_id == accepted.outflow_id)
+        {
+            return Err("withdrawal conflicts with the saved holding".into());
+        }
+        self.withdrawals
+            .push(AcceptedWithdrawal::new(accepted, token, self.pool, destination, now)?);
+        self.accept_debit(&accepted.amount);
+        Ok(())
+    }
+
+    /// Retires only the accepted slice of this holding.
+    pub(crate) fn accept_debit(&mut self, amount: &Nat) {
+        self.withdrawn += amount.clone();
+        if let Some(index) = self.withdrawal_index.take().filter(|index| *index != 0u8)
+            && let Some(held) = &mut self.earmarked_shares
+        {
+            let burned = crate::liquidation::supply_reservations::native_to_shares_ceil(amount, &index);
+            *held = nat_saturating_sub(held, &burned);
+        }
+    }
+
+    /// Protects legacy withdrawals that could still consume shares outside an earmark.
+    pub(crate) fn needs_pool_guard(&self) -> bool {
+        self.debit_pending() && (self.earmarked_shares.is_none() || self.withdrawal_index.is_none())
+    }
+
+    /// Returns true while a withdrawal could still debit the position.
+    pub(crate) fn debit_pending(&self) -> bool {
+        matches!(self.open, Some(OpenWithdraw::Submitting { .. }))
+    }
+
     pub fn new(profile: Principal, pool: Principal, seized: Nat, now: i64) -> Self {
         Self {
             profile,
             pool,
             seized,
             withdrawn: Nat::from(0u8),
-            arrived: Nat::from(0u8),
+            previous_proceeds: None,
+            retained: Nat::default(),
             open: None,
             held_since: now,
             released_at: None,
             next_try_at: 0,
             last_note: None,
             written_off: Nat::from(0u8),
+            earmarked_shares: None,
+            withdrawal_ingress: None,
+            withdrawal_index: None,
+            share_event_cursor: None,
+            withdrawals: Vec::new(),
         }
     }
 
     /// Returns the amount that the row still has in the position.
     pub fn remaining(&self) -> Nat {
-        let gone = self.withdrawn.clone() + self.written_off.clone();
+        let gone = self.withdrawn.clone() + self.written_off.clone() + self.retained.clone();
         nat_saturating_sub(&self.seized, &gone)
+    }
+
+    /// Checks that every debited unit has a recorded withdrawal before treating missing proceeds as zero.
+    pub(crate) fn withdrawals_cover_debit(&self) -> bool {
+        self.withdrawals
+            .iter()
+            .fold(Nat::default(), |sum, slice| sum + slice.amount.clone())
+            == self.withdrawn
+    }
+
+    /// Combines previously delivered proceeds with the net budget for newer outflows.
+    pub(crate) fn net_withdrawals(&self) -> Nat {
+        self.withdrawals
+            .iter()
+            .fold(self.previous_proceeds.clone().unwrap_or_default(), |sum, slice| {
+                sum + slice.net()
+            })
     }
 
     /// Returns the supply interest: the amount that the withdraws took above the seized amount.
@@ -132,7 +260,6 @@ mod tests {
             amount: Nat::from(5u8),
             shares_before: Nat::from(7u8),
             expiry_timestamp: Some(60),
-            after_index: 3,
             at: 0,
         };
         let mut json = serde_json::to_value(pending).unwrap();

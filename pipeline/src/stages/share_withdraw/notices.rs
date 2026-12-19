@@ -1,10 +1,39 @@
 //! The Slack notice for a new held row, and the log of the held totals.
 use super::*;
 
+#[derive(Default)]
+pub(super) struct Exposure {
+    pub(super) after_id: Option<String>,
+    pub(super) by_asset: HashMap<String, (ChainTokenAmount, f64, usize)>,
+}
+
+impl Exposure {
+    /// Counts a holding once when the cursor advances past it.
+    pub(super) fn include(&mut self, entry: &HeldRow) {
+        self.after_id = Some(entry.row.id.clone());
+        let request = &entry.wrapper.receipt.request;
+        let amount = ChainTokenAmount::from_raw(request.collateral_asset.clone(), entry.holding.remaining());
+        // Estimates value at the liquidation price.
+        let usd = amount.to_f64() * reference_price_usd(&request.ref_price).unwrap_or(0.0);
+        let total = self
+            .by_asset
+            .entry(request.collateral_asset.symbol())
+            .or_insert_with(|| {
+                (
+                    ChainTokenAmount::from_raw(request.collateral_asset.clone(), Nat::from(0u8)),
+                    0.0,
+                    0,
+                )
+            });
+        total.0.value += amount.value;
+        total.1 += usd;
+        total.2 += 1;
+    }
+}
+
 impl<D: WalStore> ShareWithdrawWatcher<D> {
     /// Sends one notice per held row and process run.
     pub(super) async fn announce(&self, entry: &HeldRow) {
-        // A row with nothing left to withdraw goes to the swap in this tick.
         if entry.holding.remaining() == 0u8 {
             return;
         }
@@ -18,7 +47,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         }
         let token = entry.wrapper.receipt.request.collateral_asset.clone();
         let details = format!(
-            "liquidation {} holds {} as supply shares in pool {}; the bot withdraws it when the pool has liquidity",
+            "liquidation {} holds {} as supply shares in pool {}",
             entry.row.id,
             ChainTokenAmount::from_raw(token, entry.holding.remaining()).formatted(),
             entry.holding.pool
@@ -32,8 +61,12 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             .await;
     }
 
-    /// Logs the held amount and value per asset. An operator must watch this log, because no cap limits the total.
-    pub(super) fn log_totals(&self, held: &[HeldRow]) {
+    /// Resets the cursor and reports only complete passes over held collateral.
+    pub(super) fn finish_exposure(&self) {
+        let Exposure { by_asset, .. } = std::mem::take(&mut *self.exposure.lock().expect("share cursor"));
+        if by_asset.is_empty() {
+            return;
+        }
         let now = now_ts();
         {
             let mut logged_at = self.totals_logged_at.lock().expect("totals log time");
@@ -42,23 +75,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
             }
             *logged_at = now;
         }
-        let mut by_asset: HashMap<String, (ChainTokenAmount, f64, usize)> = HashMap::new();
-        for entry in held {
-            let request = &entry.wrapper.receipt.request;
-            let amount = ChainTokenAmount::from_raw(request.collateral_asset.clone(), entry.holding.remaining());
-            // The price is from the time of the liquidation. Thus the value is an estimate.
-            let usd = amount.to_f64() * reference_price_usd(&request.ref_price).unwrap_or(0.0);
-            let total = by_asset.entry(request.collateral_asset.symbol()).or_insert_with(|| {
-                (
-                    ChainTokenAmount::from_raw(request.collateral_asset.clone(), Nat::from(0u8)),
-                    0.0,
-                    0,
-                )
-            });
-            total.0.value += amount.value;
-            total.1 += usd;
-            total.2 += 1;
-        }
+        let rows: usize = by_asset.values().map(|total| total.2).sum();
         let total_usd: f64 = by_asset.values().map(|total| total.1).sum();
         for (symbol, (amount, usd, rows)) in by_asset {
             info!(
@@ -72,7 +89,7 @@ impl<D: WalStore> ShareWithdrawWatcher<D> {
         }
         info!(
             event = "share_holding_total_usd",
-            rows = held.len(),
+            rows,
             value_usd = format!("{total_usd:.2}"),
             "[shares] total value held as supply shares"
         );

@@ -40,6 +40,18 @@ pub struct ExecutorRequest {
 }
 
 impl ExecutorRequest {
+    /// Sends collateral to Trader for a swap, or directly to the saved repayment account.
+    pub(crate) fn share_withdrawal_destination(&self, main: Principal, trader: Principal) -> Principal {
+        if self.swap_args.is_some() {
+            trader
+        } else {
+            match self.funding {
+                SelectedFunding::Wallet => main,
+                SelectedFunding::Supply { .. } => self.liquidation.receiver_address,
+            }
+        }
+    }
+
     /// Returns the pools where this request can burn or credit supply shares.
     pub(crate) fn supply_change_pools(&self) -> impl Iterator<Item = Principal> {
         let debit = matches!(self.funding, SelectedFunding::Supply { .. }).then_some(self.liquidation.debt_pool_id);

@@ -29,6 +29,8 @@ pub struct Config {
     /// session derivation. It is never serialized or logged.
     pub(crate) icpswap_mnemonic: Arc<str>,
     pub liquidator_identity: Arc<dyn Identity>,
+    pub resupply_identity: Arc<dyn Identity>,
+    pub resupply_principal: Principal,
     pub trader_identity: Arc<dyn Identity>,
     pub bridge_ic_identity: Arc<dyn Identity>,
     pub liquidator_principal: Principal,
@@ -157,6 +159,7 @@ pub struct Config {
 #[cfg_attr(test, mockall::automock)]
 pub trait ConfigTrait: Send + Sync {
     fn get_liquidator_principal(&self) -> Principal;
+    fn get_resupply_principal(&self) -> Principal;
     fn get_trader_principal(&self) -> Principal;
     fn should_buy_bad_debt(&self) -> bool;
     fn get_max_allowed_dex_slippage(&self) -> u32;
@@ -189,6 +192,10 @@ impl ConfigTrait for Config {
 
     fn should_buy_bad_debt(&self) -> bool {
         self.buy_bad_debt
+    }
+
+    fn get_resupply_principal(&self) -> Principal {
+        self.resupply_principal
     }
 
     fn get_trader_principal(&self) -> Principal {
@@ -315,6 +322,12 @@ impl Config {
         let trader_principal = trader_identity
             .sender()
             .map_err(|e| format!("could not decode trader principal: {e}"))?;
+
+        let resupply_identity =
+            derive_icp_identity(&mnemonic, 0, 2).map_err(|e| format!("could not create resupply identity: {e}"))?;
+        let resupply_principal = resupply_identity
+            .sender()
+            .map_err(|e| format!("could not decode resupply principal: {e}"))?;
 
         let buy_bad_debt = env::var("BUY_BAD_DEBT")
             .map(|v| v.parse().unwrap_or(false))
@@ -460,6 +473,8 @@ impl Config {
             bridge_ic_identity: Arc::new(bridge_ic_identity),
             ic_url,
             liquidator_principal,
+            resupply_identity: Arc::new(resupply_identity),
+            resupply_principal,
             trader_identity: Arc::new(trader_identity),
             trader_principal,
             lending_canister,
