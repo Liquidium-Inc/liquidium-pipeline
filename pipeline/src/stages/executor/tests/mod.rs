@@ -158,6 +158,7 @@ impl crate::watchdog::Watchdog for RecordingWatchdog {
 
 mod execution_flows;
 mod funding;
+mod liquidation_stress;
 mod profile_errors;
 mod receipts;
 mod supply_authorization;
