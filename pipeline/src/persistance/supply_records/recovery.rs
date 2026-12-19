@@ -34,7 +34,37 @@ pub(in crate::persistance) fn record_holding(
     Ok(())
 }
 
-pub(super) fn schedule(conn: &mut SqliteConnection, id: ic_agent::RequestId, slice: &AcceptedWithdrawal) -> Result<()> {
+/// Saves a manual debit and schedules its check in the same transaction.
+pub(super) fn record_manual(
+    conn: &mut SqliteConnection,
+    saved: &SupplyOperation,
+    next: &SupplyOperation,
+    withdrawal: &AcceptedWithdrawal,
+) -> Result<()> {
+    let SupplyPhase::Withdrawing { amount, .. } = saved.effective_phase() else {
+        anyhow::bail!("missing pending withdrawal");
+    };
+    let id = saved
+        .withdrawal_ingress
+        .ok_or_else(|| anyhow::anyhow!("missing withdrawal ingress"))?;
+    anyhow::ensure!(
+        next.withdrawal_ingress == Some(id)
+            && saved.request.action == SupplyAction::Withdraw
+            && saved.owner == next.owner
+            && saved.lending_canister == next.lending_canister
+            && saved.ic_url == next.ic_url
+            && saved.request.pool == withdrawal.pool
+            && saved.owner == withdrawal.destination
+            && saved.token.as_ref().and_then(|token| ledger_of(token).ok()) == Some(withdrawal.ledger)
+            && withdrawal.amount > 0u8
+            && withdrawal.amount <= *amount
+            && !withdrawal.outflow_id.trim().is_empty(),
+        "withdrawal differs from the signed request"
+    );
+    schedule(conn, id, withdrawal)
+}
+
+fn schedule(conn: &mut SqliteConnection, id: ic_agent::RequestId, slice: &AcceptedWithdrawal) -> Result<()> {
     let first = AcceptedWithdrawal::uses_subaccount(slice.ledger).then(|| slice.accepted_at.saturating_add(60));
     let changed = diesel::sql_query(
         "UPDATE withdrawal_attempts SET outflow_id = ?, accepted_at = ?, check_after = ?

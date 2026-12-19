@@ -402,7 +402,7 @@ async fn missing_starting_shares_allow_status_recovery_but_cannot_prove_an_uncha
 }
 
 #[tokio::test]
-async fn operator_landed_requires_the_verified_capped_outflow_and_restarts_review() {
+async fn operator_landed_finishes_only_with_the_verified_capped_outflow() {
     let (_file, wal) = overlapping_attempts();
     let id = RequestId::new(&[1; 32]);
     let attempt = WithdrawalAttempt {
@@ -417,7 +417,20 @@ async fn operator_landed_requires_the_verified_capped_outflow_and_restarts_revie
     let mut events = quiet_history();
     events.push(outflow(1, 900, "801", 90));
     events.push(outflow(2, 960, "capped", 90));
-    let mut op = operation(SupplyPhase::Queued);
+    let mut op = operation(SupplyPhase::Withdrawing {
+        profile: key().profile,
+        shares_before: None,
+        amount: 100u8.into(),
+        expiry: 1000,
+        after_index: 42,
+    });
+    op.token = Some(ChainToken::Icp {
+        ledger: pool(),
+        symbol: "ICP".into(),
+        decimals: 8,
+        fee: 1u8.into(),
+    });
+    op.park("lost reply");
     op.created_at = 1;
     let lending = op.lending_canister;
     assert!(op.matches_config(op.owner, lending, &op.ic_url));
@@ -435,9 +448,9 @@ async fn operator_landed_requires_the_verified_capped_outflow_and_restarts_revie
         .await
         .unwrap();
     assert_eq!(accepted.accepted_at, Some(960));
-    super::super::SupplyOperations::apply_withdrawal(&mut op, 5, Ok(accepted));
+    super::super::SupplyOperations::apply_withdrawal(&mut op, Ok(accepted));
     assert!(!op.review_due());
     assert!(
-        matches!(op.phase, SupplyPhase::AwaitingPayout { amount, outflow_id, .. } if amount == 90u8 && outflow_id == "capped")
+        matches!(op.phase, SupplyPhase::Accepted { withdrawal } if withdrawal.amount == 90u8 && withdrawal.outflow_id == "capped")
     );
 }

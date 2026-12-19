@@ -820,18 +820,56 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
         expiry: 1_000,
         after_index: 42,
     };
+    op.token = Some(ChainToken::Icp {
+        ledger: pool(),
+        symbol: "T".into(),
+        decimals: 8,
+        fee: 1u8.into(),
+    });
     op.withdrawal_claim = Some((key.profile, 40u8.into()));
     let first = ic_agent::RequestId::new(&[3; 32]);
     op.withdrawal_ingress = Some(first);
     wal.save_withdrawal(&op, &before).unwrap();
     assert_eq!(free_shares(&wal, pool()).unwrap(), 160u8);
     let stale = wal.position_checkpoint(key).unwrap();
-    op.phase = SupplyPhase::AwaitingPayout {
-        amount: 40u8.into(),
-        outflow_id: "paid".into(),
-        after_index: 42,
-    };
+    let pending = op.clone();
+    for (outflow, amount) in [("", 40u8), ("paid", 0), ("paid", 41), ("paid", 37)] {
+        super::super::SupplyOperations::apply_withdrawal(
+            &mut op,
+            Ok(crate::liquidation::share_position_adapter::WithdrawAccepted {
+                outflow_id: outflow.into(),
+                amount: amount.into(),
+                accepted_at: Some(999),
+            }),
+        );
+        if amount != 37 {
+            assert!(op.active());
+            assert!(wal.due_checks(i64::MAX).unwrap().is_empty());
+        }
+    }
+    assert_eq!(op.status(), "accepted");
+    assert!(!op.active());
+    assert!(matches!(&op.phase, SupplyPhase::Accepted { withdrawal } if withdrawal.amount == 37u8));
+    let mut wrong = op.clone();
+    wrong.withdrawal_ingress = None;
+    assert!(wal.save_supply_operation(&wrong).is_err());
+    assert_eq!(free_shares(&wal, pool()).unwrap(), 160u8);
     wal.save_supply_operation(&op).unwrap();
+    assert!(wal.save_supply_operation(&pending).is_err());
+    let wal = SqliteWalStore::new(_file.path().to_str().unwrap()).unwrap();
+    assert!(wal.due_checks(1058).unwrap().is_empty());
+    let checks = wal.due_checks(1059).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].outflow_id, "paid");
+    assert!(
+        wal.finish_check(
+            &checks[0],
+            &crate::persistance::supply_records::recovery::CheckResult::Done
+        )
+        .unwrap()
+    );
+    wal.save_supply_operation(&op).unwrap();
+    assert!(wal.due_checks(i64::MAX).unwrap().is_empty());
     assert_ne!(wal.position_checkpoint(key).unwrap(), stale);
     assert_eq!(free_shares(&wal, pool()).unwrap(), 200u8);
     let mut next = save_new(
@@ -851,10 +889,13 @@ fn a_settled_withdrawal_invalidates_a_concurrent_read_and_releases_the_claim() {
     next.withdrawal_claim = Some((key.profile, 80u8.into()));
     next.withdrawal_ingress = Some(ic_agent::RequestId::new(&[4; 32]));
     assert!(wal.save_withdrawal(&next, &stale).is_err());
+    let another = ic_agent::RequestId::new(&[5; 32]);
+    wal.track_withdrawal(another, key.profile, key.pool, op.owner, 1000)
+        .unwrap();
     assert_eq!(
-        wal.withdrawal_attribution(&first, key, op.owner, 999, "outflow")
+        wal.withdrawal_attribution(&another, key, op.owner, 999, "paid")
             .unwrap(),
-        WithdrawalAttribution::Unique
+        WithdrawalAttribution::AssignedElsewhere
     );
     assert!(matches!(
         wal.supply_operation(&next.request.id).unwrap().unwrap().phase,

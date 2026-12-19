@@ -1,4 +1,4 @@
-//! Starts a saved withdrawal and waits for its confirmed payout to Main.
+//! Records a manual withdrawal once Lending confirms the debit.
 use super::prepare::{PreparationError, requested_amount};
 use super::{SupplyError, SupplyOperation, SupplyOperations, SupplyPhase};
 use crate::liquidation::share_position_adapter::{
@@ -47,7 +47,6 @@ impl SupplyOperations {
                 "amount exceeds position/liquidity or does not cover payout fees".into(),
             ));
         }
-        let after_index = self.positions.newest_index(token, operation.owner).await?;
         let expiry = (now_ts() + WITHDRAW_EXPIRY_SECS) as u64;
         let update = self.sign_withdrawal(profile, pool, amount.clone(), operation.owner, expiry)?;
         let mut pending = operation.clone();
@@ -59,27 +58,44 @@ impl SupplyOperations {
             shares_before: Some(position.shares),
             amount,
             expiry,
-            after_index,
+            after_index: 0,
         };
         // Keeps the original request queued if another claim used the available shares.
         self.wal.save_withdrawal(&pending, &before).map_err(|e| e.to_string())?;
         *operation = pending;
-        Self::apply_withdrawal(operation, after_index, self.send_withdrawal(&update).await);
+        Self::apply_withdrawal(operation, self.send_withdrawal(&update).await);
         Ok(())
     }
 
     pub(super) fn apply_withdrawal(
         operation: &mut SupplyOperation,
-        after_index: u64,
         result: Result<crate::liquidation::share_position_adapter::WithdrawAccepted, WithdrawFailure>,
     ) {
         match result {
             Ok(accepted) => {
-                operation.restart_review();
-                operation.phase = SupplyPhase::AwaitingPayout {
-                    amount: accepted.amount,
-                    outflow_id: accepted.outflow_id,
-                    after_index,
+                let (SupplyPhase::Withdrawing { amount, .. }, Some(token)) =
+                    (operation.effective_phase(), &operation.token)
+                else {
+                    operation.note = Some("missing signed withdrawal details".into());
+                    return;
+                };
+                if accepted.amount == 0u8 || accepted.amount > *amount || accepted.outflow_id.trim().is_empty() {
+                    operation.note = Some("withdrawal conflicts with the signed amount or lacks an outflow".into());
+                    return;
+                }
+                match crate::persistance::AcceptedWithdrawal::new(
+                    &accepted,
+                    token,
+                    operation.request.pool,
+                    operation.owner,
+                    now_ts(),
+                ) {
+                    Ok(withdrawal) => {
+                        operation.restart_review();
+                        operation.note = None;
+                        operation.phase = SupplyPhase::Accepted { withdrawal };
+                    }
+                    Err(reason) => operation.note = Some(reason),
                 }
             }
             Err(WithdrawFailure::Refused(error)) => {
@@ -101,7 +117,7 @@ impl SupplyOperations {
                 shares_before,
                 amount,
                 expiry,
-                after_index,
+                ..
             } => {
                 if let Some(id) = &operation.withdrawal_ingress {
                     let result = self
@@ -119,7 +135,7 @@ impl SupplyOperations {
                         })
                         .await?;
                     if let Some(result) = result {
-                        Self::apply_withdrawal(operation, after_index, result);
+                        Self::apply_withdrawal(operation, result);
                     }
                 }
                 operation.review_expired_withdrawal(now_ts());

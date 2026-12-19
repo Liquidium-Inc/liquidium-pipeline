@@ -12,7 +12,9 @@ use crate::commands::liquidation_loop::LoopControl;
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::persistance::ResultStatus;
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
-use crate::liquidation::supply_service::{SupplyAction, SupplyError, SupplyOperation, SupplyRequest, SupplyWallet};
+use crate::liquidation::supply_service::{
+    SupplyAction, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet,
+};
 use liquidium_pipeline_core::{
     tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount},
     types::protocol_types::LendingSupplyPool,
@@ -436,14 +438,23 @@ impl App {
         action: SupplyAction,
         amount: String,
     ) -> Result<SupplyRequest, SupplyError> {
-        // Keeps an unchanged form tied to its pending withdrawal after the pool is free.
+        // Keeps an unchanged form tied to its withdrawal even after acceptance.
         if let Some(previous) = &self.withdraw.supply_request
             && previous.pool == pool
             && previous.action == action
             && previous.amount == amount
             && self
                 .supply_operations_for_pool(pool)
-                .any(|operation| operation.request == *previous && operation.active())
+                .chain(
+                    self.withdraw
+                        .supply_result
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok()),
+                )
+                .any(|operation| {
+                    operation.request == *previous
+                        && (operation.active() || matches!(operation.phase, SupplyPhase::Accepted { .. }))
+                })
         {
             return Ok(previous.clone());
         }
@@ -509,7 +520,7 @@ impl App {
         self.withdraw.supply_result = Some(reply);
     }
 
-    /// Includes pending submissions and accepted payouts even when they no longer reserve a pool.
+    /// Tracks pending submissions outside the recent history window.
     pub(super) fn tracked_supply_ids(&self) -> Vec<String> {
         let mut ids: Vec<_> = self
             .supply_requests

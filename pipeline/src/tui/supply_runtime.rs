@@ -72,13 +72,21 @@ pub(super) async fn poll_history(
         }
         let started_at = Instant::now();
         let ids = tracked.borrow().clone();
+        let mut check_due = false;
         let result = match backend {
             SupplyBackend::Daemon => match daemon_supply_history(&socket, &ids).await {
                 Ok(Some(operations)) => Ok(operations),
                 Ok(None) => Err(format!("daemon unavailable at {}", socket.display())),
                 Err(error) => Err(error.to_string()),
             },
-            SupplyBackend::Standalone => local_history(&ctx.config.db_path, &mut local_store, ids).await,
+            SupplyBackend::Standalone => {
+                local_history(&ctx.config.db_path, &mut local_store, ids)
+                    .await
+                    .map(|(operations, due)| {
+                        check_due = due;
+                        operations
+                    })
+            }
         };
         let advance_supply = backend == SupplyBackend::Standalone
             && result.as_ref().is_ok_and(|operations| {
@@ -89,7 +97,9 @@ pub(super) async fn poll_history(
         if ui_tx.send(UiEvent::SupplyHistory { started_at, result }).is_err() {
             break;
         }
-        if advance_supply && let Err(error) = advance(ctx.clone(), &socket, &mut cursor).await {
+        if (advance_supply || check_due)
+            && let Err(error) = advance(ctx.clone(), &socket, &mut cursor, advance_supply, check_due).await
+        {
             tracing::warn!("manual supply step failed: {error}");
         }
     }
@@ -99,7 +109,7 @@ async fn local_history(
     db_path: &str,
     saved_store: &mut Option<Arc<SqliteWalStore>>,
     ids: Vec<String>,
-) -> Result<Vec<SupplyOperation>, String> {
+) -> Result<(Vec<SupplyOperation>, bool), String> {
     let db_path = db_path.to_owned();
     let store = saved_store.take();
     let (store, history) = tokio::task::spawn_blocking(move || {
@@ -112,7 +122,15 @@ async fn local_history(
         } else {
             store.supply_history(&ids)
         };
-        Ok::<_, anyhow::Error>((store, history.map_err(|error| error.to_string())))
+        let due = store
+            .due_checks(crate::utils::now_ts())
+            .is_ok_and(|checks| !checks.is_empty());
+        Ok::<_, anyhow::Error>((
+            store,
+            history
+                .map(|operations| (operations, due))
+                .map_err(|error| error.to_string()),
+        ))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -122,9 +140,25 @@ async fn local_history(
 }
 
 /// Advances manual operations after checking the socket and taking the local database lease.
-async fn advance(ctx: Arc<PipelineContext>, socket: &Path, cursor: &mut i64) -> Result<(), SupplyError> {
+async fn advance(
+    ctx: Arc<PipelineContext>,
+    socket: &Path,
+    cursor: &mut i64,
+    run_supply: bool,
+    check_due: bool,
+) -> Result<(), SupplyError> {
     if let SupplyRoute::Standalone(_lease) = supply_route(socket, Path::new(&ctx.config.db_path)).await? {
         let operations = operations(ctx)?;
+        if check_due
+            && let Err(error) = operations
+                .recover_payouts(crate::watchdog::noop_watchdog().as_ref())
+                .await
+        {
+            tracing::warn!("Standalone withdrawal checks failed: {error:#}");
+        }
+        if !run_supply {
+            return Ok(());
+        }
         if let Err(error) = operations.recover_holding_scope(cursor).await {
             tracing::warn!("Liquidation holding scope recovery failed: {error:#}");
         }

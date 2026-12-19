@@ -51,6 +51,32 @@ pub struct AcceptedWithdrawal {
 }
 
 impl AcceptedWithdrawal {
+    /// Records the confirmed outflow and budgets fees for its route.
+    pub(crate) fn new(
+        accepted: &crate::liquidation::share_position_adapter::WithdrawAccepted,
+        token: &liquidium_pipeline_core::tokens::chain_token::ChainToken,
+        pool: Principal,
+        destination: Principal,
+        now: i64,
+    ) -> Result<Self, String> {
+        let ledger = crate::liquidation::share_position_adapter::ledger_of(token)?;
+        let fees = if AcceptedWithdrawal::uses_subaccount(ledger) {
+            2u8
+        } else {
+            1u8
+        };
+        Ok(Self {
+            outflow_id: accepted.outflow_id.clone(),
+            pool,
+            ledger,
+            destination,
+            amount: accepted.amount.clone(),
+            // Uses observation time when the certified reply carries no event time.
+            accepted_at: accepted.accepted_at.unwrap_or(now),
+            budgeted_fees: token.fee() * fees,
+        })
+    }
+
     pub(crate) fn net(&self) -> Nat {
         nat_saturating_sub(&self.amount, &self.budgeted_fees)
     }
@@ -124,22 +150,8 @@ impl ShareHolding {
         {
             return Err("withdrawal conflicts with the saved holding".into());
         }
-        let ledger = crate::liquidation::share_position_adapter::ledger_of(token)?;
-        let fees = if AcceptedWithdrawal::uses_subaccount(ledger) {
-            2u8
-        } else {
-            1u8
-        };
-        self.withdrawals.push(AcceptedWithdrawal {
-            outflow_id: accepted.outflow_id.clone(),
-            pool: self.pool,
-            ledger,
-            destination,
-            amount: accepted.amount.clone(),
-            // Uses observation time when the certified reply carries no event time.
-            accepted_at: accepted.accepted_at.unwrap_or(now),
-            budgeted_fees: token.fee() * fees,
-        });
+        self.withdrawals
+            .push(AcceptedWithdrawal::new(accepted, token, self.pool, destination, now)?);
         self.accept_debit(&accepted.amount);
         Ok(())
     }

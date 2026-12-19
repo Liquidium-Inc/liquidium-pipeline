@@ -497,6 +497,13 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
     }
     if let Some(operation) = operation {
         match &operation.phase {
+            SupplyPhase::Accepted { withdrawal } => {
+                if let Some(token) = &operation.token {
+                    let amount = ChainTokenAmount::from_raw(token.clone(), withdrawal.amount.clone());
+                    status_lines.push(Line::from(format!("Accepted: {}", amount.formatted())));
+                }
+                status_lines.push(Line::from(format!("Outflow: {}", withdrawal.outflow_id)));
+            }
             SupplyPhase::PayoutUnresolved { reason, .. }
             | SupplyPhase::Rejected { reason }
             | SupplyPhase::NeedsReview { reason, .. } => {

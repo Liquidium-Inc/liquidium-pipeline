@@ -120,6 +120,10 @@ pub enum SupplyPhase {
         expiry: u64,
         after_index: u64,
     },
+    /// Confirms the share debit without claiming that Main has received the tokens.
+    Accepted {
+        withdrawal: crate::persistance::AcceptedWithdrawal,
+    },
     /// Tracks an accepted withdrawal until its tokens arrive in Main.
     AwaitingPayout {
         amount: Nat,
@@ -228,7 +232,8 @@ impl SupplyOperation {
     pub fn active(&self) -> bool {
         !matches!(
             self.phase,
-            SupplyPhase::PayoutUnresolved { .. }
+            SupplyPhase::Accepted { .. }
+                | SupplyPhase::PayoutUnresolved { .. }
                 | SupplyPhase::Completed { .. }
                 | SupplyPhase::DepositRejected { .. }
                 | SupplyPhase::Refunded { .. }
@@ -318,6 +323,7 @@ impl SupplyOperation {
             SupplyPhase::Funding { .. } => "funding",
             SupplyPhase::Crediting { .. } => "awaiting deposit credit",
             SupplyPhase::Withdrawing { .. } => "withdraw outcome pending",
+            SupplyPhase::Accepted { .. } => "accepted",
             SupplyPhase::AwaitingPayout { .. } => "accepted, awaiting payout",
             SupplyPhase::PayoutUnresolved { .. } => "closed, payout unresolved",
             SupplyPhase::Completed { .. } => "completed",

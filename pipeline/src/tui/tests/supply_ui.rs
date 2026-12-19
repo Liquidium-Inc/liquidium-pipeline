@@ -222,7 +222,7 @@ fn withdrawing_reuses_the_form_id_after_the_pool_reservation_ends() {
 }
 
 #[test]
-fn a_pending_payout_frees_the_form_for_a_new_request_but_keeps_the_existing_retry_id() {
+fn an_accepted_withdrawal_keeps_its_retry_id_until_the_form_is_reopened() {
     let mut app = app();
     let original = app
         .supply_request(pool(), SupplyAction::Withdraw, "all".into())
@@ -230,10 +230,16 @@ fn a_pending_payout_frees_the_form_for_a_new_request_but_keeps_the_existing_retr
     app.withdraw.supply_request = Some(original.clone());
     let mut operation = saved(
         original.clone(),
-        SupplyPhase::AwaitingPayout {
-            amount: Nat::from(100u8),
-            outflow_id: "withdraw_7".into(),
-            after_index: 10,
+        SupplyPhase::Accepted {
+            withdrawal: crate::persistance::AcceptedWithdrawal {
+                amount: Nat::from(100u8),
+                outflow_id: "withdraw_7".into(),
+                ledger: pool(),
+                pool: pool(),
+                destination: Principal::anonymous(),
+                budgeted_fees: 2u8.into(),
+                accepted_at: 10,
+            },
         },
     );
     operation.owner = Principal::from_text(&app.config.liquidator_principal).unwrap();
@@ -246,14 +252,18 @@ fn a_pending_payout_frees_the_form_for_a_new_request_but_keeps_the_existing_retr
             .unwrap(),
         original
     );
+    app.apply_supply_history(std::time::Instant::now(), Ok(vec![]));
+    assert_eq!(
+        app.supply_request(pool(), SupplyAction::Withdraw, "all".into())
+            .unwrap(),
+        original
+    );
     open_withdraw_panel(&mut app);
     let next = app
         .supply_request(pool(), SupplyAction::Withdraw, "all".into())
         .unwrap();
     assert_ne!(next.id, original.id);
-    let tracked = app.active_supply_operation(pool()).unwrap();
-    assert_eq!(tracked.request.id, original.id);
-    assert_eq!(tracked.payout_outflow_id(), Some("withdraw_7"));
+    assert!(app.active_supply_operation(pool()).is_none());
 }
 
 #[test]

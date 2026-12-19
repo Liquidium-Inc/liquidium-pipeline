@@ -160,7 +160,6 @@ impl SupplyOperations {
                 profile,
                 amount,
                 expiry,
-                after_index,
                 ..
             } => {
                 let id = operation
@@ -183,7 +182,10 @@ impl SupplyOperations {
                     .landed_withdrawal(attempt, &receipt)
                     .await
                     .map_err(SupplyError::Invalid)?;
-                Self::apply_withdrawal(operation, after_index, Ok(accepted));
+                Self::apply_withdrawal(operation, Ok(accepted));
+                if !matches!(operation.phase, SupplyPhase::Accepted { .. }) {
+                    return Err(SupplyError::Invalid("outflow does not match the saved request".into()));
+                }
                 return Ok(());
             }
             SupplyPhase::AwaitingPayout {

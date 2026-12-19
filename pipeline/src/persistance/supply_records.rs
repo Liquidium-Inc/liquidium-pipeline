@@ -56,6 +56,8 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
                 destination TEXT NOT NULL, expiry BIGINT NOT NULL,
                 outflow_id TEXT, accepted_at BIGINT, check_after BIGINT, check_failed INTEGER NOT NULL DEFAULT 0
              );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_withdrawal_outflow ON withdrawal_attempts(pool, outflow_id)
+                WHERE outflow_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_withdrawal_checks ON withdrawal_attempts(check_after)
                 WHERE check_after IS NOT NULL;
              CREATE TABLE IF NOT EXISTS payout_members (
@@ -336,6 +338,16 @@ impl SqliteWalStore {
                 .get_result::<JsonRow>(conn)?
                 .operation()?;
             anyhow::ensure!(saved.request == operation.request, "saved supply request changed");
+            if let SupplyPhase::Accepted { withdrawal } = &saved.phase {
+                anyhow::ensure!(
+                    matches!(&operation.phase, SupplyPhase::Accepted { withdrawal: repeated } if repeated == withdrawal),
+                    "cannot replace an accepted withdrawal"
+                );
+                return Ok(());
+            }
+            if let SupplyPhase::Accepted { withdrawal } = &operation.phase {
+                recovery::record_manual(conn, &saved, operation, withdrawal)?;
+            }
             if let SupplyPhase::Completed { receipt } = &saved.phase {
                 anyhow::ensure!(
                     matches!(&operation.phase, SupplyPhase::Completed { receipt: repeated } if repeated == receipt),
