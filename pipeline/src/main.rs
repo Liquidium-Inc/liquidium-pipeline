@@ -290,7 +290,7 @@ enum Commands {
         action: SupplyHoldingAction,
     },
 
-    /// Reconciles a saved Main wallet withdrawal against ledger evidence.
+    /// Reconciles a saved Main or Trader wallet withdrawal against ledger evidence.
     MainWithdrawalReconcile {
         id: String,
         #[command(subcommand)]

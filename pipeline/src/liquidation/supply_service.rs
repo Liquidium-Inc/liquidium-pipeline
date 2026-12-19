@@ -119,13 +119,13 @@ impl SupplyOperations {
     /// Advances pending operations within one execution-worker cycle.
     pub async fn tick(&self) -> anyhow::Result<()> {
         let started = Instant::now();
-        let (main, refills, pending) = tokio::join!(
+        let (wallets, refills, pending) = tokio::join!(
             crate::outbound::main_wallet::recover(&self.ctx, &self.wal),
             self.refill_balances(),
             self.step_pending(started),
         );
-        if let Err(error) = main {
-            tracing::warn!(%error, "Main withdrawal recovery failed");
+        if let Err(error) = wallets {
+            tracing::warn!(%error, "Wallet withdrawal recovery failed");
         }
         if let Err(error) = refills {
             tracing::warn!(%error, "Resupply balance scan failed");

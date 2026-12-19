@@ -15,7 +15,7 @@ use crate::{
         LiquidationIntentStore, WalStore,
         liquidation_intake::tests::receipt,
         main_transfers::{
-            WalletHold, MainWithdrawal, MainWithdrawalResolution,
+            WalletHold, WalletWithdrawal, MainWithdrawalResolution,
             tests::{send, withdrawal},
         },
     },
@@ -280,7 +280,7 @@ async fn a_pending_refill_claims_only_its_own_wallet_even_after_restart() {
     stale.check(wallet, ledger, &current, &99_999u64.into()).unwrap();
     let mut transfer = withdrawal("main", operation.owner, ledger);
     transfer.prepared = Some(send(ledger, 99_999));
-    db.prepare_main_withdrawal(&transfer, &main).unwrap();
+    db.prepare_wallet_withdrawal(&transfer, &main).unwrap();
     assert_eq!(refill_funds(&db, &proceeds, 199_999).await.available(), 99_999u64);
 }
 
@@ -454,7 +454,8 @@ async fn withdrawal_admission_persists_the_exact_send_independently_of_refills()
     let store = store(&file);
     let proceeds = destination();
     let ledger = ledger_of(&proceeds.token).unwrap();
-    let mut withdrawal = MainWithdrawal {
+    let mut withdrawal = WalletWithdrawal {
+        source: Default::default(),
         id: "withdrawal".into(),
         owner: Principal::anonymous(),
         ledger,
@@ -474,14 +475,14 @@ async fn withdrawal_admission_persists_the_exact_send_independently_of_refills()
     )
     .unwrap();
     withdrawal.prepared = Some(send(ledger, 50_000));
-    let error = store.prepare_main_withdrawal(&withdrawal, &funds).unwrap_err();
+    let error = store.prepare_wallet_withdrawal(&withdrawal, &funds).unwrap_err();
     assert!(matches!(
         error.downcast_ref::<WalletHold>(),
         Some(WalletHold::Insufficient { .. })
     ));
-    assert!(store.pending_main_withdrawals().unwrap().is_empty());
+    assert!(store.pending_wallet_withdrawals().unwrap().is_empty());
     withdrawal.prepared = Some(send(ledger, 49_999));
-    store.prepare_main_withdrawal(&withdrawal, &funds).unwrap();
+    store.prepare_wallet_withdrawal(&withdrawal, &funds).unwrap();
 
     let reopened = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
     reopened
@@ -489,7 +490,7 @@ async fn withdrawal_admission_persists_the_exact_send_independently_of_refills()
         .unwrap();
     assert_eq!(reopened.active_supply_operations().unwrap().len(), 1);
     assert_eq!(
-        reopened.pending_main_withdrawals().unwrap().pop().unwrap().prepared,
+        reopened.pending_wallet_withdrawals().unwrap().pop().unwrap().prepared,
         withdrawal.prepared
     );
     let error = reopened
@@ -506,7 +507,8 @@ async fn withdrawal_admission_persists_the_exact_send_independently_of_refills()
 fn operator_resolution_releases_main_and_keeps_the_saved_evidence() {
     let file = NamedTempFile::new().unwrap();
     let store = store(&file);
-    let mut withdrawal = MainWithdrawal {
+    let mut withdrawal = WalletWithdrawal {
+        source: Default::default(),
         id: "operator".into(),
         owner: Principal::from_slice(&[42]),
         ledger: Principal::from_slice(&[11]),
@@ -526,17 +528,17 @@ fn operator_resolution_releases_main_and_keeps_the_saved_evidence() {
     )
     .unwrap();
     withdrawal.prepared = Some(send(withdrawal.ledger, 99));
-    store.prepare_main_withdrawal(&withdrawal, &funds).unwrap();
+    store.prepare_wallet_withdrawal(&withdrawal, &funds).unwrap();
     store
-        .resolve_main_withdrawal(&withdrawal.id, MainWithdrawalResolution::Landed { block: 6 })
+        .resolve_wallet_withdrawal(&withdrawal.id, MainWithdrawalResolution::Landed { block: 6 })
         .unwrap();
-    assert!(store.prepared_main_withdrawal("operator").unwrap().is_none());
+    assert!(store.prepared_wallet_withdrawal("operator").unwrap().is_none());
     assert!(
         store
-            .resolve_main_withdrawal(&withdrawal.id, MainWithdrawalResolution::Landed { block: 7 })
+            .resolve_wallet_withdrawal(&withdrawal.id, MainWithdrawalResolution::Landed { block: 7 })
             .is_err()
     );
-    assert!(store.pending_main_withdrawals().unwrap().is_empty());
+    assert!(store.pending_wallet_withdrawals().unwrap().is_empty());
 }
 
 #[tokio::test]

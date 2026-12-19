@@ -5,7 +5,7 @@ use crate::{
         supply_service::{SupplyAction, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet},
         withdrawal_payout::{PayoutQuery, sweep},
     },
-    persistance::{OpenWithdraw, main_transfers::MainWithdrawal},
+    persistance::{OpenWithdraw, main_transfers::WalletWithdrawal},
     utils::now_ts,
 };
 use liquidium_pipeline_connectors::{
@@ -149,7 +149,8 @@ async fn manual_deposit_withdrawal_and_main_send_compete_with_live_liquidations(
     fixture.chain.set(ledger(0), 5_000);
     fixture.chain.set(pool(0), 3_000);
     let mut withdrawal = pending_withdrawal(&fixture, 1);
-    let transfer = MainWithdrawal {
+    let transfer = WalletWithdrawal {
+        source: Default::default(),
         id: "send".into(),
         owner,
         ledger: ledger(0),
@@ -163,7 +164,7 @@ async fn manual_deposit_withdrawal_and_main_send_compete_with_live_liquidations(
     };
     fixture
         .wal
-        .prepare_main_withdrawal(&transfer, &fixture.main(0))
+        .prepare_wallet_withdrawal(&transfer, &fixture.main(0))
         .unwrap();
     let mut deposit = operation(
         &fixture,
@@ -190,7 +191,7 @@ async fn manual_deposit_withdrawal_and_main_send_compete_with_live_liquidations(
     assert_eq!(fixture.supply(0), 0);
     accept_withdrawal(&fixture, &mut withdrawal);
     fixture.chain.set(ledger(0), 960);
-    fixture.wal.finish_main_withdrawal("send").unwrap();
+    fixture.wal.finish_wallet_withdrawal("send").unwrap();
     deposit.phase = SupplyPhase::Crediting {
         profile: funding_profile(),
         transfer: "2".into(),
@@ -203,7 +204,7 @@ async fn manual_deposit_withdrawal_and_main_send_compete_with_live_liquidations(
     deposit.deposit_profile = Some(funding_profile());
     fixture.wal.save_supply_operation(&deposit).unwrap();
     fixture.wal.save_supply_operation(&deposit).unwrap();
-    assert!(fixture.wal.finish_main_withdrawal("send").is_err());
+    assert!(fixture.wal.finish_wallet_withdrawal("send").is_err());
     assert_eq!(fixture.supply(0), CREDIT - FEE);
     fixture
         .accepted(vec![request(50, Mode::SupplyTokens, 0, 1, CREDIT - FEE)], 1)

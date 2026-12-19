@@ -17,10 +17,11 @@ use liquidium_pipeline_core::{
 };
 
 use crate::{
-    context::PipelineContext,
+    accounting::wallet::{WalletFunds, WalletJournal},
+    context::{PipelineContext, build_ic_agent},
     liquidation::ledger_party_utils::is_ledger_account,
     persistance::{
-        main_transfers::{MainWithdrawal, MainWithdrawalResolution},
+        main_transfers::{MainWithdrawalResolution, SendSource, WalletWithdrawal},
         sqlite::SqliteWalStore,
     },
     utils::now_ts,
@@ -32,40 +33,58 @@ const SUBMIT_TIMEOUT: Duration = Duration::from_secs(20);
 const RECOVERY_DELAY_SECS: i64 = 30;
 const LEDGER_EXPIRY_NANOS: u64 = (86_400 + 120) * 1_000_000_000;
 
-fn sender(ctx: &PipelineContext, store: &SqliteWalStore, id: &str) -> IcpSender<IcpBackendImpl<ic_agent::Agent>> {
-    let store = store.clone();
-    let id = id.to_owned();
-    IcpSender::new(
-        Arc::new(
-            IcpBackendImpl::new(ctx.agent.clone()).with_ingress(Arc::new(move |update| {
-                store
-                    .track_transfer(
-                        &id,
-                        update,
-                        crate::persistance::main_transfers::TransferJournal::MainSend,
-                    )
-                    .map_err(|error| error.to_string())
-            })),
-        ),
-        Account::from(ctx.config.liquidator_principal),
-    )
+fn owner(ctx: &PipelineContext, source: SendSource) -> Principal {
+    match source {
+        SendSource::Main => ctx.config.liquidator_principal,
+        SendSource::Trader => ctx.config.trader_principal,
+    }
 }
 
-/// Admits and journals a Main withdrawal before sending the saved transfer.
+fn sender(
+    ctx: &PipelineContext,
+    store: &SqliteWalStore,
+    withdrawal: &WalletWithdrawal,
+) -> Result<IcpSender<IcpBackendImpl<ic_agent::Agent>>, String> {
+    let store = store.clone();
+    let id = withdrawal.id.clone();
+    let agent = match withdrawal.source {
+        SendSource::Main => ctx.agent.clone(),
+        SendSource::Trader => Arc::new(build_ic_agent(&ctx.config.ic_url, ctx.config.trader_identity.clone())?),
+    };
+    if agent.get_principal().map_err(|error| error.to_string())? != withdrawal.owner {
+        return Err("Signing identity differs from the saved wallet owner".into());
+    }
+    Ok(IcpSender::new(
+        Arc::new(IcpBackendImpl::new(agent).with_ingress(Arc::new(move |update| {
+            store
+                .track_transfer(
+                    &id,
+                    update,
+                    crate::persistance::main_transfers::TransferJournal::WalletSend,
+                )
+                .map_err(|error| error.to_string())
+        }))),
+        Account::from(withdrawal.owner),
+    ))
+}
+
+/// Admits and journals a wallet withdrawal before sending the saved transfer.
 #[allow(dead_code, reason = "Operator withdrawals are called from the CLI and TUI binary.")]
 pub(crate) async fn withdraw(
     ctx: &PipelineContext,
+    source: SendSource,
     token: ChainToken,
     to: ChainAccount,
     amount: Nat,
 ) -> Result<String, String> {
     let ChainToken::Icp { ledger, .. } = token else {
-        return Err("a Main wallet journal withdrawal requires an ICP ledger".into());
+        return Err("a wallet journal withdrawal requires an ICP ledger".into());
     };
     let store = SqliteWalStore::new(&ctx.config.db_path).map_err(|error| error.to_string())?;
-    let mut withdrawal = MainWithdrawal {
+    let mut withdrawal = WalletWithdrawal {
+        source,
         id: uuid::Uuid::new_v4().to_string(),
-        owner: ctx.config.liquidator_principal,
+        owner: owner(ctx, source),
         ledger,
         lending: ctx.config.lending_canister,
         network: ctx.config.ic_url.clone(),
@@ -75,19 +94,19 @@ pub(crate) async fn withdraw(
         balance_before: None,
         transfer_ingress: None,
     };
-    let sender = sender(ctx, &store, &withdrawal.id);
+    let sender = sender(ctx, &store, &withdrawal)?;
     tokio::time::timeout(
         SUBMIT_TIMEOUT,
         prepare(ctx, &store, &sender, token, to, amount, &mut withdrawal),
     )
     .await
-    .map_err(|_| "Main withdrawal balance check timed out".to_string())??;
+    .map_err(|_| "Wallet withdrawal balance check timed out".to_string())??;
     let submit = finish(&store, &sender, &withdrawal, LedgerTransferAttempt::First);
     tokio::time::timeout(SUBMIT_TIMEOUT, submit)
         .await
         .map_err(|_| {
             format!(
-                "Main withdrawal {} still pending after the ledger timed out",
+                "Wallet withdrawal {} still pending after the ledger timed out",
                 withdrawal.id
             )
         })?
@@ -101,12 +120,12 @@ async fn prepare(
     token: ChainToken,
     to: ChainAccount,
     amount: Nat,
-    withdrawal: &mut MainWithdrawal,
+    withdrawal: &mut WalletWithdrawal,
 ) -> Result<(), String> {
     if amount == 0u8 {
-        return Err("Main withdrawal amount must be positive".into());
+        return Err("Wallet withdrawal amount must be positive".into());
     }
-    let funds = crate::liquidation::funding_policy::read_main(store, &ctx.agent, withdrawal.owner, withdrawal.ledger)
+    let funds = WalletFunds::read(store, ctx.agent.as_ref(), withdrawal.source.wallet(withdrawal.owner), withdrawal.ledger)
         .await
         .map_err(|error| error.to_string())?;
     let intent = OutboundIntent {
@@ -128,29 +147,32 @@ async fn prepare(
     withdrawal.prepared = Some(sender.prepare_with_fee(&intent, fee)?);
     withdrawal.balance_before = Some(funds.observed().clone());
     store
-        .prepare_main_withdrawal(withdrawal, &funds)
+        .prepare_wallet_withdrawal(withdrawal, &funds)
         .map_err(|error| error.to_string())
 }
 
 async fn finish(
     store: &SqliteWalStore,
     sender: &dyn OutboundSender,
-    withdrawal: &MainWithdrawal,
+    withdrawal: &WalletWithdrawal,
     attempt: LedgerTransferAttempt,
 ) -> Result<String, String> {
-    let prepared = withdrawal.prepared.as_ref().ok_or("Main withdrawal was not prepared")?;
+    let prepared = withdrawal
+        .prepared
+        .as_ref()
+        .ok_or("Wallet withdrawal was not prepared")?;
     let result = match attempt.send(sender, prepared).await {
         SendOutcome::Landed { receipt } => Ok(receipt),
         SendOutcome::NeverLanded { reason }
         | SendOutcome::BelowMinimum { reason }
         | SendOutcome::Reverted { reason } => Err(reason),
         SendOutcome::Open { reason } | SendOutcome::InFlight { reason } | SendOutcome::Deferred { reason } => {
-            return Err(format!("Main withdrawal {} still pending: {reason}", withdrawal.id));
+            return Err(format!("Wallet withdrawal {} still pending: {reason}", withdrawal.id));
         }
     };
-    store.finish_main_withdrawal(&withdrawal.id).map_err(|error| {
+    store.finish_wallet_withdrawal(&withdrawal.id).map_err(|error| {
         format!(
-            "Main withdrawal {} finished with {result:?}; journal update failed: {error}",
+            "Wallet withdrawal {} finished with {result:?}; journal update failed: {error}",
             withdrawal.id
         )
     })?;
@@ -167,13 +189,13 @@ pub(crate) async fn reconcile(
 
     let store = SqliteWalStore::new(&ctx.config.db_path)?;
     let withdrawal = store
-        .prepared_main_withdrawal(id)?
-        .context("no prepared Main withdrawal with that ID")?;
+        .prepared_wallet_withdrawal(id)?
+        .context("no prepared wallet withdrawal with that ID")?;
     ensure!(
-        withdrawal.owner == ctx.config.liquidator_principal
+        withdrawal.owner == owner(ctx, withdrawal.source)
             && withdrawal.lending == ctx.config.lending_canister
             && withdrawal.network == ctx.config.ic_url,
-        "saved Main withdrawal uses a different owner or network"
+        "saved wallet withdrawal uses a different owner or network"
     );
     let prepared = withdrawal.prepared.as_ref().context("missing prepared transfer")?;
     let transfer = IcpSend::from_prepared(prepared).map_err(anyhow::Error::msg)?;
@@ -188,7 +210,7 @@ pub(crate) async fn reconcile(
                 .transfer_at(withdrawal.ledger, Account::from(withdrawal.owner), *block)
                 .await
                 .map_err(anyhow::Error::msg)?
-                .context("block was not found in Main wallet history")?;
+                .context("block was not found in wallet history")?;
             ensure!(
                 matches_wallet_transfer(withdrawal.owner.into(), &transfer, &landed, created_at),
                 "block does not match the saved transfer's source, destination, amount and creation time"
@@ -199,7 +221,7 @@ pub(crate) async fn reconcile(
             ensure!(!evidence.trim().is_empty(), "verified absence requires ledger evidence");
         }
     }
-    store.resolve_main_withdrawal(&withdrawal.id, resolution)
+    store.resolve_wallet_withdrawal(&withdrawal.id, resolution)
 }
 
 fn matches_wallet_transfer(
@@ -231,7 +253,7 @@ async fn unchanged_balance<A: PipelineAgent>(
     agent: &A,
     history: &dyn LedgerHistoryBackend,
     store: &SqliteWalStore,
-    withdrawal: &MainWithdrawal,
+    withdrawal: &WalletWithdrawal,
     send: &IcpSend,
 ) -> anyhow::Result<bool> {
     let Some(expected) = &withdrawal.balance_before else {
@@ -242,7 +264,8 @@ async fn unchanged_balance<A: PipelineAgent>(
     }
     let owner = withdrawal.owner;
     let ledger = withdrawal.ledger;
-    let before = store.main_obligations(owner, ledger)?;
+    let wallet = withdrawal.source.wallet(owner);
+    let before = store.obligations(wallet, ledger)?;
     let account = Account::from(owner);
     let observed: Nat = agent
         .call_update(&ledger, "icrc1_balance_of", Encode!(&account)?)
@@ -256,7 +279,7 @@ async fn unchanged_balance<A: PipelineAgent>(
         .verified_transfers_since(ledger, account, since)
         .await
         .map_err(anyhow::Error::msg)?;
-    Ok(transfers.is_empty() && store.main_obligations(owner, ledger)? == before)
+    Ok(transfers.is_empty() && store.obligations(wallet, ledger)? == before)
 }
 
 /// Returns only a proven credit, even when the scanned window could prove absence.
@@ -314,7 +337,7 @@ async fn transfer_evidence<F: Future<Output = Result<Vec<AccountEntry>, String>>
             covers_end |= at > end;
             if complete && at < start {
                 return Ok(covers_end.then(|| MainWithdrawalResolution::Absent {
-                    evidence: format!("indexed Main account covers {start} through {end}"),
+                    evidence: format!("indexed wallet account covers {start} through {end}"),
                 }));
             }
         }
@@ -322,10 +345,10 @@ async fn transfer_evidence<F: Future<Output = Result<Vec<AccountEntry>, String>>
     Ok(None)
 }
 
-/// Rechecks a saved Main withdrawal while the ledger can still identify its exact transfer.
+/// Rechecks a saved wallet withdrawal while the ledger can still identify its exact transfer.
 pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> anyhow::Result<()> {
-    for withdrawal in store.pending_main_withdrawals()? {
-        if withdrawal.owner != ctx.config.liquidator_principal
+    for withdrawal in store.pending_wallet_withdrawals()? {
+        if withdrawal.owner != owner(ctx, withdrawal.source)
             || withdrawal.lending != ctx.config.lending_canister
             || withdrawal.network != ctx.config.ic_url
             || now_ts().saturating_sub(withdrawal.created_at) < RECOVERY_DELAY_SECS
@@ -334,7 +357,7 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
         }
         if let Some(approval) = &withdrawal.approval {
             use ic_agent::agent::RequestStatusResponse;
-            store.mark_main_withdrawal_checked(&withdrawal.id)?;
+            store.mark_wallet_withdrawal_checked(&withdrawal.id)?;
             let status = tokio::time::timeout(
                 SUBMIT_TIMEOUT,
                 ctx.agent.read_ingress_status(withdrawal.ledger, &approval.id),
@@ -346,14 +369,14 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
                 _ if !approval.expired(now_ts()) => break,
                 _ => {}
             }
-            store.finish_main_withdrawal(&withdrawal.id)?;
+            store.finish_wallet_withdrawal(&withdrawal.id)?;
             break;
         }
         let Some(prepared) = withdrawal.prepared.as_ref() else {
             continue;
         };
-        let sender = sender(ctx, store, &withdrawal.id);
-        store.mark_main_withdrawal_checked(&withdrawal.id)?;
+        let sender = sender(ctx, store, &withdrawal).map_err(anyhow::Error::msg)?;
+        store.mark_wallet_withdrawal_checked(&withdrawal.id)?;
         if now_ts().saturating_sub(withdrawal.created_at) > sender.open_window_secs(prepared) {
             let send = IcpSend::from_prepared(prepared).map_err(anyhow::Error::msg)?;
             let evidence = async {
@@ -373,13 +396,13 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
                 }
                 let unchanged = unchanged_balance(ctx.agent.as_ref(), &history, store, &withdrawal, &send).await?;
                 Ok(unchanged.then(|| MainWithdrawalResolution::Absent {
-                    evidence: "expired transfer, unchanged Main balance and no intervening transfers".into(),
+                    evidence: "expired transfer, unchanged wallet balance and no intervening transfers".into(),
                 }))
             };
             match tokio::time::timeout(SUBMIT_TIMEOUT, evidence).await {
-                Ok(Ok(Some(proof))) => store.resolve_main_withdrawal(&withdrawal.id, proof)?,
+                Ok(Ok(Some(proof))) => store.resolve_wallet_withdrawal(&withdrawal.id, proof)?,
                 _ => {
-                    tracing::warn!(id = %withdrawal.id, ledger = %withdrawal.ledger, amount = %send.amount, "Main withdrawal requires ledger reconciliation")
+                    tracing::warn!(id = %withdrawal.id, ledger = %withdrawal.ledger, amount = %send.amount, "Wallet withdrawal requires ledger reconciliation")
                 }
             }
             break;
@@ -387,10 +410,10 @@ pub(crate) async fn recover(ctx: &PipelineContext, store: &SqliteWalStore) -> an
         let recheck = finish(store, &sender, &withdrawal, LedgerTransferAttempt::Replay);
         match tokio::time::timeout(Duration::from_secs(10), recheck).await {
             Ok(Ok(receipt)) => {
-                tracing::info!(id = %withdrawal.id, ledger = %withdrawal.ledger, %receipt, "Main withdrawal confirmed")
+                tracing::info!(id = %withdrawal.id, ledger = %withdrawal.ledger, %receipt, "Wallet withdrawal confirmed")
             }
-            Ok(Err(reason)) => tracing::debug!(id = %withdrawal.id, %reason, "Main withdrawal rechecked"),
-            Err(_) => tracing::debug!(id = %withdrawal.id, "Main withdrawal recheck timed out"),
+            Ok(Err(reason)) => tracing::debug!(id = %withdrawal.id, %reason, "Wallet withdrawal rechecked"),
+            Err(_) => tracing::debug!(id = %withdrawal.id, "Wallet withdrawal recheck timed out"),
         }
         break;
     }

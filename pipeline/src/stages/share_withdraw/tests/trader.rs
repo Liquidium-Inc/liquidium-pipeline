@@ -126,6 +126,127 @@ impl Watchdog for ShortfallAlerts {
     }
 }
 
+fn manual_send(id: &str, ledger: Principal, amount: u64) -> crate::persistance::main_transfers::WalletWithdrawal {
+    use crate::persistance::main_transfers::{SendSource, WalletWithdrawal};
+    use liquidium_pipeline_connectors::outbound::IcpSend;
+    use liquidium_pipeline_core::{account::model::ChainAccount, outbound::PreparedSend};
+    WalletWithdrawal {
+        source: SendSource::Trader,
+        id: id.into(),
+        owner: trader(),
+        ledger,
+        lending: pool(),
+        network: "test".into(),
+        created_at: now_ts(),
+        prepared: Some(PreparedSend {
+            sender: "icp".into(),
+            identity: "time".into(),
+            replay_safe: true,
+            payload: serde_json::to_string(&IcpSend {
+                ledger,
+                to: ChainAccount::Icp(liquidator().into()),
+                amount: amount.into(),
+                fee: Some(10u8.into()),
+                created_at_time_nanos: 1,
+            })
+            .unwrap(),
+        }),
+        approval: None,
+        balance_before: None,
+        transfer_ingress: None,
+    }
+}
+
+#[tokio::test]
+async fn manual_sends_require_an_idle_trader_even_when_the_queued_swap_uses_another_token() {
+    use crate::accounting::wallet::WalletHold;
+    let fixture = Fixture::with_rows(vec![]).await;
+    let wal = fixture.wal.as_ref();
+    let before = funds(wal, &balance(100), trader(), pool()).await.unwrap();
+    let send = manual_send("manual", pool(), 1);
+    let mut row = direct("7", 20);
+    for status in [
+        ResultStatus::WaitingCollateral,
+        ResultStatus::Enqueued,
+        ResultStatus::InFlight,
+        ResultStatus::FailedRetryable,
+        ResultStatus::OperatorRequired,
+        ResultStatus::Unresumable,
+    ] {
+        row.status = status;
+        wal.upsert_result(row.clone()).await.unwrap();
+        let err = wal.prepare_wallet_withdrawal(&send, &before).unwrap_err();
+        assert!(matches!(err.downcast_ref::<WalletHold>(), Some(WalletHold::TraderBusy(id)) if id == "7"));
+    }
+    wal.upsert_result(held_record("7", 20, 1, true)).await.unwrap();
+    assert!(wal.ensure_trader_idle().is_err());
+    wal.upsert_result(held_record("7", 20, 1, false)).await.unwrap();
+    wal.prepare_wallet_withdrawal(&send, &before).unwrap();
+}
+
+#[tokio::test]
+async fn a_manual_send_reserves_its_fee_and_invalidates_a_stale_route_even_after_restart() {
+    use crate::accounting::wallet::WalletFunds;
+    let fixture = Fixture::with_rows(vec![]).await;
+    let wal = fixture.wal.as_ref();
+    let ledger = ledger_of(&token("ckBTC", 10)).unwrap();
+    let before = funds(wal, &balance(100), trader(), ledger).await.unwrap();
+    let send = manual_send("manual", ledger, 90);
+    wal.prepare_wallet_withdrawal(&send, &before).unwrap();
+    let restarted = SqliteWalStore::new(fixture._file.path().to_str().unwrap()).unwrap();
+    assert!(restarted.ensure_trader_idle().is_err());
+    assert_eq!(
+        funds(&restarted, &balance(100), trader(), ledger)
+            .await
+            .unwrap()
+            .available(),
+        0u8
+    );
+    assert_eq!(
+        WalletFunds::preview(&restarted, liquidator(), ledger, 100u8.into())
+            .unwrap()
+            .available(),
+        100u8
+    );
+    let row = direct("8", 20);
+    wal.upsert_result(row.clone()).await.unwrap();
+    assert!(commit(wal, &row, 20, &before).is_err());
+    restarted.finish_wallet_withdrawal("manual").unwrap();
+    assert!(commit(wal, &row, 20, &before).is_err());
+    let fresh = funds(&restarted, &balance(20), trader(), ledger).await.unwrap();
+    commit(wal, &row, 20, &fresh).unwrap();
+    assert!(restarted.ensure_trader_idle().is_err());
+}
+
+#[tokio::test]
+async fn an_open_swap_intent_or_trader_deposit_blocks_a_manual_send() {
+    use crate::persistance::LiquidationIntentStore;
+    use crate::liquidation::supply_service::{SupplyAction, SupplyWallet, SupplyRequest};
+    let fixture = Fixture::with_rows(vec![]).await;
+    let wal = fixture.wal.as_ref();
+    let meta = decode_receipt_wrapper(&direct("9", 10)).unwrap().unwrap();
+    wal.create_submitting("pending", &meta.receipt.request).await.unwrap();
+    assert!(wal.ensure_trader_idle().is_err());
+    for source in [SupplyWallet::Main, SupplyWallet::Trader] {
+        let other = Fixture::with_rows(vec![]).await;
+        other
+            .wal
+            .insert_supply_operation(
+                SupplyRequest {
+                    id: "deposit".into(),
+                    pool: pool(),
+                    amount: "all".into(),
+                    action: SupplyAction::Deposit { source },
+                },
+                liquidator(),
+                pool(),
+                "test".into(),
+            )
+            .unwrap();
+        assert_eq!(other.wal.ensure_trader_idle().is_err(), source == SupplyWallet::Trader);
+    }
+}
+
 #[tokio::test]
 async fn competing_swaps_recheck_the_claim_even_after_restart_and_settlement() {
     let first = queued("7", 20);

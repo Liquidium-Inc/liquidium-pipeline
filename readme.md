@@ -307,7 +307,7 @@ The finalizer requests quotes sequentially. Once a route is ready, it reads Trad
 
 An intermediate ICPSwap payment belongs to the committed route once the worker records the credit. Before the next hop, the worker checks that Trader can cover that debit alongside any competing deposits.
 
-If a transfer to Recovery fails, the worker alerts the operator and parks the row. A confirmed rejection frees the funds. A lost reply or interrupted submission keeps the amount and fee reserved. The worker never resends that transfer automatically. Ordinary wallet withdrawals from Trader bypass these checks, so check outstanding debits before sending funds manually.
+If a transfer to Recovery fails, the worker alerts the operator and parks the row. A confirmed rejection frees the funds. A lost reply or interrupted submission keeps the amount and fee reserved. The worker never resends that transfer automatically. Manual sends from Trader require an idle wallet. The CLI and TUI refuse both exact amounts and `all` while any swap, Trader deposit or earlier Trader send is pending, even on another ledger. Trader is an ICP account. Choose Main for EVM and Solana sends.
 
 Each cycle checks the first 100 rows and rotates through additional pages of queued and retryable work. Within that window, each ledger offers its largest affordable swap first, breaking ties by age. Already committed venue legs can resume independently of the current balance. After 30 minutes of insufficient funds the worker parks that swap and alerts the operator.
 
@@ -325,7 +325,7 @@ Use `liquidator account show` to check the addresses, and `liquidator balance` o
 
 The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
 
-A pending Main withdrawal keeps its original transfer and pre-send balance in the intent journal. The worker retries the same transfer for up to one hour, then checks the ledger for the exact payment. After 24 hours plus two minutes, an unchanged balance can also rule out a debit if the index is current, there were no intervening transfers and the journal stayed stable during the read. If proof is incomplete, use the operation ID and ledger in the worker log to reconcile the send. Other sends can use the verified remainder.
+A pending Main or Trader withdrawal keeps its original transfer and pre-send balance in the intent journal. The worker retries the same transfer for up to one hour, then checks the ledger for the exact payment. After 24 hours plus two minutes, an unchanged balance can also rule out a debit if the index is current, there were no intervening transfers and the journal stayed stable during the read. If proof is incomplete, use the operation ID and ledger in the worker log to reconcile the send. Swaps can use the verified remainder of Trader funds. A second manual Trader send waits until the first is settled.
 
 1. Verify account wiring and balances:
    ```bash

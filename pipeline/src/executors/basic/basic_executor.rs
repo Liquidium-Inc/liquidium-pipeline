@@ -193,7 +193,8 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 .with_arg(args)
                 .sign()
                 .map_err(|error| error.to_string())?;
-            let operation = crate::persistance::main_transfers::MainWithdrawal {
+            let operation = crate::persistance::main_transfers::WalletWithdrawal {
+                source: crate::persistance::main_transfers::SendSource::Main,
                 id: format!("approval/{}", uuid::Uuid::new_v4()),
                 owner,
                 ledger: *ledger,
@@ -210,12 +211,12 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
                 transfer_ingress: None,
             };
             store
-                .prepare_main_withdrawal(&operation, &funds)
+                .prepare_wallet_withdrawal(&operation, &funds)
                 .map_err(|error| error.to_string())?;
             let bytes = self.agent.call_signed_update(&update).await?;
             let reply = candid::decode_one::<Result<Nat, ApproveError>>(&bytes).map_err(|error| error.to_string())?;
             store
-                .finish_main_withdrawal(&operation.id)
+                .finish_wallet_withdrawal(&operation.id)
                 .map_err(|error| error.to_string())?;
             reply
         } else {

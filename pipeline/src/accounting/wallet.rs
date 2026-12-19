@@ -10,6 +10,8 @@ use crate::utils::nat_saturating_sub;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WalletHold {
+    #[error("Manual Trader sends require an idle wallet. Pending work: {0}")]
+    TraderBusy(String),
     #[error("wallet ledger unavailable: {0}")]
     Unavailable(String),
     #[error("Wallet balance changed or has not been verified on ledger {0}")]

@@ -21,6 +21,7 @@ use solana_sdk::{message::Message, pubkey::Pubkey, signature::Keypair, signer::S
 use solana_system_interface::instruction as system_instruction;
 
 use crate::config::{Config, ConfigTrait};
+use crate::persistance::main_transfers::SendSource;
 use crate::{context::PipelineContext, persistance::sqlite::SqliteWalStore};
 
 /// The least ETH kept for gas, whatever the gas price.
@@ -200,6 +201,16 @@ fn native_icp_account_id(ledger: Principal, typed: &str) -> Option<String> {
     (ledger == native_ledger && ic_ledger_types::AccountIdentifier::from_hex(&normalized).is_ok()).then_some(normalized)
 }
 
+/// Selects the journaled ICP signer and refuses Trader aliases that actually spend from Main.
+fn wallet_source(source: WithdrawSource, token: &ChainToken) -> Result<Option<SendSource>, String> {
+    match (source, token) {
+        (WithdrawSource::Trader, ChainToken::Icp { .. }) => Ok(Some(SendSource::Trader)),
+        (WithdrawSource::Trader, _) => Err("Trader is an ICP account. Select Main for EVM or Solana sends.".into()),
+        (WithdrawSource::Main, ChainToken::Icp { .. }) => Ok(Some(SendSource::Main)),
+        _ => Ok(None),
+    }
+}
+
 /// The amount a withdrawal sends: `text` exactly, or for "all" the balance
 /// less what the source must keep to pay for this send.
 pub(crate) async fn withdraw_amount(
@@ -210,6 +221,11 @@ pub(crate) async fn withdraw_amount(
     text: &str,
     destination: &ChainAccount,
 ) -> Result<ChainTokenAmount, String> {
+    if wallet_source(source, token)? == Some(SendSource::Trader) && Path::new(&ctx.config.db_path).exists() {
+        SqliteWalStore::new_read_only_with_busy_timeout(&ctx.config.db_path, 5_000)
+            .and_then(|store| store.ensure_trader_idle())
+            .map_err(|error| error.to_string())?;
+    }
     let all = text.trim().eq_ignore_ascii_case("all");
     let exact = || ChainTokenAmount::from_decimal_str(token.clone(), text);
     let units = match token {
@@ -291,7 +307,7 @@ pub(crate) async fn withdraw_amount(
     Ok(ChainTokenAmount::from_raw(token.clone(), Nat::from(units)))
 }
 
-/// Checks pending Main debits before sending ICP tokens.
+/// Checks Trader activity and journals ICP wallet sends before submission.
 pub(crate) async fn send_withdrawal(
     ctx: &PipelineContext,
     source: WithdrawSource,
@@ -299,8 +315,8 @@ pub(crate) async fn send_withdrawal(
     to: ChainAccount,
     amount: ChainTokenAmount,
 ) -> Result<String, String> {
-    if source == WithdrawSource::Main && matches!(amount.token, ChainToken::Icp { .. }) {
-        return crate::outbound::main_wallet::withdraw(ctx, amount.token, to, amount.value).await;
+    if let Some(wallet) = wallet_source(source, &amount.token)? {
+        return crate::outbound::main_wallet::withdraw(ctx, wallet, amount.token, to, amount.value).await;
     }
     source
         .transfers(ctx)
@@ -414,6 +430,25 @@ mod tests {
             decimals: 8,
             fee: Nat::from(10_000u64),
         }
+    }
+
+    #[test]
+    fn only_a_trader_icp_send_uses_the_trader_journal() {
+        let icp = icp_token(crate::utils::ICP_LEDGER_PRINCIPAL);
+        assert_eq!(
+            wallet_source(WithdrawSource::Trader, &icp),
+            Ok(Some(SendSource::Trader))
+        );
+        assert_eq!(wallet_source(WithdrawSource::Main, &icp), Ok(Some(SendSource::Main)));
+        assert_eq!(wallet_source(WithdrawSource::Recovery, &icp), Ok(None));
+        let evm = ChainToken::EvmNative {
+            chain: "eth".into(),
+            symbol: "ETH".into(),
+            decimals: 18,
+            fee: 0u8.into(),
+        };
+        assert!(wallet_source(WithdrawSource::Trader, &evm).is_err());
+        assert_eq!(wallet_source(WithdrawSource::Main, &evm), Ok(None));
     }
 
     #[test]

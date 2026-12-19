@@ -18,8 +18,9 @@ pub(in crate::persistance) fn send(ledger: Principal, amount: u32) -> PreparedSe
     }
 }
 
-pub(in crate::persistance) fn withdrawal(id: &str, owner: Principal, ledger: Principal) -> MainWithdrawal {
-    MainWithdrawal {
+pub(in crate::persistance) fn withdrawal(id: &str, owner: Principal, ledger: Principal) -> WalletWithdrawal {
+    WalletWithdrawal {
+        source: Default::default(),
         id: id.into(),
         owner,
         ledger,
@@ -44,17 +45,17 @@ fn journal_claims_survive_restart_and_new_chain_reads_include_topups() {
     let funds = read(100);
     let mut first = withdrawal("first", owner, ledger);
     first.prepared = Some(send(ledger, 29));
-    store.prepare_main_withdrawal(&first, &funds).unwrap();
+    store.prepare_wallet_withdrawal(&first, &funds).unwrap();
     assert_eq!(read(100).available(), 70u8);
     assert_eq!(read(150).available(), 120u8);
     assert_eq!(read(70).available(), 40u8);
     let mut second = withdrawal("second", owner, ledger);
     second.prepared = Some(send(ledger, 70));
-    assert!(store.prepare_main_withdrawal(&second, &funds).is_err());
-    store.finish_main_withdrawal(&first.id).unwrap();
-    assert!(store.prepare_main_withdrawal(&second, &funds).is_err());
+    assert!(store.prepare_wallet_withdrawal(&second, &funds).is_err());
+    store.finish_wallet_withdrawal(&first.id).unwrap();
+    assert!(store.prepare_wallet_withdrawal(&second, &funds).is_err());
     assert_eq!(read(70).available(), 70u8);
-    store.prepare_main_withdrawal(&second, &read(150)).unwrap();
+    store.prepare_wallet_withdrawal(&second, &read(150)).unwrap();
     assert_eq!(read(150).available(), 79u8);
 }
 
@@ -117,8 +118,8 @@ fn a_completed_send_during_a_balance_read_invalidates_only_that_ledger() {
     let unaffected = snapshot(other);
     let mut op = withdrawal("during", owner, ledger);
     op.prepared = Some(send(ledger, 59));
-    store.prepare_main_withdrawal(&op, &initial).unwrap();
-    store.finish_main_withdrawal(&op.id).unwrap();
+    store.prepare_wallet_withdrawal(&op, &initial).unwrap();
+    store.finish_wallet_withdrawal(&op.id).unwrap();
     assert!(
         initial
             .check(
@@ -148,13 +149,13 @@ async fn main_requests_stay_out_of_liquidation_recovery() {
     let funds = WalletFunds::preview(&store, owner, ledger, 100u8.into()).unwrap();
     let mut op = withdrawal("send", owner, ledger);
     op.prepared = Some(send(ledger, 29));
-    store.prepare_main_withdrawal(&op, &funds).unwrap();
+    store.prepare_wallet_withdrawal(&op, &funds).unwrap();
     let agent = ic_agent::Agent::builder()
         .with_url("http://127.0.0.1:4943")
         .build()
         .unwrap();
     let signed = agent.update(&ledger, "icrc1_transfer").sign().unwrap();
-    let track = || store.track_transfer(&op.id, &signed, TransferJournal::MainSend);
+    let track = || store.track_transfer(&op.id, &signed, TransferJournal::WalletSend);
     assert_eq!(track().unwrap(), None);
     assert_eq!(track().unwrap(), Some(signed.request_id));
     let mut approval = withdrawal("fee", owner, ledger);
@@ -163,7 +164,7 @@ async fn main_requests_stay_out_of_liquidation_recovery() {
         expires_ns: signed.ingress_expiry,
         fee: 2u8.into(),
     });
-    store.prepare_main_withdrawal(&approval, &funds).unwrap();
+    store.prepare_wallet_withdrawal(&approval, &funds).unwrap();
     assert_eq!(store.recover_submitting_as_ambiguous("restart").await.unwrap(), 0);
     assert!(store.pending_debts().unwrap().is_empty());
     assert!(store.get_intent(&op.id).await.unwrap().is_none());
@@ -175,9 +176,9 @@ async fn main_requests_stay_out_of_liquidation_recovery() {
             .available(),
         68u8
     );
-    store.finish_main_withdrawal(&op.id).unwrap();
+    store.finish_wallet_withdrawal(&op.id).unwrap();
     assert!(track().is_err());
-    assert_eq!(store.pending_main_withdrawals().unwrap().len(), 1);
+    assert_eq!(store.pending_wallet_withdrawals().unwrap().len(), 1);
     assert_eq!(
         WalletFunds::preview(&store, owner, ledger, 100u8.into())
             .unwrap()
@@ -202,14 +203,53 @@ fn an_expired_approval_invalidates_earlier_reads_and_only_holds_its_fee() {
     assert!(!approval.expired(1_000));
     assert!(approval.expired(1_121));
     op.approval = Some(approval);
-    store.prepare_main_withdrawal(&op, &read(100)).unwrap();
+    store.prepare_wallet_withdrawal(&op, &read(100)).unwrap();
     let before = read(100);
     assert_eq!(before.available(), 90u8);
-    store.finish_main_withdrawal(&op.id).unwrap();
+    store.finish_wallet_withdrawal(&op.id).unwrap();
     let mut next = withdrawal("next", owner, ledger);
     next.prepared = Some(send(ledger, 49));
-    assert!(store.prepare_main_withdrawal(&next, &before).is_err());
+    assert!(store.prepare_wallet_withdrawal(&next, &before).is_err());
     assert_eq!(read(90).available(), 90u8);
+}
+
+#[test]
+fn mismatched_trader_sends_are_never_replayed_or_charged_to_main() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+    let ledger = Principal::from_slice(&[11]);
+    let owner = Principal::from_slice(&[12]);
+    let mut op = withdrawal("trader", owner, ledger);
+    op.source = SendSource::Trader;
+    op.prepared = Some(send(Principal::from_slice(&[13]), 29));
+    let mismatched = serde_json::to_string(&op).unwrap();
+    for saved in [
+        mismatched,
+        r#"{"source":"Trader"}"#.into(),
+        r#"{"source":"Trader","ledger":"invalid"}"#.into(),
+    ] {
+        diesel::sql_query(
+            "INSERT OR REPLACE INTO liquidation_intents
+            (intent_id, status, request_json, created_at, updated_at) VALUES ('trader', ?, ?, 0, 0)",
+        )
+        .bind::<Integer, _>(Status::WalletPending as i32)
+        .bind::<Text, _>(saved)
+        .execute(&mut store.get_conn().unwrap())
+        .unwrap();
+        assert!(store.pending_wallet_withdrawals().unwrap().is_empty());
+        assert!(store.obligations(Wallet::Trader(owner), ledger).is_err());
+        assert!(store.ensure_trader_idle().is_err());
+        assert!(store.main_obligations(owner, ledger).unwrap().debits.is_empty());
+        assert!(store.prepared_wallet_withdrawal("trader").is_err());
+    }
+    op.id = "different".into();
+    op.prepared = Some(send(ledger, 29));
+    diesel::sql_query("UPDATE liquidation_intents SET request_json = ? WHERE intent_id = 'trader'")
+        .bind::<Text, _>(serde_json::to_string(&op).unwrap())
+        .execute(&mut store.get_conn().unwrap())
+        .unwrap();
+    assert!(store.prepared_wallet_withdrawal("trader").is_err());
+    assert!(store.pending_wallet_withdrawals().unwrap().is_empty());
 }
 
 #[test]
@@ -223,9 +263,9 @@ fn broken_main_history_does_not_hide_other_withdrawals_or_release_uncertain_fund
         let ledger = Principal::from_slice(&[number]);
         let mut op = withdrawal(id, owner, ledger);
         op.prepared = Some(send(ledger, 29));
-        store.prepare_main_withdrawal(&op, &read(ledger).unwrap()).unwrap();
+        store.prepare_wallet_withdrawal(&op, &read(ledger).unwrap()).unwrap();
     }
-    store.finish_main_withdrawal("done").unwrap();
+    store.finish_wallet_withdrawal("done").unwrap();
     store
         .get_conn()
         .unwrap()
@@ -248,7 +288,7 @@ fn broken_main_history_does_not_hide_other_withdrawals_or_release_uncertain_fund
         assert!(read(Principal::from_slice(&[11])).is_err());
     }
     assert!(read(Principal::from_slice(&[11])).is_err());
-    let pending = store.pending_main_withdrawals().unwrap();
+    let pending = store.pending_wallet_withdrawals().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, "healthy");
 }

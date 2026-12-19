@@ -1,4 +1,4 @@
-//! Tracks liquidation requests and Main transfers in the same intent journal.
+//! Tracks liquidation requests and wallet transfers in the same intent journal.
 use anyhow::Result;
 use async_trait::async_trait;
 use ic_agent::agent::signed::SignedUpdate;
@@ -14,8 +14,8 @@ pub enum LiquidationIntentStatus {
     Accepted = 1,
     Failed = 2,
     Ambiguous = 3,
-    MainPending = 4,
-    MainResolved = 5,
+    WalletPending = 4,
+    WalletResolved = 5,
 }
 
 impl TryFrom<i32> for LiquidationIntentStatus {
@@ -27,8 +27,8 @@ impl TryFrom<i32> for LiquidationIntentStatus {
             1 => Ok(Self::Accepted),
             2 => Ok(Self::Failed),
             3 => Ok(Self::Ambiguous),
-            4 => Ok(Self::MainPending),
-            5 => Ok(Self::MainResolved),
+            4 => Ok(Self::WalletPending),
+            5 => Ok(Self::WalletResolved),
             _ => anyhow::bail!("unknown liquidation intent status {value}"),
         }
     }

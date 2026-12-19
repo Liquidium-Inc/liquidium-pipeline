@@ -3,10 +3,12 @@ use super::{SqliteWalStore, models::LiquidationResultRow as Row, schema::liquida
 use crate::{
     accounting::{
         trader::{Shortfall, TraderJournal, committed, debit},
-        wallet::{Debit, DebitId, Wallet, WalletFunds},
+        wallet::{Debit, DebitId, Wallet, WalletFunds, WalletHold},
     },
+    executors::executor::ExecutorRequest,
+    liquidation::supply_service::{SupplyAction, SupplyWallet, SupplyRequest},
     persistance::{
-        FinalizerMetaPayload, LiqMetaWrapper, LiqResultRecord, RecoverySweepStatus, ResultStatus, main_transfers,
+        FinalizerMetaPayload, LiqMetaWrapper, LiqResultRecord, RecoverySweepStatus, ResultStatus, LiquidationIntentStatus, main_transfers,
         now_secs,
     },
     wal::decode_receipt_wrapper,
@@ -14,6 +16,90 @@ use crate::{
 use anyhow::{Result, ensure};
 use candid::Principal;
 use diesel::prelude::*;
+
+/// Refuses a manual send while any Trader action is outstanding, even before a route claims its funds.
+pub(in crate::persistance) fn ensure_idle(conn: &mut SqliteConnection) -> Result<()> {
+    use diesel::sql_types::{Integer, Text};
+    #[derive(QueryableByName)]
+    struct Request {
+        #[diesel(sql_type = Text)]
+        id: String,
+        #[diesel(sql_type = Integer)]
+        status: i32,
+        #[diesel(sql_type = Text)]
+        request_json: String,
+    }
+    let requests = diesel::sql_query(
+        "SELECT intent_id AS id, status, request_json FROM liquidation_intents
+        WHERE status IN (?, ?, ?)",
+    )
+    .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+    .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+    .bind::<Integer, _>(LiquidationIntentStatus::WalletPending as i32)
+    .load::<Request>(conn)?;
+    for request in requests {
+        let pending = if request.status == LiquidationIntentStatus::WalletPending as i32 {
+            serde_json::from_str::<main_transfers::SendScope>(&request.request_json)?.source
+                == main_transfers::SendSource::Trader
+        } else {
+            serde_json::from_str::<ExecutorRequest>(&request.request_json)?
+                .swap_args
+                .is_some()
+        };
+        ensure!(!pending, WalletHold::TraderBusy(request.id));
+    }
+    #[derive(QueryableByName)]
+    struct Deposit {
+        #[diesel(sql_type = Text)]
+        state_json: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Scope {
+        request: SupplyRequest,
+    }
+    for saved in diesel::sql_query("SELECT state_json FROM supply_operations WHERE active = 1").load::<Deposit>(conn)? {
+        let op = serde_json::from_str::<Scope>(&saved.state_json)?.request;
+        ensure!(
+            !matches!(
+                op.action,
+                SupplyAction::Deposit {
+                    source: SupplyWallet::Trader
+                }
+            ),
+            WalletHold::TraderBusy(op.id)
+        );
+    }
+    let rows = tbl::table
+        .filter(tbl::status.ne_all([ResultStatus::Succeeded as i32, ResultStatus::FailedPermanent as i32]))
+        .load::<Row>(conn)?;
+    for saved in rows {
+        let row = SqliteWalStore::from_row(saved);
+        let meta = decode_receipt_wrapper(&row)
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| WalletHold::TraderBusy(row.id.clone()))?;
+        if let Some(saved) = &meta.meta_v2
+            && let FinalizerMetaPayload::RecoverySweep(sweep) = &saved.payload
+            && matches!(
+                sweep.status,
+                RecoverySweepStatus::Completed | RecoverySweepStatus::Rejected
+            )
+            && saved.validate().is_ok()
+        {
+            continue;
+        }
+        ensure!(
+            meta.receipt.request.swap_args.is_none() && !committed(&meta),
+            WalletHold::TraderBusy(row.id)
+        );
+    }
+    Ok(())
+}
+
+impl SqliteWalStore {
+    pub(crate) fn ensure_trader_idle(&self) -> Result<()> {
+        self.get_conn()?.transaction(|conn| ensure_idle(conn))
+    }
+}
 
 /// Invalidates a read across terminal writes because a route can also spend an intermediate token.
 pub(in crate::persistance) fn claims(conn: &mut SqliteConnection, ledger: Principal) -> Result<(Vec<Debit>, i64)> {

@@ -3,8 +3,9 @@ use liquidium_pipeline_connectors::{
     backend::ledger_history_backend::MockLedgerHistoryBackend, pipeline_agent::MockPipelineAgent,
 };
 
-fn withdrawal() -> MainWithdrawal {
-    MainWithdrawal {
+fn withdrawal() -> WalletWithdrawal {
+    WalletWithdrawal {
+        source: Default::default(),
         id: "expired".into(),
         owner: Principal::from_slice(&[1]),
         ledger: Principal::from_slice(&[2]),
@@ -75,7 +76,7 @@ async fn only_an_unchanged_unmasked_balance_releases_the_send() {
                     });
                     let funds = crate::accounting::wallet::WalletFunds::preview(&other, op.owner, ledger, 100u8.into())
                         .unwrap();
-                    other.prepare_main_withdrawal(&op, &funds).unwrap();
+                    other.prepare_wallet_withdrawal(&op, &funds).unwrap();
                 }
                 Ok(balance.into())
             });
