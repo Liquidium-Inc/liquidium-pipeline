@@ -454,7 +454,8 @@ impl SupplyOperations {
                 .map_err(|error| error.to_string())
             }))),
             wallet.account(&self.ctx),
-        ))
+        )
+        .single_attempt())
     }
 
     /// Returns the pool's deposit address only when it has the required 32 bytes.

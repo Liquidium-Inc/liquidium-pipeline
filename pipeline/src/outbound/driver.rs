@@ -3,6 +3,7 @@
 //! The record travels with the step's saved state, so the identity of a send
 //! is durable before the send runs, and a restart resumes the same send.
 use liquidium_pipeline_connectors::backend::cex_backend::CexBackendError;
+use liquidium_pipeline_connectors::outbound::IcpSend;
 use liquidium_pipeline_core::outbound::{OutboundIntent, OutboundSender, PreparedSend, SendOutcome};
 use serde::{Deserialize, Serialize};
 
@@ -71,10 +72,9 @@ impl OutboundRecord {
         self.prepared.replay_safe || self.phase != OutboundPhase::Prepared
     }
 
-    /// After a restart, a prepared send that is not safe to repeat may have
-    /// gone out. From then on the driver only settles it and never sends it.
+    /// Settles uncertain sends after restart so a refused ICP replay cannot erase the original debit.
     pub fn mark_uncertain(&mut self, now: i64) {
-        if self.phase == OutboundPhase::Prepared && !self.prepared.replay_safe {
+        if self.phase == OutboundPhase::Prepared && (!self.prepared.replay_safe || IcpSend::is_icp(&self.prepared)) {
             self.phase = OutboundPhase::Submitted { at: now };
         }
     }
@@ -133,9 +133,23 @@ async fn advance_outbound(record: &mut Option<OutboundRecord>, sender: &dyn Outb
     drive
 }
 
-/// A parked send asks the chain first, so an operator decision is used only
-/// while the chain stays undecided.
+/// Checks parked sends before applying operator decisions unless the check itself sends funds.
 async fn advance_saved(saved: &mut OutboundRecord, sender: &dyn OutboundSender, now: i64) -> Drive {
+    if IcpSend::is_icp(&saved.prepared) {
+        if let OutboundPhase::Parked { reason } = &saved.phase {
+            return decide_parked(saved, reason);
+        }
+        let created =
+            IcpSend::from_prepared(&saved.prepared).map(|send| (send.created_at_time_nanos / 1_000_000_000) as i64);
+        if !created.is_ok_and(|at| now.saturating_sub(at) <= sender.open_window_secs(&saved.prepared)) {
+            let reason = format!(
+                "ICP send {} is outside its automatic replay window or unreadable",
+                saved.prepared.identity
+            );
+            saved.phase = OutboundPhase::Parked { reason: reason.clone() };
+            return Drive::Failed(OutboundError::Park(reason));
+        }
+    }
     let (outcome, submitted_at) = match &saved.phase {
         OutboundPhase::Prepared => (sender.submit(&saved.prepared).await, now),
         OutboundPhase::Submitted { at } => (sender.settle(&saved.prepared).await, *at),
@@ -283,6 +297,39 @@ mod tests {
 
     fn open() -> SendOutcome {
         SendOutcome::Open { reason: "rpc timeout".into() }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_icp_send_settles_without_resetting_its_deadline_or_resending_after_review() {
+        let mut transfer = prepared();
+        transfer.sender = "icp".into();
+        transfer.payload = serde_json::to_string(&IcpSend {
+            ledger: Principal::anonymous(),
+            to: intent().to,
+            amount: 5u8.into(),
+            fee: None,
+            created_at_time_nanos: 7_000_000_000,
+        })
+        .unwrap();
+        let mut saved = OutboundRecord::prepared(transfer);
+        saved.mark_uncertain(3000);
+        saved.mark_uncertain(3001);
+        assert_eq!(saved.phase, OutboundPhase::Submitted { at: 3000 });
+
+        let mut sender = MockOutboundSender::new();
+        sender.expect_submit().never();
+        sender.expect_settle().once().return_once(|_| open());
+        sender.expect_open_window_secs().return_const(3600i64);
+        assert_eq!(advance_saved(&mut saved, &sender, 3002).await, Drive::Wait);
+        assert!(matches!(
+            advance_saved(&mut saved, &sender, 3608).await,
+            Drive::Failed(OutboundError::Park(_))
+        ));
+        saved.decide(OperatorDecision::Absent);
+        assert!(matches!(
+            advance_saved(&mut saved, &sender, 3609).await,
+            Drive::Failed(OutboundError::Retry(_))
+        ));
     }
 
     #[tokio::test]
