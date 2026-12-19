@@ -92,40 +92,41 @@ impl SqliteWalStore {
         );
         // Allows time for ingress expiry and clock skew before considering operator evidence.
         const QUIET_SECS: i64 = 15 * 60;
-        let now = now_secs();
-        let mut conn = self.get_conn()?;
-        let saved = diesel::sql_query(
-            "SELECT intent_id, request_json, scope_json FROM liquidation_intents WHERE intent_id = ?",
-        )
-        .bind::<Text, _>(id)
-        .get_result::<OpenRow>(&mut conn)?;
-        let request = IntentScope::decode(saved.scope_json.as_deref(), &saved.request_json)?;
-        anyhow::ensure!(request.funding == SelectedFunding::Wallet, "expected a wallet intent");
-        if let Some(update) = self.signed_ingress(id, "$.wallet_ingress")? {
-            let expiry = i64::try_from(update.ingress_expiry / 1_000_000_000)?;
-            anyhow::ensure!(now > expiry.saturating_add(120), "wallet ingress has not expired");
-        }
-        let changed = diesel::sql_query(
-            "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
-             WHERE intent_id = ? AND status IN (?, ?) AND updated_at < ?
-               AND liquidation_id IS NULL AND receipt_json IS NULL AND request_json = ?
-               AND json_type(scope_json, '$.supply_ingress') IS NULL
-               AND json_type(scope_json, '$.supply_claim') IS NULL",
-        )
-        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
-        .bind::<Text, _>(format!("operator verified absence, Lending {lending}, ledger {ledger}"))
-        .bind::<BigInt, _>(now)
-        .bind::<Text, _>(id)
-        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
-        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
-        .bind::<BigInt, _>(now.saturating_sub(QUIET_SECS))
-        .bind::<Text, _>(&saved.request_json)
-        .execute(&mut conn)?;
-        anyhow::ensure!(
-            changed == 1,
-            "expected an open wallet intent without an acceptance and unchanged for 15 minutes"
-        );
-        Ok(())
+        self.get_conn()?.immediate_transaction(|conn| {
+            let now = now_secs();
+            let saved = diesel::sql_query(
+                "SELECT intent_id, request_json, scope_json FROM liquidation_intents WHERE intent_id = ?",
+            )
+            .bind::<Text, _>(id)
+            .get_result::<OpenRow>(conn)?;
+            let request = IntentScope::decode(saved.scope_json.as_deref(), &saved.request_json)?;
+            anyhow::ensure!(request.funding == SelectedFunding::Wallet, "expected a wallet intent");
+            if let Some(update) = Self::signed_ingress(conn, id, "$.wallet_ingress")? {
+                let expiry = i64::try_from(update.ingress_expiry / 1_000_000_000)?;
+                anyhow::ensure!(now > expiry.saturating_add(120), "wallet ingress has not expired");
+            }
+            let changed = diesel::sql_query(
+                "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
+                 WHERE intent_id = ? AND status IN (?, ?) AND updated_at < ?
+                   AND liquidation_id IS NULL AND receipt_json IS NULL AND request_json = ?
+                   AND json_type(scope_json, '$.supply_ingress') IS NULL
+                   AND json_type(scope_json, '$.supply_claim') IS NULL",
+            )
+            .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
+            .bind::<Text, _>(format!("operator verified absence, Lending {lending}, ledger {ledger}"))
+            .bind::<BigInt, _>(now)
+            .bind::<Text, _>(id)
+            .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+            .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+            .bind::<BigInt, _>(now.saturating_sub(QUIET_SECS))
+            .bind::<Text, _>(&saved.request_json)
+            .execute(conn)?;
+            anyhow::ensure!(
+                changed == 1,
+                "expected an open wallet intent without an acceptance and unchanged for 15 minutes"
+            );
+            Ok(())
+        })
     }
 
     pub fn set_daemon_paused(&self, paused: bool) -> Result<()> {
@@ -402,7 +403,7 @@ fn insert_submitting(
 }
 
 impl SqliteWalStore {
-    fn signed_ingress(&self, id: &str, path: &str) -> Result<Option<SignedUpdate>> {
+    fn signed_ingress(conn: &mut SqliteConnection, id: &str, path: &str) -> Result<Option<SignedUpdate>> {
         #[derive(QueryableByName)]
         struct Saved {
             #[diesel(sql_type = Text)]
@@ -415,7 +416,7 @@ impl SqliteWalStore {
         .bind::<Text, _>(path)
         .bind::<Text, _>(id)
         .bind::<Text, _>(path)
-        .get_result::<Saved>(&mut self.get_conn()?)
+        .get_result::<Saved>(conn)
         .optional()?;
         row.map(|saved| serde_json::from_str(&saved.ingress).map_err(Into::into))
             .transpose()
@@ -537,7 +538,7 @@ impl LiquidationIntentStore for SqliteWalStore {
     }
 
     async fn wallet_ingress(&self, id: &str) -> Result<Option<SignedUpdate>> {
-        self.signed_ingress(id, "$.wallet_ingress")
+        Self::signed_ingress(&mut *self.get_conn()?, id, "$.wallet_ingress")
     }
 
     /// Identifies the pre-call balance and every later claim or movement for this position.
@@ -573,7 +574,7 @@ impl LiquidationIntentStore for SqliteWalStore {
     }
 
     async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>> {
-        self.signed_ingress(intent_id, "$.supply_ingress")
+        Self::signed_ingress(&mut *self.get_conn()?, intent_id, "$.supply_ingress")
     }
 
     async fn mark_accepted(&self, intent_id: &str, liquidation_id: &str, receipt: &ExecutionReceipt) -> Result<()> {
@@ -1026,6 +1027,34 @@ pub(in crate::persistance) mod tests {
             store.record_wallet_absence(id, "events 1-30", "blocks 4-28").unwrap();
         }
         assert_eq!(store.pending_debts().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn competing_wallet_absence_decisions_need_only_one_connection_each() {
+        use diesel::RunQueryDsl;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
+        store.create_submitting("lost", &request()).await.unwrap();
+        store.mark_ambiguous("lost", "timeout", None).await.unwrap();
+        let mut reader = store.get_conn().unwrap();
+        diesel::sql_query("UPDATE liquidation_intents SET updated_at = 0")
+            .execute(&mut reader)
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let decide = || {
+            barrier.wait();
+            store.record_wallet_absence("lost", "events", "blocks")
+        };
+        std::thread::scope(|scope| {
+            let competing = scope.spawn(decide);
+            let current = decide();
+            assert_ne!(current.is_ok(), competing.join().unwrap().is_ok());
+        });
+        drop(reader);
+        assert_eq!(
+            store.get_intent("lost").await.unwrap().unwrap().status,
+            LiquidationIntentStatus::Failed
+        );
     }
 
     #[tokio::test]
