@@ -1,0 +1,362 @@
+{
+  "borrowers": 454,
+  "bots": 3,
+  "inputs_sha256": "fa1bf67cef441a5766b1df2d3eb846109610609a5d73ca2a53c5ecac3ab4a191",
+  "model_sha256": "0055cac26203ae1cbbafe6792898856122c52ca7aa24c4ce8e3ae8028fb10df6",
+  "profiles": {
+    "burst": {
+      "fills": [
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 555831275,
+          "shares": 801294,
+          "tokens": 801284
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDC",
+          "repaid": 49492338,
+          "shares": 71368,
+          "tokens": 71358
+        },
+        {
+          "collateral": "ETH",
+          "debt": "USDC",
+          "repaid": 31885764,
+          "shares": 14283372686728482,
+          "tokens": 14281372686728482
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 10006364,
+          "shares": 15146,
+          "tokens": 15136
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 87417573,
+          "shares": 132324,
+          "tokens": 132314
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 2347486322,
+          "shares": 3740395,
+          "tokens": 3740385
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDC",
+          "repaid": 199720195,
+          "shares": 318314,
+          "tokens": 318304
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 22837772408,
+          "shares": 36388834,
+          "tokens": 36388824
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDC",
+          "repaid": 1437075622,
+          "shares": 61034110724,
+          "tokens": 61034100724
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDC",
+          "repaid": 13239314534,
+          "shares": 562287590720,
+          "tokens": 562287580720
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDC",
+          "repaid": 1624440416,
+          "shares": 68991690275,
+          "tokens": 68991680275
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1325652308,
+          "shares": 56286366823,
+          "tokens": 56286356823
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1412993135,
+          "shares": 59994803641,
+          "tokens": 59994793641
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1507885665,
+          "shares": 64023881039,
+          "tokens": 64023871039
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1609095035,
+          "shares": 68321167509,
+          "tokens": 68321157509
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 277915637,
+          "shares": 467421,
+          "tokens": 467411
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1161198760,
+          "shares": 49303772163,
+          "tokens": 49303762163
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 277896638,
+          "shares": 11799317220,
+          "tokens": 11799307220
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1239250050,
+          "shares": 52617781057,
+          "tokens": 52617771057
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 296441690,
+          "shares": 12586728514,
+          "tokens": 12586718514
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1322518395,
+          "shares": 56153302840,
+          "tokens": 56153292840
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 316441685,
+          "shares": 13435915777,
+          "tokens": 13435905777
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1411353955,
+          "shares": 59925205085,
+          "tokens": 59925195085
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 337521140,
+          "shares": 14330936236,
+          "tokens": 14330926236
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDT",
+          "repaid": 1506136540,
+          "shares": 63949614287,
+          "tokens": 63949604287
+        }
+      ],
+      "parameters": {
+        "continue_after_target": false,
+        "maximum_seconds": 2080,
+        "seed": 117,
+        "target_drop": 0.25,
+        "target_seconds": 180
+      },
+      "statuses": {
+        "completed": 16,
+        "quote-rejected": 9,
+        "rejected": 13
+      }
+    },
+    "normal": {
+      "fills": [
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 555831275,
+          "shares": 783388,
+          "tokens": 783378
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDC",
+          "repaid": 49492338,
+          "shares": 70166,
+          "tokens": 70156
+        },
+        {
+          "collateral": "ETH",
+          "debt": "USDC",
+          "repaid": 31885764,
+          "shares": 14121978645070533,
+          "tokens": 14119978645070533
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 5003182,
+          "shares": 7254,
+          "tokens": 7244
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 43708786,
+          "shares": 64865,
+          "tokens": 64855
+        }
+      ],
+      "parameters": {
+        "continue_after_target": false,
+        "maximum_seconds": 2800,
+        "seed": 117,
+        "target_drop": 0.15,
+        "target_seconds": 900
+      },
+      "statuses": {
+        "quote-rejected": 4,
+        "recovered": 1,
+        "rejected": 10
+      }
+    },
+    "quiet": {
+      "fills": [],
+      "parameters": {
+        "continue_after_target": false,
+        "maximum_seconds": 2800,
+        "seed": 117,
+        "target_drop": 0.02,
+        "target_seconds": 900
+      },
+      "statuses": {}
+    },
+    "stress": {
+      "fills": [
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 1111662550,
+          "shares": 1649722,
+          "tokens": 1649712
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDC",
+          "repaid": 98984676,
+          "shares": 146935,
+          "tokens": 146925
+        },
+        {
+          "collateral": "ETH",
+          "debt": "USDC",
+          "repaid": 63771528,
+          "shares": 29406943766793930,
+          "tokens": 29404943766793930
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 10006364,
+          "shares": 14850,
+          "tokens": 14840
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 43708786,
+          "shares": 64865,
+          "tokens": 64855
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 160312608,
+          "shares": 260929,
+          "tokens": 260919
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDC",
+          "repaid": 1461722212,
+          "shares": 60078268338,
+          "tokens": 60078258338
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 3000783534,
+          "shares": 4884158,
+          "tokens": 4884148
+        },
+        {
+          "collateral": "BTC",
+          "debt": "USDT",
+          "repaid": 22837832408,
+          "shares": 37171487,
+          "tokens": 37171477
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDC",
+          "repaid": 1718213919,
+          "shares": 78186802948,
+          "tokens": 78186792948
+        },
+        {
+          "collateral": "ICP",
+          "debt": "USDC",
+          "repaid": 13239354535,
+          "shares": 602452810290,
+          "tokens": 602452800290
+        },
+        {
+          "collateral": "ETH",
+          "debt": "BTC",
+          "repaid": 1828,
+          "shares": 594834360979351,
+          "tokens": 592834360979351
+        }
+      ],
+      "parameters": {
+        "continue_after_target": false,
+        "maximum_seconds": 2080,
+        "seed": 281,
+        "target_drop": 0.45,
+        "target_seconds": 180
+      },
+      "statuses": {
+        "completed": 3,
+        "quote-rejected": 8,
+        "recovered": 1,
+        "rejected": 2
+      }
+    }
+  }
+}
