@@ -24,6 +24,14 @@ pub(crate) use payout::SupplyPayoutConflict;
 
 const RECENT_HISTORY_LIMIT: i32 = 20;
 
+pub(super) const DEPOSIT_LEDGER: &str =
+    "CASE WHEN json_valid(state_json) THEN json_extract(state_json,'$.token.Icp.ledger') END";
+pub(super) const DEPOSIT_SOURCE: &str =
+    "CASE WHEN json_valid(state_json) THEN json_extract(state_json,'$.request.action.Deposit.source') END";
+pub(super) const SETTLED_DEPOSIT: &str = "CASE WHEN json_valid(state_json) THEN
+    active = 0 OR json_type(state_json,'$.phase.Crediting') = 'object'
+    OR json_type(state_json,'$.phase.NeedsReview.previous.Crediting') = 'object' END";
+
 // Mirrors SupplyOperation::reserves_pool for the saved phase.
 const SUPPLY_POOL_RESERVATION: &str = "active = 1 AND CASE WHEN json_valid(state_json) THEN
     json_type(state_json, '$.withdrawal_claim') IS NOT 'array'
@@ -39,9 +47,8 @@ pub(super) fn initialize_supply_records(conn: &mut SqliteConnection) -> Result<(
              ON supply_operations(pool) WHERE {SUPPLY_POOL_RESERVATION};
              CREATE INDEX IF NOT EXISTS idx_supply_pending ON supply_operations(active) WHERE active = 1;
              CREATE INDEX IF NOT EXISTS idx_supply_settled ON supply_operations(
-                 json_extract(state_json, '$.token.Icp.ledger'), json_extract(state_json, '$.request.action.Deposit.source')
-             ) WHERE json_valid(state_json) AND (active = 0 OR json_type(state_json,'$.phase.Crediting') = 'object'
-                OR json_type(state_json,'$.phase.NeedsReview.previous.Crediting') = 'object');
+                 {DEPOSIT_LEDGER}, {DEPOSIT_SOURCE}
+             ) WHERE {SETTLED_DEPOSIT};
              CREATE TABLE IF NOT EXISTS withdrawal_attempts(
                 request_id TEXT PRIMARY KEY NOT NULL, profile TEXT NOT NULL, pool TEXT NOT NULL,
                 destination TEXT NOT NULL, expiry BIGINT NOT NULL
@@ -182,13 +189,13 @@ impl SqliteWalStore {
     /// Returns refills that incurred a transfer fee, including deposits later refunded.
     pub(crate) fn funded_refills(&self) -> Result<Vec<SupplyOperation>> {
         diesel::sql_query(
-            "SELECT state_json FROM supply_operations WHERE json_valid(state_json)
-             AND json_extract(state_json, '$.request.action.Deposit.source') = 'Resupply'
+            "SELECT state_json FROM supply_operations WHERE CASE WHEN json_valid(state_json) THEN
+             json_extract(state_json, '$.request.action.Deposit.source') = 'Resupply'
              AND (json_type(state_json, '$.phase.Completed') = 'object'
                 OR json_type(state_json, '$.phase.DepositRejected') = 'object'
                 OR json_type(state_json, '$.phase.Refunded') = 'object'
                 OR json_type(state_json, '$.phase.Crediting') = 'object'
-                OR json_type(state_json, '$.phase.NeedsReview.previous.Crediting') = 'object') ORDER BY rowid",
+                OR json_type(state_json, '$.phase.NeedsReview.previous.Crediting') = 'object') END ORDER BY rowid",
         )
         .load::<JsonRow>(&mut self.get_conn()?)?
         .into_iter()
@@ -198,11 +205,24 @@ impl SqliteWalStore {
 
     /// Returns unresolved operations, oldest first.
     pub fn active_supply_operations(&self) -> Result<Vec<SupplyOperation>> {
-        diesel::sql_query("SELECT state_json FROM supply_operations WHERE active = 1 ORDER BY rowid")
-            .load::<JsonRow>(&mut self.get_conn()?)?
-            .into_iter()
-            .map(JsonRow::operation)
-            .collect()
+        #[derive(QueryableByName)]
+        struct ActiveRow {
+            #[diesel(sql_type = Text)]
+            operation_id: String,
+            #[diesel(embed)]
+            state: JsonRow,
+        }
+
+        let rows =
+            diesel::sql_query("SELECT operation_id, state_json FROM supply_operations WHERE active = 1 ORDER BY rowid")
+                .load::<ActiveRow>(&mut self.get_conn()?)?;
+        Ok(rows.into_iter().filter_map(|row| match row.state.operation() {
+            Ok(operation) if operation.request.id == row.operation_id => Some(operation),
+            _ => {
+                tracing::error!(operation_id = %row.operation_id, "Cannot read active supply operation, keeping its reservation");
+                None
+            }
+        }).collect())
     }
 
     /// Returns true while a manual operation keeps the pool reserved.
@@ -330,19 +350,47 @@ pub(super) fn pending_deposits(
     wallet: Wallet,
     ledger: Principal,
 ) -> Result<Vec<SupplyOperation>> {
-    let rows = diesel::sql_query(
-        "SELECT state_json FROM supply_operations WHERE active = 1
-        AND CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.token.Icp.ledger') = ?
-            AND json_extract(state_json,'$.request.action.Deposit.source') = ? ELSE 1 END",
-    )
-    .bind::<Text, _>(ledger.to_text())
-    .bind::<Text, _>(wallet.deposit_source())
-    .load::<JsonRow>(conn)?;
+    let rows = diesel::sql_query("SELECT state_json FROM supply_operations WHERE active = 1").load::<JsonRow>(conn)?;
     let mut pending = Vec::new();
     for row in rows {
-        let op = row.operation()?;
-        if deposit_wallet(&op) == Some((wallet, ledger)) {
-            pending.push(op);
+        let op = match serde_json::from_str::<SupplyOperation>(&row.state_json) {
+            Ok(op) => op,
+            Err(error) => {
+                let state: serde_json::Value = serde_json::from_str(&row.state_json)?;
+                let other_ledger = state
+                    .pointer("/token/Icp/ledger")
+                    .and_then(|value| value.as_str())
+                    .and_then(|raw| Principal::from_text(raw).ok())
+                    .is_some_and(|other| other != ledger);
+                let action = state
+                    .pointer("/request/action")
+                    .and_then(|value| serde_json::from_value::<SupplyAction>(value.clone()).ok());
+                let other_source = match action {
+                    Some(SupplyAction::Withdraw) => true,
+                    Some(SupplyAction::Deposit { source }) => !matches!(
+                        (source, wallet),
+                        (SupplyWallet::Main, Wallet::Main(_)) | (SupplyWallet::Resupply, Wallet::Resupply(_))
+                    ),
+                    None => false,
+                };
+                if other_ledger || other_source {
+                    continue;
+                }
+                return Err(error.into());
+            }
+        };
+        if let SupplyPhase::Funding { .. } = op.effective_phase()
+            && matches!(
+                op.request.action,
+                SupplyAction::Deposit {
+                    source: SupplyWallet::Main | SupplyWallet::Resupply
+                }
+            )
+        {
+            let route = deposit_wallet(&op).ok_or(main_transfers::WalletHold::Unverified(ledger))?;
+            if route == (wallet, ledger) {
+                pending.push(op);
+            }
         }
     }
     Ok(pending)

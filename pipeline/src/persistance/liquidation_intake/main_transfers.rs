@@ -176,14 +176,26 @@ impl SqliteWalStore {
     }
 
     pub(crate) fn pending_main_withdrawals(&self) -> Result<Vec<MainWithdrawal>> {
-        diesel::sql_query(
-            "SELECT request_json FROM liquidation_intents WHERE status = ? ORDER BY updated_at, created_at",
+        #[derive(QueryableByName)]
+        struct PendingRow {
+            #[diesel(sql_type = Text)]
+            intent_id: String,
+            #[diesel(sql_type = Text)]
+            request_json: String,
+        }
+
+        let rows = diesel::sql_query(
+            "SELECT intent_id, request_json FROM liquidation_intents WHERE status = ? ORDER BY updated_at, created_at",
         )
         .bind::<Integer, _>(Status::MainPending as i32)
-        .load::<SavedRequest>(&mut self.get_conn()?)?
-        .into_iter()
-        .map(|row| Ok(serde_json::from_str(&row.request_json)?))
-        .collect()
+        .load::<PendingRow>(&mut self.get_conn()?)?;
+        Ok(rows.into_iter().filter_map(|row| match serde_json::from_str::<MainWithdrawal>(&row.request_json) {
+            Ok(saved) if saved.id == row.intent_id => Some(saved),
+            _ => {
+                tracing::error!(intent_id = %row.intent_id, "Cannot read pending Main withdrawal, keeping its claim");
+                None
+            }
+        }).collect())
     }
 
     pub(crate) fn mark_main_withdrawal_checked(&self, id: &str) -> Result<()> {
@@ -202,16 +214,24 @@ impl SqliteWalStore {
 }
 
 pub(super) fn main_withdrawal_pending(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    Ok(diesel::sql_query(PENDING_SENDS)
-        .bind::<Integer, _>(Status::MainPending as i32)
-        .bind::<Text, _>(ledger.to_text())
-        .get_result::<SavedRequest>(conn)
-        .optional()?
-        .is_some())
+    Ok(!pending_sends(conn, ledger)?.is_empty())
 }
 
-const PENDING_SENDS: &str = "SELECT request_json FROM liquidation_intents
-    WHERE status = ? AND json_extract(request_json, '$.ledger') = ?";
+/// Keeps a malformed pending debit in scope unless its ledger identifies another wallet.
+fn pending_sends(conn: &mut SqliteConnection, ledger: Principal) -> Result<Vec<SavedRequest>> {
+    #[derive(Deserialize)]
+    struct Scope {
+        ledger: Principal,
+    }
+
+    let rows = diesel::sql_query("SELECT request_json FROM liquidation_intents WHERE status = ?")
+        .bind::<Integer, _>(Status::MainPending as i32)
+        .load::<SavedRequest>(conn)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| !matches!(serde_json::from_str::<Scope>(&row.request_json), Ok(scope) if scope.ledger != ledger))
+        .collect())
+}
 
 /// Counts completed debits that could disappear from the journal during a balance read.
 fn settled(conn: &mut SqliteConnection, wallet: Wallet, ledger: Principal) -> Result<i64> {
@@ -220,12 +240,12 @@ fn settled(conn: &mut SqliteConnection, wallet: Wallet, ledger: Principal) -> Re
         #[diesel(sql_type = BigInt)]
         total: i64,
     }
-    let deposits = diesel::sql_query(
-        "SELECT COUNT(*) AS total FROM supply_operations WHERE json_valid(state_json) AND
-            json_extract(state_json,'$.token.Icp.ledger') = ? AND json_extract(state_json,'$.request.action.Deposit.source') = ?
-            AND (active = 0 OR json_type(state_json,'$.phase.Crediting') = 'object'
-                OR json_type(state_json,'$.phase.NeedsReview.previous.Crediting') = 'object')")
-        .bind::<Text, _>(ledger.to_text())
+    use crate::persistance::supply_records::{DEPOSIT_LEDGER, DEPOSIT_SOURCE, SETTLED_DEPOSIT};
+    let deposits = diesel::sql_query(format!(
+        "SELECT COUNT(*) AS total FROM supply_operations
+         WHERE {SETTLED_DEPOSIT} AND {DEPOSIT_LEDGER} = ? AND {DEPOSIT_SOURCE} = ?"
+    ))
+    .bind::<Text, _>(ledger.to_text())
         .bind::<Text, _>(wallet.deposit_source())
         .get_result::<Count>(conn)?.total;
     if matches!(wallet, Wallet::Resupply(_)) {
@@ -237,7 +257,8 @@ fn settled(conn: &mut SqliteConnection, wallet: Wallet, ledger: Principal) -> Re
                 CASE WHEN json_type(scope_json,'$.supply_ingress') IS NULL
                      THEN json_extract(scope_json,'$.ledger') END
             WHEN json_valid(request_json) THEN json_extract(request_json,'$.debt_asset.Icp.ledger') END = ?) +
-        (SELECT COUNT(*) FROM liquidation_intents WHERE status = ? AND json_extract(request_json,'$.ledger') = ?) AS total")
+        (SELECT COUNT(*) FROM liquidation_intents WHERE status = ? AND
+            CASE WHEN json_valid(request_json) THEN json_extract(request_json,'$.ledger') = ? END) AS total")
         .bind::<Integer, _>(Status::Accepted as i32)
         .bind::<Integer, _>(Status::Failed as i32)
         .bind::<Text, _>(ledger.to_text())
@@ -301,11 +322,7 @@ pub(super) fn obligations_with_open(
             });
         }
     }
-    for row in diesel::sql_query(PENDING_SENDS)
-        .bind::<Integer, _>(Status::MainPending as i32)
-        .bind::<Text, _>(ledger.to_text())
-        .load::<SavedRequest>(conn)?
-    {
+    for row in pending_sends(conn, ledger)? {
         let saved: MainWithdrawal = serde_json::from_str(&row.request_json)?;
         ensure!(saved.owner == owner, WalletHold::Unverified(ledger));
         debits.push(Debit {

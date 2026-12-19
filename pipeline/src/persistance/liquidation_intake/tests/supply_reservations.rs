@@ -805,3 +805,86 @@ fn manual_withdrawal_rechecks_concurrent_claims_before_saving() {
         &80u8
     );
 }
+
+#[tokio::test]
+async fn malformed_history_keeps_the_affected_claim_and_allows_an_independent_position() {
+    let journal = Journal::new();
+    let db = &journal.store;
+    journal.offer("bad", 10, 25).unwrap();
+    db.mark_ambiguous("bad", "unknown", None).await.unwrap();
+    db.get_conn()
+        .unwrap()
+        .batch_execute(&format!(
+            "UPDATE liquidation_intents SET scope_json = '{{' WHERE intent_id = 'bad';
+         INSERT INTO supply_operations(operation_id, pool, active, state_json) VALUES ('broken', '{}', 0, '{{');",
+            journal.key.pool.to_text(),
+        ))
+        .unwrap();
+    let db = journal.reopen();
+    assert!(db.supply_read_checkpoint("bad").await.unwrap().is_none());
+    assert!(db.supply_revision(journal.key).is_ok());
+    assert!(db.position_checkpoint(journal.key).is_ok());
+    assert!(db.record_supply_intent_absent("bad", "events").await.is_err());
+    assert!(db.mark_failed("bad", None, None, "unknown").await.is_err());
+    assert!(journal.offer("same", 11, 1).is_err());
+    let other = position_key(8, 9);
+    journal.claim("healthy", &supply_request(other, 12, 10u8), 100).unwrap();
+    db.mark_ambiguous("healthy", "timeout", None).await.unwrap();
+    let pending = db.list_ambiguous_supply().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].intent_id, "healthy");
+    assert_eq!(
+        db.get_intent("bad").await.unwrap().unwrap().status,
+        LiquidationIntentStatus::Ambiguous
+    );
+}
+
+#[tokio::test]
+async fn a_failed_result_cannot_replace_the_original_liquidation_id() {
+    let journal = Journal::new();
+    let db = &journal.store;
+    db.create_submitting("wallet", &tests::request()).await.unwrap();
+    db.mark_ambiguous("wallet", "pending", Some(tests::receipt(42)))
+        .await
+        .unwrap();
+    assert!(
+        db.mark_failed("wallet", Some("43".into()), Some(tests::receipt(43)), "failed")
+            .await
+            .is_err()
+    );
+    assert!(
+        db.mark_failed("wallet", Some("42".into()), Some(tests::receipt(43)), "failed")
+            .await
+            .is_err()
+    );
+    let saved = db.get_intent("wallet").await.unwrap().unwrap();
+    assert_eq!(saved.liquidation_id.as_deref(), Some("42"));
+    assert_eq!(saved.status, LiquidationIntentStatus::Ambiguous);
+}
+
+#[test]
+fn unreadable_active_operations_keep_their_pool_without_hiding_healthy_work() {
+    let journal = Journal::new();
+    let db = &journal.store;
+    for (id, pool, state) in [("syntax", principal(20), "{"), ("shape", principal(21), "{}")] {
+        db.get_conn().unwrap().batch_execute(&format!(
+            "INSERT INTO supply_operations(operation_id, pool, active, state_json) VALUES ('{id}', '{}', 1, '{state}')",
+            pool.to_text()
+        )).unwrap();
+        assert!(db.supply_pool_busy(pool).unwrap());
+    }
+    assert!(
+        crate::liquidation::funding_policy::WalletFunds::preview(db, principal(1), principal(2), 100u8.into()).is_err()
+    );
+    let request = SupplyRequest {
+        id: "ok".into(),
+        pool: journal.key.pool,
+        action: SupplyAction::Withdraw,
+        amount: "20".into(),
+    };
+    db.insert_supply_operation(request.clone(), principal(1), principal(9), "test".into())
+        .unwrap();
+    let active = db.active_supply_operations().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].request, request);
+}

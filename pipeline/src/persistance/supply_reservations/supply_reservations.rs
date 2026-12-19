@@ -158,9 +158,9 @@ fn checkpoint(conn: &mut SqliteConnection, key: SupplyPositionKey) -> Result<Sup
           (json_extract(scope_json,'$.debt_pool') = ?1 AND json_extract(scope_json,'$.funding.Supply.profile') = ?2)
           OR (json_extract(scope_json,'$.collateral_pool') = ?1 AND json_extract(scope_json,'$.receiver') = ?2) END) +
          (SELECT COUNT(*) FROM supply_operations WHERE pool = ?1
-          AND json_extract(state_json,'$.withdrawal_claim[0]') = ?2
+          AND CASE WHEN json_valid(state_json) THEN json_extract(state_json,'$.withdrawal_claim[0]') = ?2
           AND json_type(state_json,'$.phase.Withdrawing') IS NULL
-          AND json_type(state_json,'$.phase.NeedsReview.previous.Withdrawing') IS NULL) AS count",
+          AND json_type(state_json,'$.phase.NeedsReview.previous.Withdrawing') IS NULL END) AS count",
     )
     .bind::<Text, _>(key.pool.to_text())
     .bind::<Text, _>(key.profile.to_text())

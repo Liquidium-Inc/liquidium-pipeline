@@ -211,3 +211,44 @@ fn an_expired_approval_invalidates_earlier_reads_and_only_holds_its_fee() {
     assert!(store.prepare_main_withdrawal(&next, &before).is_err());
     assert_eq!(read(90).available(), 90u8);
 }
+
+#[test]
+fn broken_main_history_does_not_hide_other_withdrawals_or_release_uncertain_funds() {
+    use diesel::connection::SimpleConnection;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+    let owner = Principal::from_slice(&[12]);
+    let read = |ledger| WalletFunds::preview(&store, owner, ledger, 100u8.into());
+    for (id, number) in [("done", 10), ("broken", 11), ("healthy", 13)] {
+        let ledger = Principal::from_slice(&[number]);
+        let mut op = withdrawal(id, owner, ledger);
+        op.prepared = Some(send(ledger, 29));
+        store.prepare_main_withdrawal(&op, &read(ledger).unwrap()).unwrap();
+    }
+    store.finish_main_withdrawal("done").unwrap();
+    store
+        .get_conn()
+        .unwrap()
+        .batch_execute("UPDATE liquidation_intents SET request_json = '{' WHERE intent_id = 'done'")
+        .unwrap();
+    assert_eq!(read(Principal::from_slice(&[13])).unwrap().available(), 70u8);
+    store
+        .get_conn()
+        .unwrap()
+        .batch_execute("UPDATE liquidation_intents SET request_json = '{' WHERE intent_id = 'broken'")
+        .unwrap();
+    for malformed in ["{}", r#"{"ledger":[]}"#, r#"{"ledger":"invalid"}"#] {
+        store
+            .get_conn()
+            .unwrap()
+            .batch_execute(&format!(
+                "UPDATE liquidation_intents SET request_json = '{malformed}' WHERE intent_id = 'broken'"
+            ))
+            .unwrap();
+        assert!(read(Principal::from_slice(&[11])).is_err());
+    }
+    assert!(read(Principal::from_slice(&[11])).is_err());
+    let pending = store.pending_main_withdrawals().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, "healthy");
+}

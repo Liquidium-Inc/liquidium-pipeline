@@ -59,8 +59,8 @@ impl SqliteWalStore {
             "SELECT
              (SELECT COUNT(*) FROM withdrawal_attempts WHERE pool = ?1 AND profile = ?2) +
              (SELECT COALESCE(SUM(2 - active), 0) FROM supply_operations WHERE pool = ?1
-              AND COALESCE(json_extract(state_json,'$.withdrawal_claim[0]'),
-                           json_extract(state_json,'$.deposit_profile')) = ?2) +
+              AND CASE WHEN json_valid(state_json) THEN COALESCE(json_extract(state_json,'$.withdrawal_claim[0]'),
+                           json_extract(state_json,'$.deposit_profile')) = ?2 END) +
              (SELECT COALESCE(SUM(1 + (status IN (?3, ?4))), 0) FROM liquidation_intents
               WHERE CASE WHEN json_valid(scope_json) THEN (json_extract(scope_json,'$.debt_pool') = ?1
                      AND json_extract(scope_json,'$.funding.Supply.profile') = ?2
@@ -109,8 +109,8 @@ impl SqliteWalStore {
                 "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
                  WHERE intent_id = ? AND status IN (?, ?) AND updated_at < ?
                    AND liquidation_id IS NULL AND receipt_json IS NULL AND request_json = ?
-                   AND json_type(scope_json, '$.supply_ingress') IS NULL
-                   AND json_type(scope_json, '$.supply_claim') IS NULL",
+                   AND CASE WHEN scope_json IS NULL THEN 1 WHEN json_valid(scope_json) THEN
+                       json_type(scope_json, '$.supply_ingress') IS NULL AND json_type(scope_json, '$.supply_claim') IS NULL END",
             )
             .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
             .bind::<Text, _>(format!("operator verified absence, Lending {lending}, ledger {ledger}"))
@@ -411,7 +411,7 @@ impl SqliteWalStore {
         }
         let row = diesel::sql_query(
             "SELECT json_extract(scope_json, ?) AS ingress FROM liquidation_intents
-             WHERE intent_id = ? AND json_type(scope_json, ?) = 'object'",
+             WHERE intent_id = ? AND CASE WHEN json_valid(scope_json) THEN json_type(scope_json, ?) = 'object' END",
         )
         .bind::<Text, _>(path)
         .bind::<Text, _>(id)
@@ -557,8 +557,8 @@ impl LiquidationIntentStore for SqliteWalStore {
                     json_extract(scope_json,'$.debt_pool') AS pool,
                     json_extract(scope_json,'$.funding.Supply.profile') AS profile
              FROM liquidation_intents WHERE intent_id = ?
-             AND json_type(scope_json,'$.supply_before') = 'text'
-             AND json_type(scope_json,'$.supply_claim') = 'object'",
+             AND CASE WHEN json_valid(scope_json) THEN json_type(scope_json,'$.supply_before') = 'text'
+             AND json_type(scope_json,'$.supply_claim') = 'object' END",
         )
         .bind::<Text, _>(intent_id)
         .get_result::<Baseline>(&mut self.get_conn()?)
@@ -659,6 +659,12 @@ impl LiquidationIntentStore for SqliteWalStore {
         error: &str,
     ) -> Result<()> {
         self.ensure_writable()?;
+        if let Some(result) = receipt.as_ref().and_then(|saved| saved.liquidation_result.as_ref()) {
+            anyhow::ensure!(
+                liquidation_id.as_ref() == Some(&result.id.to_string()),
+                "failed receipt liquidation id mismatch"
+            );
+        }
         let receipt_json = receipt
             .as_ref()
             .map(serde_json::to_string)
@@ -670,10 +676,12 @@ impl LiquidationIntentStore for SqliteWalStore {
         let updated = diesel::sql_query(
             "UPDATE liquidation_intents SET liquidation_id = ?, status = ?, receipt_json = ?, \
              last_error = ?, updated_at = ? WHERE intent_id = ? AND status IN (?, ?) \
-             AND CASE WHEN ? THEN liquidation_id IS NULL AND receipt_json IS NULL
+             AND (liquidation_id IS NULL OR liquidation_id = ?)
+             AND CASE WHEN json_valid(scope_json) IS NOT 1 THEN 0
+                      WHEN ? THEN liquidation_id IS NULL AND receipt_json IS NULL
                       ELSE json_type(scope_json, '$.supply_claim') IS NULL END",
             )
-            .bind::<Nullable<Text>, _>(liquidation_id)
+            .bind::<Nullable<Text>, _>(liquidation_id.as_deref())
             .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
             .bind::<Nullable<Text>, _>(receipt_json)
             .bind::<Text, _>(error)
@@ -681,6 +689,7 @@ impl LiquidationIntentStore for SqliteWalStore {
             .bind::<Text, _>(intent_id)
             .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
             .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+            .bind::<Nullable<Text>, _>(liquidation_id.as_deref())
             .bind::<Bool, _>(no_acceptance)
             .execute(conn)?;
             if updated != 1 {
@@ -699,7 +708,7 @@ impl LiquidationIntentStore for SqliteWalStore {
         let updated = diesel::sql_query(
             "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
              WHERE intent_id = ? AND status IN (?, ?) AND liquidation_id IS NULL AND receipt_json IS NULL
-             AND json_type(scope_json, '$.supply_ingress') = 'object'",
+             AND CASE WHEN json_valid(scope_json) THEN json_type(scope_json, '$.supply_ingress') = 'object' END",
         )
         .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
         .bind::<Text, _>(format!("operator verified absence: {evidence}"))
@@ -779,7 +788,7 @@ impl LiquidationIntentStore for SqliteWalStore {
         diesel::sql_query(
             "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
              created_at, updated_at FROM liquidation_intents \
-             WHERE json_type(scope_json, '$.supply_ingress') = 'object'
+             WHERE CASE WHEN json_valid(scope_json) THEN json_type(scope_json, '$.supply_ingress') = 'object' END
              AND (status = ? OR (status = ? AND updated_at < ?)) ORDER BY created_at ASC",
         )
         .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
@@ -862,7 +871,7 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
     conn.batch_execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_request_id
          ON liquidation_intents(json_extract(scope_json, '$.supply_ingress.request_id'))
-         WHERE json_type(scope_json, '$.supply_ingress') = 'object';",
+         WHERE CASE WHEN json_valid(scope_json) THEN json_type(scope_json, '$.supply_ingress') = 'object' END;",
     )?;
     Ok(())
 }
