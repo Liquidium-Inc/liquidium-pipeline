@@ -47,6 +47,9 @@ pub(crate) async fn send_deposit_funding(
     sender: &dyn OutboundSender,
     subaccount: Vec<u8>,
 ) -> Result<(), String> {
+    if operation.expire_unsent_refill() {
+        return Ok(());
+    }
     let SupplyPhase::Funding {
         ref prepared,
         profile,
@@ -55,11 +58,20 @@ pub(crate) async fn send_deposit_funding(
     else {
         return Err("deposit does not have a saved funding transfer".into());
     };
+    if operation.replay_due_for_review() {
+        operation.park("funding replay expired during verification; inspect the original transfer");
+        return Ok(());
+    }
     let attempt = operation.funding_attempt;
     if attempt == LedgerTransferAttempt::First {
         operation.funding_attempt = LedgerTransferAttempt::Replay;
         wal.save_supply_operation(operation)
             .map_err(|error| error.to_string())?;
+        // Stops a first refill if the journal write used up the remaining submission window.
+        if let Some(rejected) = operation.expired_refill(attempt) {
+            operation.phase = rejected;
+            return Ok(());
+        }
     }
     match attempt.send(sender, prepared).await {
         SendOutcome::Landed { receipt } => operation.funding_landed(profile, receipt, subaccount),
@@ -147,6 +159,10 @@ impl SupplyOperation {
             return Err("saved deposit destination does not match the operation".into());
         }
         Ok(*subaccount)
+    }
+
+    fn replay_due_for_review(&self) -> bool {
+        self.funding_attempt == LedgerTransferAttempt::Replay && self.review_due()
     }
 
     /// Returns the saved send only when the verified deposit account and ledger still match.
@@ -410,7 +426,8 @@ impl SupplyOperations {
         }
         let token = operation.token.as_ref().ok_or("missing deposit token")?;
         let ledger = ledger_of(token)?;
-        if let Some(route) = self.verified_deposit(operation, profile).await?
+        if !operation.replay_due_for_review()
+            && let Some(route) = self.verified_deposit(operation, profile).await?
             && let Some(send) = operation.funding_for(&route)?
             && (source != SupplyWallet::Resupply || self.refill_fits(pool, token, &send).await?)
         {

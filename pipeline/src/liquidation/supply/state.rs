@@ -271,18 +271,23 @@ impl SupplyOperation {
 
     /// Releases an unsent refill after the review window so a fresh balance can be sized again.
     pub(super) fn expire_unsent_refill(&mut self) -> bool {
-        if self.request.action.uses_resupply()
-            && matches!(self.phase, SupplyPhase::Funding { .. })
-            && self.funding_attempt == LedgerTransferAttempt::First
-            && self.transfer_ingress.is_none()
-            && now_ts().saturating_sub(self.created_at) > OPERATION_REVIEW_SECS
-        {
-            self.phase = SupplyPhase::Rejected {
-                reason: "refill expired before submission".into(),
-            };
+        if let Some(rejected) = self.expired_refill(self.funding_attempt) {
+            self.phase = rejected;
             return true;
         }
         false
+    }
+
+    /// Checks the original creation deadline even after an operator recheck.
+    pub(super) fn expired_refill(&self, attempt: LedgerTransferAttempt) -> Option<SupplyPhase> {
+        (self.request.action.uses_resupply()
+            && matches!(self.phase, SupplyPhase::Funding { .. })
+            && attempt == LedgerTransferAttempt::First
+            && self.transfer_ingress.is_none()
+            && now_ts().saturating_sub(self.created_at) > OPERATION_REVIEW_SECS)
+            .then(|| SupplyPhase::Rejected {
+                reason: "refill expired before submission".into(),
+            })
     }
 
     /// Returns true while the worker may advance the operation without an operator decision.

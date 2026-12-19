@@ -263,3 +263,50 @@ async fn live_fees_change_dust_and_sizing_without_mutating_the_registry() {
         assert_eq!(registry.fee(), 10u8);
     }
 }
+
+#[tokio::test]
+async fn overdue_replays_keep_the_claim_and_can_still_recover_the_original_receipt() {
+    let (_file, db) = journal();
+    let mut unsent = refill(LedgerTransferAttempt::First);
+    unsent.created_at = 0;
+    unsent.restart_review();
+    let sender = liquidium_pipeline_core::outbound::MockOutboundSender::new();
+    super::super::send_deposit_funding(&db, &mut unsent, &sender, vec![3; 32])
+        .await
+        .unwrap();
+    assert!(matches!(unsent.phase, SupplyPhase::Rejected { .. }));
+    for source in [SupplyWallet::Resupply, SupplyWallet::Main] {
+        let mut op = refill(LedgerTransferAttempt::Replay);
+        op.request.action = SupplyAction::Deposit { source };
+        op.created_at = 0;
+        let mut saved = op.clone();
+        super::super::send_deposit_funding(&db, &mut op, &sender, vec![3; 32])
+            .await
+            .unwrap();
+        assert!(matches!(op.phase, SupplyPhase::NeedsReview { .. }));
+        assert!(op.reserves_pool());
+        op.recheck();
+        assert_eq!(op.funding_attempt, LedgerTransferAttempt::Replay);
+        let SupplyPhase::Funding { prepared, .. } = saved.phase.clone() else {
+            unreachable!()
+        };
+        let mut retry = liquidium_pipeline_core::outbound::MockOutboundSender::new();
+        retry.expect_settle().once().return_once(move |transfer| {
+            assert_eq!(transfer.identity, prepared.identity);
+            assert_eq!(transfer.payload, prepared.payload);
+            liquidium_pipeline_core::outbound::SendOutcome::Landed { receipt: "17".into() }
+        });
+        super::super::send_deposit_funding(&db, &mut op, &retry, vec![3; 32])
+            .await
+            .unwrap();
+        assert!(matches!(op.phase, SupplyPhase::Crediting { .. }));
+        saved
+            .blocked_funding(&MockPipelineAgent::new(), |_| async {
+                Ok(vec![refill_transfer(17, 3, 100, 12345)])
+            })
+            .await
+            .unwrap();
+        assert!(matches!(saved.phase, SupplyPhase::Crediting { .. }));
+        assert!(!saved.review_due());
+    }
+}

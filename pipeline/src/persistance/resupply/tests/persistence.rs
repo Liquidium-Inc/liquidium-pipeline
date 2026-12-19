@@ -360,7 +360,8 @@ async fn a_funding_receipt_restarts_the_credit_window_after_a_long_wait() {
     let file = NamedTempFile::new().unwrap();
     let db = store(&file);
     let (_, mut operation, _) = prepared_resupply(&db).await;
-    operation.created_at = 0;
+    let created_at = now_ts() - 3_500;
+    operation.created_at = created_at;
     let mut sender = MockOutboundSender::new();
     sender
         .expect_submit()
@@ -371,13 +372,13 @@ async fn a_funding_receipt_restarts_the_credit_window_after_a_long_wait() {
         .unwrap();
     db.save_supply_operation(&operation).unwrap();
     let saved = db.supply_operation(&operation.request.id).unwrap().unwrap();
-    assert_eq!(saved.created_at, 0);
+    assert_eq!(saved.created_at, created_at);
     assert!(matches!(saved.phase, SupplyPhase::Crediting { .. }));
     assert!(
         serde_json::to_value(saved).unwrap()["review_started_at"]
             .as_i64()
             .unwrap()
-            > 0
+            > created_at
     );
 }
 
