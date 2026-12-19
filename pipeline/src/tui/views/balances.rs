@@ -55,14 +55,16 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         )));
     }
 
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(lines.len() as u16 + 2), Constraint::Min(0)])
-        .split(area);
-
+    let header_limit = area.height.saturating_sub(10).max(lines.len() as u16 + 2);
     let header = Paragraph::new(lines)
         .block(super::panel_block("Balances"))
         .wrap(Wrap { trim: false });
+    let rows = header.line_count(area.width.saturating_sub(2)) + 2;
+    let header_height = rows.min(header_limit as usize) as u16;
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(header_height), Constraint::Min(0)])
+        .split(area);
     f.render_widget(header, layout[0]);
 
     let Some(b) = &app.balances else {

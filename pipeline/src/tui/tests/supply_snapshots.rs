@@ -85,6 +85,48 @@ fn short_terminal_can_scroll_to_the_complete_pool_address() {
 }
 
 #[test]
+fn main_claim_uses_the_assets_decimal_precision() {
+    use crate::accounting::wallet::{Debit, DebitId};
+
+    for (symbol, decimals, expected) in [("ckUSDC", 6, "12.500000"), ("ICP", 8, "0.12500000")] {
+        let token = ChainToken::Icp {
+            ledger: Principal::anonymous(),
+            symbol: symbol.into(),
+            decimals,
+            fee: Nat::from(10u8),
+        };
+        let debit = Debit {
+            id: DebitId::Intent("liq-7".into()),
+            amount: Nat::from(12_500_000u64),
+        };
+        assert_eq!(
+            crate::tui::format::main_claim(&token, debit),
+            format!(" · Main claimed {symbol}: {expected} by liq-7")
+        );
+    }
+}
+
+#[test]
+fn wrapped_main_claim_keeps_the_supply_status_visible() {
+    let mut app = address_app();
+    app.balances.as_mut().unwrap().rows[0].funding = Some(format!(
+        "Resupply 0.000000 · Main claimed ckBTC: 100.00000000 by {}",
+        uuid::Uuid::nil()
+    ));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 32)).unwrap();
+    terminal.draw(|frame| draw_balances(frame, frame.size(), &app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("Supplies updated"));
+    assert!(text.contains("Main claimed ckBTC: 100.00000000"));
+}
+
+#[test]
 fn short_assets_table_scrolls_to_the_selected_balance() {
     let mut app = address_app();
     app.balances.as_mut().unwrap().rows = (1..=24)

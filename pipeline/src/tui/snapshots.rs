@@ -71,9 +71,10 @@ pub(super) async fn fetch_balances_snapshot(
                 if let Some(journal) = wallet
                     .as_ref()
                     .and_then(|store| store.main_obligations(ctx.config.liquidator_principal, ledger).ok())
+                    && let Some(token) = ctx.registry.get(asset_id)
                 {
                     for debit in journal.debits {
-                        details.push_str(&format!(" · Main claimed {} by {}", debit.amount, debit.id.id()));
+                        details.push_str(&format::main_claim(&token, debit));
                     }
                 }
                 details
