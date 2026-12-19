@@ -14,7 +14,7 @@ pub(super) struct Window {
 
 impl Window {
     /// Returns true when history reaches past expiry or ends at a verified quiet tip.
-    pub fn covers_withdrawal(&self) -> bool {
+    pub fn covers_call(&self) -> bool {
         self.complete || self.tip.is_some()
     }
 

@@ -44,6 +44,10 @@ struct SupplyRecoveryFixture {
 
 impl SupplyRecoveryFixture {
     async fn interrupted(pays_shares: bool) -> Self {
+        Self::interrupted_at(pays_shares, now_ts() as u64 + 120).await
+    }
+
+    async fn interrupted_at(pays_shares: bool, expiry: u64) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
         let mut request = request(false);
@@ -51,7 +55,7 @@ impl SupplyRecoveryFixture {
         request.funding = SelectedFunding::Supply { profile };
         request.liquidation.collateral_share_receiver = pays_shares.then_some(profile);
         request.min_collateral_amount = Nat::from(1u8);
-        let update = signed_supply_request(&request);
+        let update = sign_at(&request, expiry);
         store
             .create_supply_submitting(INTENT_ID, &request, &update)
             .await
@@ -234,6 +238,29 @@ fn replied(result: Result<SupplyFundedLiquidationResult, ProtocolError>) -> Requ
     RequestStatusResponse::Replied(ReplyResponse {
         arg: Encode!(&result).unwrap(),
     })
+}
+
+fn executed_event(
+    id: u8,
+    at: u64,
+    offer: &ExecutorRequest,
+    profile: Principal,
+    liquidation_id: u128,
+) -> liquidium_pipeline_core::types::lending_bindings::ProtocolEvent {
+    use liquidium_pipeline_core::types::lending_bindings as lending;
+    let request = candid::decode_one(&candid::encode_one(&offer.liquidation).unwrap()).unwrap();
+    let mut result: lending::LiquidationResult =
+        candid::decode_one(&candid::encode_one(result(liquidation_id, None)).unwrap()).unwrap();
+    result.supply_funding = Some(lending::LiquidationSupplyFunding {
+        funding_profile: profile,
+        burned_supply_shares: 751u64.into(),
+    });
+    lending::ProtocolEvent {
+        id: id.into(),
+        timestamp: at,
+        user: offer.liquidation.borrower,
+        event_type: lending::ProtocolEventType::LiquidationExecuted { request, result },
+    }
 }
 
 #[tokio::test]
@@ -798,4 +825,86 @@ async fn timeout_leaves_the_following_recovery_runnable() {
         results.push(bounded(REQUEST_BUDGET, work).await);
     }
     assert!(matches!(results.as_slice(), [Err(Interruption::Timeout), Ok(42)]));
+}
+
+#[tokio::test]
+async fn expired_supply_selects_only_a_unique_unclaimed_offer_from_the_right_profile() {
+    use liquidium_pipeline_core::types::lending_bindings::{ProtocolError, ProtocolEvent};
+    for duplicate in [false, true] {
+        let now = now_ts() as u64;
+        let fixture = SupplyRecoveryFixture::interrupted_at(false, now - 300).await;
+        let req = &fixture.request;
+        let SelectedFunding::Supply { profile } = req.funding else {
+            unreachable!()
+        };
+        let db = fixture.reopen();
+        fixture.exec_sql("UPDATE liquidation_intents SET created_at=created_at-360");
+        let mut previous = request(false);
+        previous.liquidation.borrower = Principal::anonymous();
+        db.create_submitting("prior", &previous).await.unwrap();
+        let prior = crate::stages::executor::ExecutionReceipt::from_result(previous, result(41, None));
+        db.mark_accepted("prior", "41", &prior).await.unwrap();
+        let mut competitor = req.clone();
+        competitor.liquidation.receiver_address = Principal::anonymous();
+        let mut records = vec![
+            executed_event(0, now - 600, req, profile, 39),
+            executed_event(1, now - 340, &competitor, profile, 40),
+            executed_event(2, now - 330, req, profile, 41),
+            executed_event(3, now - 320, req, profile, LIQUIDATION_ID),
+            executed_event(4, now - 310, req, Principal::anonymous(), 43),
+            executed_event(5, now - 10, req, profile, 44),
+        ];
+        if duplicate {
+            records[4] = executed_event(4, now - 310, req, profile, 43);
+        }
+        let page = move |args: Vec<u8>| {
+            let (start, limit): (Nat, u64) = candid::decode_args(&args).unwrap();
+            Ok(records
+                .iter()
+                .filter(|event| event.id >= start)
+                .take(limit as usize)
+                .map(|event| (event.id.clone(), event.clone()))
+                .collect::<Vec<_>>())
+        };
+        let mut agent = MockPipelineAgent::new();
+        agent
+            .expect_read_ingress_status()
+            .returning(|_, _| Ok(RequestStatusResponse::Unknown));
+        let query = page.clone();
+        agent
+            .expect_call_query::<Vec<(Nat, ProtocolEvent)>>()
+            .returning(move |_, _, args| query(args));
+        agent
+            .expect_call_update::<Vec<(Nat, ProtocolEvent)>>()
+            .returning(move |_, _, args| page(args));
+        let reply = fixture.accepted_reply(TransferStatus::Success);
+        agent
+            .expect_call_update::<Result<SupplyFundedLiquidationResult, ProtocolError>>()
+            .times(usize::from(!duplicate))
+            .returning(move |_, method, arg| {
+                assert_eq!(method, "get_supply_funded_liquidation");
+                assert_eq!(candid::decode_one::<u128>(&arg).unwrap(), LIQUIDATION_ID);
+                Ok(Ok(reply.clone()))
+            });
+        let recovery = IntentRecovery::new(
+            Arc::new(agent),
+            db,
+            Arc::new(MockLedgerHistoryBackend::new()),
+            lending(),
+            fixture.update.sender,
+        );
+        let summary = recovery.resolve_ambiguous_supply().await.unwrap();
+        assert_eq!(
+            (summary.recovered, summary.open),
+            (usize::from(!duplicate), usize::from(duplicate))
+        );
+        assert_eq!(
+            fixture.status().await,
+            if duplicate {
+                LiquidationIntentStatus::Ambiguous
+            } else {
+                LiquidationIntentStatus::Accepted
+            }
+        );
+    }
 }

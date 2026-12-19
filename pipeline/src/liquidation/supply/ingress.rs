@@ -150,7 +150,7 @@ impl WithdrawalAttempt<'_> {
 
         let start = expiry.saturating_sub(super::WITHDRAW_LOOKBACK_SECS as u64);
         let window = history(agent, lending, start, end).await?;
-        if !window.covers_withdrawal() {
+        if !window.covers_call() {
             return Ok(None);
         }
         let SupplyPositionKey { profile, pool } = self.key;
