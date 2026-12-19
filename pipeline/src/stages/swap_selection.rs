@@ -165,6 +165,7 @@ impl Selection {
         meta: &LiqMetaWrapper,
         batch: &mut SwapBatch,
     ) -> Result<Admission, FinalizerError> {
+        trader::check_receiver(meta, self.trader).map_err(admission_error)?;
         let ledger = ledger_of(&receipt.request.collateral_asset).map_err(FinalizerError::InvalidRoute)?;
         let budget = &receipt
             .liquidation_result

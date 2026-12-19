@@ -2,7 +2,7 @@
 use super::{SqliteWalStore, models::LiquidationResultRow as Row, schema::liquidation_results as tbl};
 use crate::{
     accounting::{
-        trader::{AdmissionError, Shortfall, TraderJournal, committed, debit},
+        trader::{AdmissionError, Shortfall, TraderJournal, check_receiver, committed, debit},
         wallet::{Debit, DebitId, Wallet, WalletFunds, WalletHold},
     },
     executors::executor::ExecutorRequest,
@@ -207,6 +207,7 @@ impl TraderJournal for SqliteWalStore {
         let meta = decode_receipt_wrapper(row)
             .map_err(AdmissionError::Invalid)?
             .ok_or_else(|| AdmissionError::Invalid("missing swap receipt".into()))?;
+        check_receiver(&meta, trader)?;
         let ledger = crate::liquidation::share_position_adapter::ledger_of(&meta.receipt.request.collateral_asset)
             .map_err(AdmissionError::Invalid)?;
         let result = meta

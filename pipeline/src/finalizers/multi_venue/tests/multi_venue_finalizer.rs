@@ -890,6 +890,66 @@ fn recovery_retry_stage(
 }
 
 #[tokio::test]
+async fn unexpected_tokens_for_an_old_trader_remain_releasable_for_verification() {
+    use crate::operator::{ReconcileAction, ReconcileRequest};
+    use crate::persistance::{FinalizerRetryReason, sqlite::SqliteWalStore};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let wal = Arc::new(SqliteWalStore::new(file.path().to_str().unwrap()).unwrap());
+    let mut previous = receipt();
+    previous.request.liquidation.collateral_share_receiver = Some(Principal::from_slice(&[8]));
+    let mut result = previous.liquidation_result.take().unwrap();
+    result.collateral_asset = AssetType::CkAsset(Principal::from_text(ICP_LEDGER_PRINCIPAL).unwrap());
+    result.collateral_tx.tx_id = Some("123".into());
+    let mut row = row_for_receipt(ExecutionReceipt::from_result(previous.request, result));
+    let mut wrapper = decode_receipt_wrapper(&row).unwrap().unwrap();
+    wrapper.recovery_preparation_failures = MAX_RECOVERY_PREPARATION_FAILURES - 1;
+    encode_meta(&mut row, &wrapper).unwrap();
+    wal.upsert_result(row).await.unwrap();
+    let trader = recovery_account().owner;
+    let venue = Arc::new(ScriptedAdapter::new(MEXC_VENUE_ID, None, Vec::new()));
+    let finalizer = Arc::new(
+        finalizer(vec![venue.clone()]).with_recovery_sweep(Arc::new(MockTransferActions::new()), recovery_account()),
+    );
+    let mut agent = MockPipelineAgent::new();
+    agent
+        .expect_call_update::<Nat>()
+        .once()
+        .return_once(|_, _, _| Ok(TOTAL_PAY.into()));
+    let stage = FinalizeStage::new(
+        wal.clone(),
+        finalizer.clone(),
+        Arc::new(SimpleProfitCalculator),
+        Arc::new(agent),
+        Principal::anonymous(),
+        0,
+        0,
+    )
+    .with_trader(trader);
+    assert!(stage.process(&()).await.unwrap().is_empty());
+    let parked = wal.get_result("7").await.unwrap().unwrap();
+    assert_eq!(parked.status, ResultStatus::OperatorRequired);
+    let saved = decode_receipt_wrapper(&parked).unwrap().unwrap();
+    assert_eq!(saved.last_retry_reason, Some(FinalizerRetryReason::RecoveryPreparation));
+    assert!(saved.meta_v2.is_none());
+    assert_eq!(venue.calls(), 0);
+    finalizer
+        .reconcile(
+            wal.as_ref(),
+            &ReconcileRequest {
+                liq_id: "7".into(),
+                leg_id: None,
+                action: ReconcileAction::Release,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        wal.get_result("7").await.unwrap().unwrap().status,
+        ResultStatus::Enqueued
+    );
+}
+
+#[tokio::test]
 async fn unexpected_tokens_require_the_exact_trader_credit_before_recovery() {
     let trader = recovery_account().owner;
     let pool = Principal::from_slice(&[9]);

@@ -675,7 +675,10 @@ where
                 None
             }
             FinalizerError::RoutePersistence(_) | FinalizerError::RecoveryPreparation(_) => {
-                let step = if matches!(error, FinalizerError::RecoveryPreparation(_)) {
+                let recovering_tokens = receipt.liquidation_result.as_ref().is_some_and(|result| {
+                    crate::liquidation::collateral_payout_utils::recovery_ledger(&receipt.request, result).is_some()
+                });
+                let step = if matches!(error, FinalizerError::RecoveryPreparation(_)) || recovering_tokens {
                     Preparation::Recovery
                 } else {
                     Preparation::Swap

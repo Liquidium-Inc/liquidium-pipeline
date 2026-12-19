@@ -25,6 +25,7 @@ fn direct(id: &str, budget: u64) -> LiqResultRecord {
     let mut row = queued(id, budget);
     let mut meta = decode_receipt_wrapper(&row).unwrap().unwrap();
     meta.share_holding = None;
+    meta.receipt.request.liquidation.receiver_address = trader();
     meta.receipt.request.liquidation.collateral_share_receiver = None;
     meta.receipt
         .liquidation_result
@@ -320,6 +321,38 @@ async fn stale_routes_defer_but_invalid_budgets_are_reported() {
         Err(FinalizerError::TraderUnavailable(_))
     ));
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::Enqueued);
+}
+
+#[tokio::test]
+async fn a_changed_trader_parks_only_the_original_token_payout_before_quoting() {
+    let mut previous = direct("7", 50);
+    let mut meta = decode_receipt_wrapper(&previous).unwrap().unwrap();
+    let original = Principal::from_slice(&[42, 1]);
+    meta.receipt.request.liquidation.receiver_address = original;
+    encode_meta(&mut previous, &meta).unwrap();
+    let fixture = Fixture::with_rows(vec![previous.clone(), direct("8", 20)]).await;
+    let alerts = Arc::new(ShortfallAlerts::default());
+    let worker = stage(&fixture, vec![100]).with_watchdog(alerts.clone());
+    worker.process(&()).await.unwrap();
+    assert_eq!(*worker.finalizer.0.lock().unwrap(), vec![8]);
+    let (parked, saved) = fixture.row("7").await;
+    assert_eq!(parked.status, ResultStatus::OperatorRequired);
+    assert!(saved.meta_v2.is_none());
+    assert!(saved.shortfall_since.is_none());
+    assert_eq!(alerts.0.lock().unwrap().len(), 1);
+    assert!(parked.last_error.unwrap().contains(&original.to_text()));
+
+    fixture.wal.upsert_result(previous.clone()).await.unwrap();
+    let ledger = ledger_of(&token("ckBTC", 10)).unwrap();
+    let funds = funds(fixture.wal.as_ref(), &balance(100), trader(), ledger)
+        .await
+        .unwrap();
+    let error = commit(&fixture.wal, &previous, 50, &funds).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::accounting::trader::AdmissionError>(),
+        Some(crate::accounting::trader::AdmissionError::Invalid(_))
+    ));
+    assert!(fixture.row("7").await.1.meta_v2.is_none());
 }
 
 #[tokio::test]

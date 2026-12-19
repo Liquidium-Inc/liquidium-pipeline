@@ -49,6 +49,23 @@ pub(crate) async fn funds<A: PipelineAgent>(
     Ok(funds)
 }
 
+/// Checks direct token payouts. Leaves unexpected tokens from share requests to Recovery.
+pub(crate) fn check_receiver(meta: &LiqMetaWrapper, trader: Principal) -> Result<()> {
+    let request = &meta.receipt.request.liquidation;
+    let receiver = request.receiver_address;
+    if let Some(result) = &meta.receipt.liquidation_result
+        && request.collateral_share_receiver.is_none()
+        && result.collateral_share_receiver.is_none()
+        && receiver != trader
+    {
+        return Err(AdmissionError::Invalid(format!(
+            "Liquidation {} paid tokens to {receiver}, but the configured Trader is {trader}. Restore the original Trader before releasing this swap.",
+            result.id
+        )).into());
+    }
+    Ok(())
+}
+
 /// Identifies work that must resume even if the venue already took the tokens.
 pub(crate) fn committed(meta: &LiqMetaWrapper) -> bool {
     meta.meta_v2.is_some() || meta.venue_execution.is_some() || !meta.meta.is_empty()
