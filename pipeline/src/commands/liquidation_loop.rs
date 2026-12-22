@@ -199,7 +199,6 @@ async fn park_unresumable_row(db: &SqliteWalStore, row_id: &str, reason: String)
 fn share_positions(ctx: &PipelineContext) -> Arc<dyn SharePositions> {
     Arc::new(LendingSharePositions::new(
         ctx.agent.clone(),
-        Arc::new(IndexLedgerHistory::new(ctx.agent.clone())),
         ctx.config.lending_canister,
         ctx.config.liquidator_principal,
     ))
@@ -260,6 +259,7 @@ async fn init(
         ctx.approval_state.clone(),
         config.get_liquidation_funding(),
     )
+    .with_wallet_journal(db.clone(), config.ic_url.clone())
     .with_watchdog(slack_watchdog.clone());
 
     if config
@@ -333,6 +333,7 @@ async fn init(
         )?
         .with_watchdog(slack_watchdog.clone())
         .with_price_oracle(price_oracle.clone())
+        .with_payout_history(Arc::new(IndexLedgerHistory::new(ctx.agent.clone())))
         .with_recovery_sweep(ctx.trader_transfers.actions(), config.get_recovery_account()),
     );
 
@@ -357,6 +358,7 @@ async fn init(
             config.cex_retry_base_secs,
             config.cex_retry_max_secs,
         )
+        .with_trader(config.trader_principal)
         .with_watchdog(slack_watchdog.clone())
         // A simulator build with no venue keeps the collateral; a default build always has a venue.
         .with_retained_collateral(crate::simulator::ENABLED && config.enabled_swap_venues.is_empty()),
@@ -649,7 +651,8 @@ pub async fn run_liquidation_loop(sock_path: PathBuf) -> ExitCode {
             share_positions(&ctx),
             config.trader_principal,
             config.liquidator_principal,
-        );
+        )
+        .with_supply(supply_operations.clone());
         match slack_watchdog.clone() {
             Some(watchdog) => watcher.with_watchdog(watchdog),
             None => watcher,

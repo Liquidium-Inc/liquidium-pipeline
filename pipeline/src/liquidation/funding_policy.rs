@@ -6,6 +6,7 @@ mod budget;
 mod config;
 #[path = "funding_policy/eligibility.rs"]
 mod eligibility;
+pub(crate) use crate::accounting::wallet::{WalletFunds, read_main};
 
 pub use budget::{FundingBudget, FundingCandidate, SelectedFunding};
 pub use config::{FundingConfig, FundingSource};

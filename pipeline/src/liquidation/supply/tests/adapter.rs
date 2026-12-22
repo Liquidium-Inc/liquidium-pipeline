@@ -4,6 +4,64 @@ use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
 use liquidium_pipeline_core::types::protocol_types::{LendingInflowSubaccount, LendingPoolError, LendingSupplyPool};
 
 #[tokio::test]
+async fn deposit_funding_requires_replicated_ownership_registration_and_destination() {
+    use crate::liquidation::supply_adapter::verify_deposit;
+    use icrc_ledger_types::icrc1::account::Account;
+
+    let owner = Principal::from_slice(&[1]);
+    let lending = Principal::from_slice(&[2]);
+    let profile = Principal::from_slice(&[3]);
+    let ledger = Principal::from_slice(&[4]);
+    for (linked, registered, frozen, address) in [
+        (None, ledger, false, None),
+        (Some(profile), owner, false, None),
+        (Some(profile), ledger, true, None),
+        (Some(profile), ledger, false, Some(31)),
+        (Some(profile), ledger, false, Some(32)),
+    ] {
+        let mut agent = MockPipelineAgent::new();
+        agent
+            .expect_call_update::<Option<Principal>>()
+            .once()
+            .return_once(move |target, method, args| {
+                assert_eq!((*target, method), (lending, "get_wallet_profile"));
+                assert_eq!(Decode!(&args, String).unwrap(), Account::from(owner).to_string());
+                Ok(linked)
+            });
+        agent
+            .expect_call_update::<Vec<LendingSupplyPool>>()
+            .once()
+            .return_once(move |target, method, _| {
+                assert_eq!((*target, method), (lending, "list_pools"));
+                Ok(vec![LendingSupplyPool {
+                    principal: pool(),
+                    asset_type: AssetType::CkAsset(registered),
+                    frozen,
+                }])
+            });
+        if let Some(len) = address {
+            agent
+                .expect_call_update::<Vec<u8>>()
+                .once()
+                .return_once(move |target, method, args| {
+                    assert_eq!((*target, method), (pool(), "get_inflow_subaccount"));
+                    assert_eq!(args, Encode!(&LendingInflowSubaccount::Deposit(profile)).unwrap());
+                    Ok(vec![9; len])
+                });
+        }
+        agent.expect_call_signed_update().never();
+        let verified = verify_deposit(&agent, lending, owner, profile, pool(), ledger).await;
+        if address == Some(32) {
+            let account = verified.unwrap().unwrap().account();
+            assert_eq!(account.owner, pool());
+            assert_eq!(account.subaccount, Some([9; 32]));
+        } else {
+            assert!(!matches!(verified, Ok(Some(_))));
+        }
+    }
+}
+
+#[tokio::test]
 async fn deposit_credit_checks_decode_the_pool_error_and_never_send_a_transfer() {
     let mut agent = MockPipelineAgent::new();
     agent

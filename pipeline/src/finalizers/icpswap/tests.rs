@@ -61,11 +61,19 @@ impl VenueLegCheckpoint for NoopCheckpoint {
 
 #[derive(Clone, Default)]
 pub(super) struct RecordingCheckpoint {
+    pub(super) unavailable: bool,
     pub(super) progresses: Arc<Mutex<Vec<VenueLegProgress>>>,
 }
 
 #[async_trait]
 impl VenueLegCheckpoint for RecordingCheckpoint {
+    async fn check_hop(&self, _: Principal, _: &Nat) -> Result<(), String> {
+        if self.unavailable {
+            return Err("intermediate funds already claimed".into());
+        }
+        Ok(())
+    }
+
     async fn checkpoint(&self, progress: VenueLegProgress) -> Result<(), String> {
         self.progresses.lock().expect("checkpoint lock").push(progress);
         Ok(())

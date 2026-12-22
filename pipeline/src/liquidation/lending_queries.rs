@@ -13,7 +13,7 @@ use liquidium_pipeline_core::types::{
 };
 
 use super::{
-    collateral_payout_utils::{CollateralPayoutError, classify_collateral_payout},
+    collateral_payout_utils::{CollateralPayoutError, delivery_payout},
     funding_policy::SelectedFunding,
 };
 use crate::{executors::executor::ExecutorRequest, stages::executor::ExecutionReceipt};
@@ -110,7 +110,7 @@ fn validate_refresh(
     current: &LiquidationResult,
     fresh: &LiquidationResult,
 ) -> Result<(), LiquidationRefreshError> {
-    classify_collateral_payout(request.liquidation.collateral_share_receiver, fresh)?;
+    delivery_payout(request, fresh)?;
     if fresh.id != current.id
         || matches!(fresh.status, LiquidationStatus::FailedLiquidation(_))
         || fresh.timestamp != current.timestamp

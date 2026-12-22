@@ -52,7 +52,7 @@ pub enum WatchdogEvent<'a> {
         swap_output: String,
         swapper: String,
         expected_profit: String,
-        realized_profit: String,
+        profit: String,
         profit_delta: String,
         round_trip_secs: String,
         /// Why a successful row ended this way, when the numbers do not show it. For example the move to the recovery account.

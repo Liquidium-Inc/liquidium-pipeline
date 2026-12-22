@@ -1,6 +1,5 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use candid::Principal;
 use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 use liquidium_pipeline_core::types::protocol_types::TransferStatus;
 
@@ -12,7 +11,41 @@ use crate::{
     watchdog::WatchdogEvent,
 };
 
+struct CancelledSubmission<D: LiquidationIntentStore + 'static> {
+    store: Arc<D>,
+    intent_id: Option<String>,
+}
+
+impl<D: LiquidationIntentStore + 'static> Drop for CancelledSubmission<D> {
+    fn drop(&mut self) {
+        let Some(intent_id) = self.intent_id.take() else { return };
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            if let Err(error) = store
+                .mark_ambiguous(&intent_id, "liquidation submission cancelled", None)
+                .await
+            {
+                tracing::debug!(
+                    intent_id,
+                    "Could not mark cancelled liquidation submission ambiguous: {error:#}"
+                );
+            }
+        });
+    }
+}
+
 impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
+    /// Marks an admitted intent ambiguous if the executor drops its in-flight submission.
+    pub(super) async fn await_submission<T>(&self, id: &str, work: impl Future<Output = T>) -> T {
+        let mut interrupted = CancelledSubmission {
+            store: self.intents.clone(),
+            intent_id: Some(id.to_owned()),
+        };
+        let result = work.await;
+        interrupted.intent_id = None;
+        result
+    }
+
     /// Returns the receipt of a held or rejected request with no repayment.
     pub(super) fn no_repayment_receipt(request: ExecutorRequest, reason: String) -> ExecutionReceipt {
         ExecutionReceipt {
@@ -78,14 +111,6 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             .await;
         Err(error)
     }
-}
-
-/// Returns the pools where the request burns or credits supply shares, in lock order.
-pub(super) fn affected_supply_pools(request: &ExecutorRequest) -> Vec<Principal> {
-    let mut pools: Vec<_> = request.supply_change_pools().collect();
-    pools.sort_unstable();
-    pools.dedup();
-    pools
 }
 
 /// Returns the initial receipt display flag, including the default for failed liquidations.

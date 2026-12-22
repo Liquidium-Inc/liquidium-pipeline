@@ -267,6 +267,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         lending_canister: cfg.lending_canister.to_text(),
         icpswap_factory: cfg.icpswap_factory_canister.to_text(),
         liquidator_principal: cfg.liquidator_principal.to_text(),
+        resupply_principal: cfg.resupply_principal.to_text(),
         trader_principal: cfg.trader_principal.to_text(),
         evm_address: ctx.evm_address.clone(),
         solana_address,

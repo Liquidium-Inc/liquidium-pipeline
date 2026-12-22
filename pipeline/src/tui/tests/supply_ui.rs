@@ -39,6 +39,7 @@ fn app() -> App {
             },
             supplied: Ok(ChainTokenAmount::from_raw(token, Nat::from(100_000_000u64))),
             deposit_address: SupplyDepositAddress::ProfileMissing,
+            claims: None,
         }],
     });
     app
@@ -102,6 +103,7 @@ fn supplied_tokens_can_only_be_withdrawn_to_main() {
         Some((pool(), SupplyAction::Withdraw))
     );
     for destination in [
+        WithdrawDestination::Resupply,
         WithdrawDestination::Trader,
         WithdrawDestination::Recovery,
         WithdrawDestination::Bridge,
@@ -121,6 +123,15 @@ fn supplied_tokens_can_only_be_withdrawn_to_main() {
 #[test]
 fn wallet_routes_still_use_the_existing_transfer_path() {
     let asset = app().withdraw_assets[0].clone();
+    assert!(
+        supply_route(&asset, WithdrawSource::Main, WithdrawDestination::Resupply)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        WithdrawDestination::Resupply.wallet(),
+        Some(crate::commands::withdrawal::WithdrawDestination::Resupply)
+    );
     assert!(
         supply_route(&asset, WithdrawSource::Recovery, WithdrawDestination::Main)
             .unwrap()
@@ -152,7 +163,9 @@ fn pool_choices_are_only_offered_for_the_matching_asset() {
     let mut app = app();
     assert!(input::source_options(&app).contains(&WithdrawSource::Supplied(pool())));
     assert!(input::destination_options(&app).contains(&WithdrawDestination::Supplied(pool())));
+    assert!(input::destination_options(&app).contains(&WithdrawDestination::Resupply));
     app.withdraw_assets[0].chain = "ethereum".into();
+    assert!(!input::destination_options(&app).contains(&WithdrawDestination::Resupply));
     assert!(!input::source_options(&app).contains(&WithdrawSource::Supplied(pool())));
     assert!(!input::destination_options(&app).contains(&WithdrawDestination::Supplied(pool())));
 }
@@ -206,7 +219,41 @@ fn definite_submit_refusals_let_the_operator_correct_the_request() {
 }
 
 #[test]
-fn a_pending_payout_frees_the_form_for_a_new_request_but_keeps_the_existing_retry_id() {
+fn withdrawing_reuses_the_form_id_after_the_pool_reservation_ends() {
+    let mut app = app();
+    let original = app.supply_request(pool(), SupplyAction::Withdraw, "30".into()).unwrap();
+    app.withdraw.supply_request = Some(original.clone());
+    let profile = Principal::anonymous();
+    let mut operation = saved(
+        original.clone(),
+        SupplyPhase::Withdrawing {
+            profile,
+            shares_before: Some(100u8.into()),
+            amount: 30u8.into(),
+            expiry: 100,
+        },
+    );
+    operation.withdrawal_claim = Some((profile, 30u8.into()));
+    operation.owner = Principal::from_text(&app.config.liquidator_principal).unwrap();
+    operation.lending_canister = Principal::from_text(&app.config.lending_canister).unwrap();
+    operation.ic_url = app.config.ic_url.clone();
+    app.apply_supply_reply(&original.id, Ok(operation.clone()));
+    let mut other = operation.clone();
+    other.request.id = uuid::Uuid::new_v4().to_string();
+    other.phase = SupplyPhase::Queued;
+    other.withdrawal_claim = None;
+    for history in [vec![other, operation.clone()], vec![operation]] {
+        app.apply_supply_history(std::time::Instant::now(), Ok(history));
+        let repeat = app.supply_request(pool(), SupplyAction::Withdraw, "30".into()).unwrap();
+        assert_eq!(repeat.id, original.id);
+    }
+    open_withdraw_panel(&mut app);
+    let next = app.supply_request(pool(), SupplyAction::Withdraw, "30".into()).unwrap();
+    assert_ne!(next.id, original.id);
+}
+
+#[test]
+fn an_accepted_withdrawal_keeps_its_retry_id_until_the_form_is_reopened() {
     let mut app = app();
     let original = app
         .supply_request(pool(), SupplyAction::Withdraw, "all".into())
@@ -214,10 +261,16 @@ fn a_pending_payout_frees_the_form_for_a_new_request_but_keeps_the_existing_retr
     app.withdraw.supply_request = Some(original.clone());
     let mut operation = saved(
         original.clone(),
-        SupplyPhase::AwaitingPayout {
-            amount: Nat::from(100u8),
-            outflow_id: "withdraw_7".into(),
-            after_index: 10,
+        SupplyPhase::Accepted {
+            withdrawal: crate::persistance::AcceptedWithdrawal {
+                amount: Nat::from(100u8),
+                outflow_id: "withdraw_7".into(),
+                ledger: pool(),
+                pool: pool(),
+                destination: Principal::anonymous(),
+                budgeted_fees: 2u8.into(),
+                accepted_at: 10,
+            },
         },
     );
     operation.owner = Principal::from_text(&app.config.liquidator_principal).unwrap();
@@ -230,14 +283,21 @@ fn a_pending_payout_frees_the_form_for_a_new_request_but_keeps_the_existing_retr
             .unwrap(),
         original
     );
+    app.apply_supply_history(std::time::Instant::now(), Ok(vec![]));
+    assert_eq!(
+        app.supply_request(pool(), SupplyAction::Withdraw, "all".into())
+            .unwrap(),
+        original
+    );
+    assert!(!app.begin_supply_submission(&original));
+    assert!(!app.withdraw.in_flight);
     open_withdraw_panel(&mut app);
     let next = app
         .supply_request(pool(), SupplyAction::Withdraw, "all".into())
         .unwrap();
+    assert!(app.begin_supply_submission(&next));
     assert_ne!(next.id, original.id);
-    let tracked = app.active_supply_operation(pool()).unwrap();
-    assert_eq!(tracked.request.id, original.id);
-    assert_eq!(tracked.payout_outflow_id(), Some("withdraw_7"));
+    assert!(app.active_supply_operation(pool()).is_none());
 }
 
 #[test]

@@ -72,6 +72,9 @@ pub struct LiqMetaWrapper {
     /// The state of a share payout. It is `None` for a token payout.
     #[serde(default)]
     pub share_holding: Option<ShareHolding>,
+    /// Records when this swap first lacked spendable Trader funds.
+    #[serde(default)]
+    pub shortfall_since: Option<i64>,
     /// Records the first failed route search of the current retry period in Unix seconds.
     #[serde(default)]
     pub no_route_since: Option<i64>,
@@ -104,6 +107,7 @@ impl LiqMetaWrapper {
             venue_execution: None,
             meta_v2: None,
             share_holding: None,
+            shortfall_since: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
             last_retry_reason: None,
@@ -143,6 +147,8 @@ impl VenueExecutionState {
 pub struct WalProfitSnapshot {
     pub expected_profit_raw: String,
     pub realized_profit_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_profit_raw: Option<String>,
     pub debt_symbol: String,
     pub debt_decimals: u8,
     pub updated_at: i64,
@@ -175,14 +181,63 @@ pub struct LiqResultRecord {
     pub meta_json: String,
 }
 
+/// Identifies the network that can check a signed withdrawal.
+#[derive(Clone)]
+pub struct WithdrawalNetwork {
+    pub ic_url: String,
+    pub lending_canister: candid::Principal,
+}
+
+impl WithdrawalNetwork {
+    pub(crate) fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            ic_url: config.ic_url.clone(),
+            lending_canister: config.lending_canister,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test() -> Self {
+        Self {
+            ic_url: "http://localhost:8000".into(),
+            lending_canister: candid::Principal::from_slice(&[2]),
+        }
+    }
+}
+
+/// Saves a signed watcher request or imports a verified outflow that predates request IDs.
+pub enum HoldingAttempt {
+    Signed {
+        network: WithdrawalNetwork,
+        id: ic_agent::RequestId,
+        profile: candid::Principal,
+        pool: candid::Principal,
+        destination: candid::Principal,
+        expiry: u64,
+    },
+    Imported(WithdrawalNetwork),
+}
+
 #[allow(dead_code)]
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait WalStore: Send + Sync {
-    /// Returns true while a manual supply operation owns this pool.
-    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
     /// Returns true while an unresolved supply-funded liquidation can change the pool's shares.
     async fn pending_supply_share_change(&self, pool: candid::Principal) -> Result<bool>;
+    /// Returns pools with an unbounded withdrawal on any page of held or parked rows.
+    async fn guarded_share_pools(&self) -> Result<std::collections::HashSet<candid::Principal>> {
+        anyhow::bail!("share withdrawal guards are unavailable in this store")
+    }
+
+    /// Saves the new holding only while the original row is still current.
+    async fn save_holding(
+        &self,
+        _prior: &LiqResultRecord,
+        _next: &LiqResultRecord,
+        _attempt: Option<HoldingAttempt>,
+    ) -> Result<()> {
+        anyhow::bail!("conditional holding updates are unavailable in this store")
+    }
 
     async fn upsert_result(&self, row: LiqResultRecord) -> Result<()>;
     async fn get_result(&self, liq_id: &str) -> Result<Option<LiqResultRecord>>;
@@ -205,11 +260,6 @@ pub trait WalStore: Send + Sync {
     }
     async fn get_pending(&self, limit: usize) -> Result<Vec<LiqResultRecord>>;
     async fn update_status(&self, liq_id: &str, next: ResultStatus, bump_attempt: bool) -> Result<()>;
-    /// Commits the successful liquidation and its earmarked proceeds together.
-    async fn finish_with_resupply(&self, liq_id: &str, proceeds: super::resupply::DebtProceeds) -> Result<()> {
-        let _ = (liq_id, proceeds);
-        anyhow::bail!("automatic resupply is unavailable in this store")
-    }
     async fn update_failure(
         &self,
         liq_id: &str,

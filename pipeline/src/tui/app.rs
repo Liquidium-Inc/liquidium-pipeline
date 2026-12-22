@@ -12,7 +12,9 @@ use crate::commands::liquidation_loop::LoopControl;
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::persistance::ResultStatus;
 use liquidium_pipeline_connectors::backend::cex_backend::DepositAddress;
-use crate::liquidation::supply_service::{SupplyAction, SupplyError, SupplyOperation, SupplyRequest, SupplyWallet};
+use crate::liquidation::supply_service::{
+    SupplyAction, SupplyError, SupplyOperation, SupplyPhase, SupplyRequest, SupplyWallet,
+};
 use liquidium_pipeline_core::{
     tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount},
     types::protocol_types::LendingSupplyPool,
@@ -53,6 +55,7 @@ impl WithdrawSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WithdrawDestination {
     Main,
+    Resupply,
     Trader,
     Recovery,
     Bridge,
@@ -68,6 +71,7 @@ impl WithdrawDestination {
             Self::Trader => Some(Wallet::Trader),
             Self::Recovery => Some(Wallet::Recovery),
             Self::Bridge => Some(Wallet::Bridge),
+            Self::Resupply => Some(Wallet::Resupply),
             Self::Manual => Some(Wallet::Manual),
             Self::Supplied(_) => None,
         }
@@ -91,6 +95,7 @@ pub(super) struct ConfigSummary {
     pub(super) lending_canister: String,
     pub(super) icpswap_factory: String,
     pub(super) liquidator_principal: String,
+    pub(super) resupply_principal: String,
     pub(super) trader_principal: String,
     pub(super) evm_address: String,
     pub(super) solana_address: String,
@@ -152,6 +157,7 @@ impl Tab {
 pub(super) struct BalanceRowData {
     pub(super) asset: AssetId,
     pub(super) main: String,
+    pub(super) funding: Option<String>,
     pub(super) trader: String,
     pub(super) recovery: String,
     pub(super) bridge: String,
@@ -174,6 +180,7 @@ pub(super) struct SupplyBalance {
     pub(super) pool: LendingSupplyPool,
     pub(super) supplied: Result<ChainTokenAmount, SupplyQueryError>,
     pub(super) deposit_address: SupplyDepositAddress,
+    pub(super) claims: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +202,7 @@ pub(super) struct ProfitBySymbol {
     pub(super) count: usize,
     pub(super) realized: i128,
     pub(super) expected: i128,
+    pub(super) estimated: i128,
     pub(super) decimals: Option<u8>,
 }
 
@@ -424,7 +432,7 @@ impl App {
             operation.request.pool == pool
                 && operation.owner.to_text() == self.config.liquidator_principal
                 && operation.lending_canister.to_text() == self.config.lending_canister
-                && operation.ic_url == self.config.ic_url
+                && operation.ic_url.trim_end_matches('/') == self.config.ic_url.trim_end_matches('/')
         })
     }
 
@@ -435,6 +443,26 @@ impl App {
         action: SupplyAction,
         amount: String,
     ) -> Result<SupplyRequest, SupplyError> {
+        // Keeps an unchanged form tied to its withdrawal even after acceptance.
+        if let Some(previous) = &self.withdraw.supply_request
+            && previous.pool == pool
+            && previous.action == action
+            && previous.amount == amount
+            && self
+                .supply_operations_for_pool(pool)
+                .chain(
+                    self.withdraw
+                        .supply_result
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok()),
+                )
+                .any(|operation| {
+                    operation.request == *previous
+                        && (operation.active() || matches!(operation.phase, SupplyPhase::Accepted { .. }))
+                })
+        {
+            return Ok(previous.clone());
+        }
         let saved = self
             .supply_requests
             .iter()
@@ -452,17 +480,6 @@ impl App {
                 Err(SupplyError::Busy)
             };
         }
-        // Keeps an unchanged submit on the same form tied to its accepted withdrawal.
-        if let Some(previous) = &self.withdraw.supply_request
-            && previous.pool == pool
-            && previous.action == action
-            && previous.amount == amount
-            && self
-                .supply_operations_for_pool(pool)
-                .any(|operation| operation.request.id == previous.id && operation.payout_outflow_id().is_some())
-        {
-            return Ok(previous.clone());
-        }
         let request = SupplyRequest {
             id: uuid::Uuid::new_v4().to_string(),
             pool,
@@ -474,6 +491,20 @@ impl App {
             uncertain: false,
         });
         Ok(request)
+    }
+
+    /// Reuses a cached acceptance so an unchanged form never resubmits a completed debit.
+    pub(super) fn begin_supply_submission(&mut self, request: &SupplyRequest) -> bool {
+        if let Some(Ok(operation)) = &self.withdraw.supply_result
+            && operation.request == *request
+            && matches!(operation.phase, SupplyPhase::Accepted { .. })
+        {
+            self.push_log("Withdrawal already accepted. Reopen the form for a new request.");
+            return false;
+        }
+        self.withdraw.in_flight = true;
+        self.withdraw.supply_request = Some(request.clone());
+        true
     }
 
     /// Applies a matching reply without replacing the original request after an unconfirmed send.
@@ -522,7 +553,7 @@ impl App {
             .any(|saved| saved.uncertain && saved.request.id == id)
     }
 
-    /// Includes pending submissions and accepted payouts even when they no longer reserve a pool.
+    /// Tracks pending submissions outside the recent history window.
     pub(super) fn tracked_supply_ids(&self) -> Vec<String> {
         let mut ids: Vec<_> = self
             .supply_requests
@@ -803,6 +834,7 @@ pub(super) fn test_app() -> App {
         lending_canister: "nja4y-2yaaa-aaaae-qddxa-cai".to_string(),
         icpswap_factory: "4mmnk-kiaaa-aaaag-qbllq-cai".to_string(),
         liquidator_principal: "aaaaa-aa".to_string(),
+        resupply_principal: "resupply".into(),
         trader_principal: "bbbbb-bb".to_string(),
         evm_address: "0x0".to_string(),
         solana_address: "So11111111111111111111111111111111111111112".to_string(),

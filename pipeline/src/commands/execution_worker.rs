@@ -3,7 +3,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::Arc,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures::{FutureExt, StreamExt, stream};
@@ -17,7 +17,10 @@ use crate::{
         liquidation_outcome::LiquidationOutcome, multi_venue::MultiVenueFinalizer,
         profit_calculator::SimpleProfitCalculator,
     },
-    liquidation::{intent_recovery::IntentRecovery, supply_service::SupplyOperations},
+    liquidation::{
+        intent_recovery::{IntentRecovery, bounded},
+        supply_service::SupplyOperations,
+    },
     persistance::sqlite::SqliteWalStore,
     stage::PipelineStage,
     stages::{
@@ -35,10 +38,7 @@ const EXECUTION_WORKER_PANIC_DELAY: Duration = Duration::from_secs(1);
 const SETTLEMENT_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const SHARE_WITHDRAW_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const SUPPLY_OPERATIONS_TIMEOUT: Duration = Duration::from_secs(90);
-const INTENT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
-/// The pause between two tries to recover interrupted liquidation calls. The first try runs at start.
-const INTENT_RECOVERY_INTERVAL: Duration = Duration::from_secs(3_600);
-const SUPPLY_INGRESS_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
+const INTENT_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const FINALIZER_STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 const EXPORT_STAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const LIQUIDATION_NOTIFY_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -132,6 +132,13 @@ async fn run_execution_worker(
         }
     }
 
+    let payout_recovery = supply_operations.clone();
+    let alerts = slack_watchdog.clone().unwrap_or_else(crate::watchdog::noop_watchdog);
+    tokio::spawn(poll_stage("payout recovery", SUPPLY_OPERATIONS_TIMEOUT, move || {
+        let service = payout_recovery.clone();
+        let alerts = alerts.clone();
+        async move { service.recover_payouts(alerts.as_ref()).await }
+    }));
     let supply_recovery = supply_operations.clone();
     tokio::spawn(async move {
         let mut cursor = 0;
@@ -144,7 +151,6 @@ async fn run_execution_worker(
     });
     // Checks ingress independently of venue settlement because replicas can discard the reply.
     tokio::spawn(poll_interrupted_supply_liquidations(intent_recovery.clone()));
-    let mut next_intent_recovery = Instant::now();
     let fees = exporter.clone();
     tokio::spawn(async move {
         loop {
@@ -158,18 +164,28 @@ async fn run_execution_worker(
             sleep(Duration::from_secs(60)).await;
         }
     });
-    loop {
-        // A recovered row is ready before the steps below run, so they take it in the same cycle.
-        if Instant::now() >= next_intent_recovery {
-            next_intent_recovery = Instant::now() + INTENT_RECOVERY_INTERVAL;
+    tokio::spawn(async move {
+        loop {
             recover_interrupted_liquidations(intent_recovery.as_ref()).await;
+            sleep(INTENT_RECOVERY_INTERVAL).await;
         }
-
+    });
+    tokio::spawn(poll_stage("manual supply", SUPPLY_OPERATIONS_TIMEOUT, move || {
+        let service = supply_operations.clone();
+        async move { service.tick().await }
+    }));
+    tokio::spawn(poll_stage(
+        "share withdrawals",
+        SHARE_WITHDRAW_STAGE_TIMEOUT,
+        move || {
+            let service = share_withdrawals.clone();
+            async move { service.tick().await }
+        },
+    ));
+    loop {
         let cycle = run_execution_cycle(
             finalizer.as_ref(),
             settlement.as_ref(),
-            share_withdrawals.as_ref(),
-            supply_operations.as_ref(),
             exporter.as_ref(),
             slack_watchdog.as_ref(),
             ui_enabled,
@@ -187,23 +203,27 @@ async fn run_execution_worker(
 
 async fn poll_interrupted_supply_liquidations(recovery: Arc<RuntimeIntentRecovery>) {
     loop {
-        match recovery.resolve_ambiguous_supply().await {
-            Ok(summary) if summary.recovered + summary.failed != 0 => info!(
+        match AssertUnwindSafe(recovery.resolve_ambiguous_supply())
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(summary)) if summary.recovered + summary.failed != 0 => info!(
                 recovered = summary.recovered,
                 failed = summary.failed,
                 open = summary.open,
                 "Interrupted supply liquidations checked"
             ),
-            Ok(_) => {}
-            Err(error) => warn!("Recovery of interrupted supply liquidations failed: {error:#}"),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => warn!("Recovery of interrupted supply liquidations failed: {error:#}"),
+            Err(_) => error!("Supply recovery panicked and will reload saved operations"),
         }
-        sleep(SUPPLY_INGRESS_RECOVERY_INTERVAL).await;
+        sleep(INTENT_RECOVERY_INTERVAL).await;
     }
 }
 
 /// Looks for the results of liquidation calls whose answer the bot did not get. A failure only logs.
 async fn recover_interrupted_liquidations(recovery: &RuntimeIntentRecovery) {
-    match timeout(INTENT_RECOVERY_TIMEOUT, recovery.resolve_ambiguous()).await {
+    match AssertUnwindSafe(recovery.resolve_ambiguous()).catch_unwind().await {
         Ok(Ok(summary)) if summary.recovered + summary.failed + summary.open != 0 => info!(
             recovered = summary.recovered,
             failed = summary.failed,
@@ -212,15 +232,37 @@ async fn recover_interrupted_liquidations(recovery: &RuntimeIntentRecovery) {
         ),
         Ok(Ok(_)) => {}
         Ok(Err(error)) => warn!("Recovery of interrupted liquidation calls failed: {error}"),
-        Err(_) => warn!("Recovery of interrupted liquidation calls timed out"),
+        Err(_) => error!("Wallet recovery panicked and will reload saved operations"),
+    }
+}
+
+/// Runs one worker at a time and resumes from the journal after errors or timeouts.
+async fn poll_stage<F, E>(name: &'static str, budget: Duration, tick: impl Fn() -> F)
+where
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    loop {
+        worker_step(name, budget, async { tick().await }).await;
+        sleep(EXECUTION_WORKER_POLL_INTERVAL).await;
+    }
+}
+
+async fn worker_step<E: std::fmt::Display>(
+    name: &'static str,
+    budget: Duration,
+    work: impl Future<Output = Result<(), E>>,
+) {
+    match bounded(budget, work).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(name, %error, "Worker step failed"),
+        Err(error) => error!(name, "Worker {error} and will reload saved operations"),
     }
 }
 
 async fn run_execution_cycle(
     finalizer: &RuntimeFinalizer,
     settlement: &RuntimeSettlementWatcher,
-    share_withdrawals: &RuntimeShareWithdrawWatcher,
-    supply_operations: &SupplyOperations,
     exporter: &ExportStage,
     slack_watchdog: Option<&Arc<dyn Watchdog>>,
     ui_enabled: bool,
@@ -231,22 +273,6 @@ async fn run_execution_cycle(
         Err(_) => error!(
             timeout_ms = SETTLEMENT_STAGE_TIMEOUT.as_millis() as u64,
             "Execution worker settlement sweep timed out"
-        ),
-    }
-
-    match timeout(SUPPLY_OPERATIONS_TIMEOUT, supply_operations.tick()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!("Execution worker manual supply step failed: {error}"),
-        Err(_) => error!("Execution worker manual supply step timed out; saved operations remain pending"),
-    }
-
-    // This step runs before the finalizer. Thus a row whose tokens arrived can swap in the same cycle.
-    match timeout(SHARE_WITHDRAW_STAGE_TIMEOUT, share_withdrawals.tick()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!("Execution worker share withdraw step failed: {error}"),
-        Err(_) => error!(
-            timeout_ms = SHARE_WITHDRAW_STAGE_TIMEOUT.as_millis() as u64,
-            "Execution worker share withdraw step timed out"
         ),
     }
 
@@ -351,8 +377,9 @@ fn log_execution_results(results: &[LiquidationOutcome]) {
             swap_status = %swap_status,
             status = %status,
             expected_profit = result.expected_profit,
-            realized_profit = result.realized_profit,
-            profit_delta = result.realized_profit - result.expected_profit,
+            realized_profit = result.profit.realized(),
+            estimated_profit = result.profit.estimated(),
+            profit_delta = result.profit_delta(),
             round_trip_secs = result.round_trip_secs.unwrap_or(-1),
             "Liquidation outcome"
         );
@@ -390,7 +417,7 @@ fn liquidation_finalized_event(outcome: &LiquidationOutcome) -> WatchdogEvent<'s
         swap_output: outcome.formatted_swap_output(),
         swapper: outcome.formatted_swapper(),
         expected_profit: outcome.formatted_expected_profit(),
-        realized_profit: outcome.formatted_realized_profit(),
+        profit: outcome.formatted_profit(),
         profit_delta: outcome.formatted_profit_delta(),
         round_trip_secs: outcome.formatted_round_trip_secs(),
         note: outcome.note(),
@@ -401,7 +428,7 @@ fn print_execution_results(results: Vec<LiquidationOutcome>) {
     let mut table = Table::new();
     table.set_format(*format::consts::FORMAT_NO_LINESEP_WITH_TITLE);
     table.set_titles(Row::new(vec![
-        Cell::new("Realized (Δ)"),
+        Cell::new("Profit (Δ)"),
         Cell::new("Expected"),
         Cell::new("Debt Repaid"),
         Cell::new("Collateral"),
@@ -420,11 +447,11 @@ fn print_execution_results(results: Vec<LiquidationOutcome>) {
             None => ("-".to_string(), "-".to_string()),
         };
 
-        let delta = result.realized_profit - result.expected_profit;
+        let delta = result.profit_delta();
         let delta_cell = {
             let text = format!(
                 "{} ({})",
-                result.formatted_realized_profit(),
+                result.formatted_profit(),
                 result.formatted_profit_delta()
             );
             match delta.cmp(&0) {
@@ -564,7 +591,7 @@ mod tests {
             finalizer_result: result,
             status,
             expected_profit: 0,
-            realized_profit: 0,
+            profit: crate::finalizers::liquidation_outcome::Profit::Realized(0),
             round_trip_secs: Some(60),
         }
     }
@@ -583,6 +610,37 @@ mod tests {
             WatchdogEvent::LiquidationFinalized { status, note, .. } => (status, note),
             other => panic!("unexpected event {other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_stage_retries_while_another_stage_keeps_running() {
+        let interval = super::EXECUTION_WORKER_POLL_INTERVAL;
+        let budget = interval * 3;
+        let (attempt, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+        let slow = tokio::spawn(super::poll_stage("slow", budget, move || {
+            attempt.send(()).unwrap();
+            std::future::pending::<Result<(), String>>()
+        }));
+        let healthy = tokio::spawn(super::poll_stage("healthy", budget, move || {
+            tick.send(()).unwrap();
+            std::future::ready(Ok::<_, String>(()))
+        }));
+
+        attempts.recv().await.unwrap();
+        tokio::time::timeout(budget, async {
+            ticks.recv().await.unwrap();
+            ticks.recv().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(attempts.try_recv().is_err());
+        tokio::time::timeout(budget + interval, attempts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        slow.abort();
+        healthy.abort();
     }
 
     #[test]

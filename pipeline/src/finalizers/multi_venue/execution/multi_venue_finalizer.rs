@@ -1,10 +1,15 @@
 use std::sync::Arc;
 
 use crate::{
-    finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult, RECOVERY_SWAPPER, UnswappedCollateral},
+    finalizers::finalizer::{
+        Finalizer, FinalizerError, FinalizerResult, RECOVERY_SWAPPER, RouteCommit, UnswappedCollateral,
+    },
     finalizers::multi_venue::{
         IcpswapFirstPlanInput, IcpswapFirstPlanner, IcpswapFirstPlannerConfig, IcpswapFirstPlannerError,
         MultiVenueAdapter, VenueLegProgress,
+    },
+    liquidation::{
+        collateral_payout_utils::recovery_ledger, ledger_party_utils::is_default_account, supply_service::ledger_block,
     },
     persistance::{
         FINALIZER_META_V2_VERSION, FinalizerDecisionSnapshot, FinalizerMetaPayload, FinalizerMetaV2, LiqMetaWrapper,
@@ -18,14 +23,18 @@ use crate::{
     watchdog::{Watchdog, WatchdogEvent, noop_watchdog},
 };
 use async_trait::async_trait;
-use candid::Nat;
+use candid::{Nat, Principal};
 use ic_ledger_types::{AccountIdentifier, Subaccount};
 use icrc_ledger_types::icrc1::account::Account;
+use liquidium_pipeline_connectors::backend::ledger_history_backend::LedgerHistoryBackend;
 use liquidium_pipeline_core::{
     account::model::ChainAccount,
     tokens::{chain_token::ChainToken, chain_token_amount::ChainTokenAmount},
     transfer::actions::{TransferActions, TransferFailure},
-    types::side_cost::SideCost,
+    types::{
+        protocol_types::{LiquidationResult, TransferStatus},
+        side_cost::SideCost,
+    },
 };
 use tracing::{debug, info, warn};
 
@@ -89,6 +98,7 @@ pub struct MultiVenueFinalizer {
     venues: Arc<VenueRegistry>,
     watchdog: Arc<dyn Watchdog>,
     recovery: Option<RecoverySweepRuntime>,
+    payout_history: Option<Arc<dyn LedgerHistoryBackend>>,
 }
 
 impl MultiVenueFinalizer {
@@ -104,6 +114,7 @@ impl MultiVenueFinalizer {
             venues,
             watchdog: noop_watchdog(),
             recovery: None,
+            payout_history: None,
         })
     }
 
@@ -116,6 +127,11 @@ impl MultiVenueFinalizer {
     /// the prices recorded when the liquidation was detected.
     pub fn with_price_oracle(mut self, price_oracle: Arc<dyn PriceOracle>) -> Self {
         self.planner = self.planner.with_price_oracle(price_oracle);
+        self
+    }
+
+    pub fn with_payout_history(mut self, history: Arc<dyn LedgerHistoryBackend>) -> Self {
+        self.payout_history = Some(history);
         self
     }
 
@@ -152,6 +168,7 @@ impl MultiVenueFinalizer {
         &self,
         wal: &dyn WalStore,
         receipt: &ExecutionReceipt,
+        routes: &dyn RouteCommit,
     ) -> Result<LoadedFinalization, FinalizerError> {
         let liquidation_id = liq_id_from_receipt(receipt)?;
         let mut row = wal_load(wal, &liquidation_id)
@@ -184,7 +201,16 @@ impl MultiVenueFinalizer {
             || wrapper
                 .finalizer_decision
                 .as_ref()
-                .is_some_and(|decision| matches!(decision.chosen.as_str(), "dex" | "cex" | "multi_venue"))
+                .is_some_and(|decision| matches!(decision.chosen.as_str(), "dex" | "cex"))
+        {
+            return Err(FinalizerError::Permanent(format!(
+                "legacy execution state is not supported for liquidation {liquidation_id}"
+            )));
+        }
+        if wrapper
+            .finalizer_decision
+            .as_ref()
+            .is_some_and(|decision| decision.chosen == "multi_venue")
         {
             return Err(format!(
                 "refusing to upgrade committed legacy execution for liquidation {liquidation_id} to meta_v2"
@@ -192,18 +218,110 @@ impl MultiVenueFinalizer {
             .into());
         }
 
-        // Planning starts here. Build the planner input from the confirmed
-        // liquidation result, including the collateral amount actually received.
-        //
-        // Every rejection here is structural — a missing swap request, a
-        // mismatched pay asset, an unsuccessful execution — and no retry can
-        // change it, so the row fails once instead of spending its whole budget.
+        let payload = if let Some(result) = &receipt.liquidation_result
+            && let Some(ledger) = recovery_ledger(&receipt.request, result)
+        {
+            let collateral = self.verified_trader_credit(receipt, result, ledger).await?;
+            FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(
+                &liquidation_id,
+                &collateral,
+                "Lending paid tokens instead of shares",
+            )?)
+        } else {
+            self.plan_swap(receipt, &liquidation_id, &wrapper, &row).await?
+        };
+        row.error_count = 0;
+
+        // Saves the exact swap or recovery transfer before any money moves.
+        wrapper.finalizer_decision = Some(match &payload {
+            FinalizerMetaPayload::MultiVenueSwap(state) => decision_snapshot(state),
+            FinalizerMetaPayload::RecoverySweep(state) => recovery_decision_snapshot(state),
+        });
+        Self::prepare_state(&mut wrapper, payload.clone()).map_err(|error| match error {
+            FinalizerError::Permanent(reason) => FinalizerError::InvalidRoute(reason),
+            other => other,
+        })?;
+        routes
+            .commit(&mut row, &wrapper)
+            .await
+            .map_err(|error| match (&payload, error) {
+                (
+                    FinalizerMetaPayload::RecoverySweep(_),
+                    FinalizerError::Retryable(reason) | FinalizerError::RoutePersistence(reason),
+                ) => FinalizerError::RecoveryPreparation(reason),
+                (_, error) => error,
+            })?;
+
+        Ok(LoadedFinalization {
+            row,
+            wrapper,
+            payload,
+            freshly_planned: true,
+        })
+    }
+
+    /// Verifies the exact pool payment before moving unexpected tokens to Recovery.
+    async fn verified_trader_credit(
+        &self,
+        receipt: &ExecutionReceipt,
+        result: &LiquidationResult,
+        ledger: Principal,
+    ) -> Result<ChainTokenAmount, FinalizerError> {
+        use FinalizerError::RecoveryPreparation;
+
+        let trader = receipt.request.liquidation.receiver_address;
+        if !self
+            .recovery
+            .as_ref()
+            .is_some_and(|runtime| runtime.recovery_account.owner == trader)
+        {
+            return Err(RecoveryPreparation(
+                "token receiver is not the configured Trader".into(),
+            ));
+        }
+        let block = result
+            .collateral_tx
+            .tx_id
+            .as_deref()
+            .filter(|_| matches!(result.collateral_tx.status, TransferStatus::Success))
+            .and_then(|id| ledger_block(id).ok())
+            .ok_or_else(|| RecoveryPreparation("missing confirmed Trader payout block".into()))?;
+        let history = self
+            .payout_history
+            .as_ref()
+            .ok_or_else(|| RecoveryPreparation("missing Trader ledger history".into()))?;
+        let entries = history
+            .replicated_page(ledger, trader.into(), block.checked_add(1), 1)
+            .await
+            .map_err(RecoveryPreparation)?;
+        let amount = &result.amounts.collateral_received;
+        let pool = receipt.request.liquidation.collateral_pool_id;
+        let transfer = entries.first().and_then(|entry| entry.transfer.as_ref());
+        if !transfer.is_some_and(|(tx, _)| {
+            tx.index == block
+                && is_default_account(&tx.from, pool)
+                && is_default_account(&tx.to, trader)
+                && tx.amount == *amount
+        }) {
+            return Err(RecoveryPreparation(format!(
+                "cannot verify Trader payout at block {block}"
+            )));
+        }
+        Ok(ChainTokenAmount::from_raw(
+            receipt.request.collateral_asset.clone(),
+            amount.clone(),
+        ))
+    }
+
+    async fn plan_swap(
+        &self,
+        receipt: &ExecutionReceipt,
+        liquidation_id: &str,
+        wrapper: &LiqMetaWrapper,
+        row: &crate::persistance::LiqResultRecord,
+    ) -> Result<FinalizerMetaPayload, FinalizerError> {
         let input = IcpswapFirstPlanInput::from_receipt(receipt)
             .map_err(|error| FinalizerError::Permanent(error.to_string()))?;
-
-        // A committed plan ends the route search, so its strikes stop counting.
-        // The row is written only when a plan commits below.
-        row.error_count = 0;
 
         // Commits recovery instead of quoting again once the retry period ends.
         let payload = if wrapper.route_search_expired(now_ts()) {
@@ -211,13 +329,13 @@ impl MultiVenueFinalizer {
                 "Route search timed out after two hours. Last error: {}",
                 row.last_error.as_deref().unwrap_or("no acceptable swap")
             );
-            FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(&liquidation_id, &input.total_pay, &reason)?)
+            FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(liquidation_id, &input.total_pay, &reason)?)
         } else {
             match self.planner.plan(&input, now_ts()).await {
                 Ok(state) => FinalizerMetaPayload::MultiVenueSwap(state),
                 Err(unroutable @ IcpswapFirstPlannerError::BelowVenueMinimum(_)) => {
                     FinalizerMetaPayload::RecoverySweep(self.recovery_sweep(
-                        &liquidation_id,
+                        liquidation_id,
                         &input.total_pay,
                         &unroutable.to_string(),
                     )?)
@@ -233,26 +351,7 @@ impl MultiVenueFinalizer {
             }
         };
 
-        // Saves the exact swap or recovery transfer before any money moves.
-        wrapper.finalizer_decision = Some(match &payload {
-            FinalizerMetaPayload::MultiVenueSwap(state) => decision_snapshot(state),
-            FinalizerMetaPayload::RecoverySweep(state) => recovery_decision_snapshot(state),
-        });
-        self.persist_state(wal, &mut row, &mut wrapper, payload.clone())
-            .await
-            .map_err(|error| match (&payload, error) {
-                (FinalizerMetaPayload::RecoverySweep(_), FinalizerError::Retryable(reason)) => {
-                    FinalizerError::RecoveryPreparation(reason)
-                }
-                (_, error) => error,
-            })?;
-
-        Ok(LoadedFinalization {
-            row,
-            wrapper,
-            payload,
-            freshly_planned: true,
-        })
+        Ok(payload)
     }
 
     /// Returns the transfer that moves collateral to the recovery account, when no swap may take it.
@@ -297,11 +396,20 @@ impl MultiVenueFinalizer {
         wrapper: &mut LiqMetaWrapper,
         state: impl Into<FinalizerMetaPayload>,
     ) -> Result<(), FinalizerError> {
+        Self::prepare_state(wrapper, state)?;
+        Ok(self.persist_wrapper(wal, row, wrapper).await?)
+    }
+
+    fn prepare_state(
+        wrapper: &mut LiqMetaWrapper,
+        state: impl Into<FinalizerMetaPayload>,
+    ) -> Result<(), FinalizerError> {
         set_meta_v2(wrapper, state)?;
+        wrapper.shortfall_since = None;
         wrapper.no_route_since = None;
         wrapper.recovery_preparation_failures = 0;
         wrapper.last_retry_reason = None;
-        Ok(self.persist_wrapper(wal, row, wrapper).await?)
+        Ok(())
     }
 
     /// The adapter registered for a venue id.
@@ -347,7 +455,9 @@ impl MultiVenueFinalizer {
                     &mut row,
                     &mut wrapper,
                     &mut state,
-                    "recovery transfer was loaded from the WAL instead of being submitted by the invocation that planned it; verify the trader and recovery ledger balances before requeueing".to_string(),
+                    TransferFailure::Ambiguous(
+                        "recovery transfer was loaded from the journal after an interruption".into(),
+                    ),
                 )
                 .await;
         }
@@ -366,36 +476,37 @@ impl MultiVenueFinalizer {
                 self.persist_state(wal, &mut row, &mut wrapper, state.clone()).await?;
                 Ok(recovery_result(&state))
             }
-            // A refusal and a lost answer both stop the sweep, but they cost an
-            // operator very different amounts of work, so say which happened.
-            // Never automatically repeat a transfer that may already have been
-            // applied.
             Err(failure) => {
-                let reason = match &failure {
-                    TransferFailure::Rejected(error) => format!(
-                        "the ledger refused the recovery transfer and moved nothing, so the trader balance is intact: {error}"
-                    ),
-                    TransferFailure::Ambiguous(error) => format!(
-                        "the recovery transfer got no decided answer and may already have been applied: {error}; compare the trader and recovery ledger balances before requeueing"
-                    ),
-                };
-                self.park_recovery_sweep(wal, &mut row, &mut wrapper, &mut state, reason)
+                self.park_recovery_sweep(wal, &mut row, &mut wrapper, &mut state, failure)
                     .await
             }
         }
     }
 
-    /// Records why a sweep cannot proceed automatically and escalates it. The
-    /// transfer is never retried from this state without an operator.
+    /// Parks both outcomes for review and keeps the debit only when the transfer might have landed.
     async fn park_recovery_sweep(
         &self,
         wal: &dyn WalStore,
         row: &mut crate::persistance::LiqResultRecord,
         wrapper: &mut LiqMetaWrapper,
         state: &mut RecoverySweepState,
-        reason: String,
+        failure: TransferFailure,
     ) -> Result<FinalizerResult, FinalizerError> {
-        state.status = RecoverySweepStatus::OperatorRequired;
+        let (status, reason) = match failure {
+            TransferFailure::Rejected(error) => (
+                RecoverySweepStatus::Rejected,
+                format!(
+                    "The ledger refused the recovery transfer and moved nothing. Trader funds remain available. {error}"
+                ),
+            ),
+            TransferFailure::Ambiguous(error) => (
+                RecoverySweepStatus::OperatorRequired,
+                format!(
+                    "The recovery transfer may already have been applied. Check the Trader and Recovery ledgers. {error}"
+                ),
+            ),
+        };
+        state.status = status;
         state.last_error = Some(reason);
         self.persist_state(wal, row, wrapper, state.clone()).await?;
         self.notify_recovery_operator_required(state).await;
@@ -419,7 +530,11 @@ impl MultiVenueFinalizer {
 
     /// Advances each runnable leg once in committed vector order and journals
     /// every transition before another venue is touched.
-    async fn advance_legs(&self, context: &mut MultiVenueFinalizationContext<'_>) -> Result<(), FinalizerError> {
+    async fn advance_legs(
+        &self,
+        context: &mut MultiVenueFinalizationContext<'_>,
+        routes: &dyn RouteCommit,
+    ) -> Result<(), FinalizerError> {
         let wal = context.wal;
         let row = &mut context.row;
         let wrapper = &mut context.wrapper;
@@ -438,7 +553,7 @@ impl MultiVenueFinalizer {
                     current.venue_id
                 ))
             })?;
-            let checkpoint = ParentLegCheckpoint::new(wal, index, row, wrapper, state);
+            let checkpoint = ParentLegCheckpoint::new(wal, routes, index, row, wrapper, state);
             let execution_result = adapter.advance(&current, &checkpoint).await;
             // Venue-local checkpoints may have committed several transitions
             // before the adapter returns, including when its final call fails.
@@ -589,21 +704,29 @@ impl MultiVenueFinalizer {
 }
 
 impl MultiVenueFinalizer {
-    async fn finalize_multi_venue(
+}
+
+#[async_trait]
+impl Finalizer for MultiVenueFinalizer {
+    async fn finalize_with(
         &self,
         wal: &dyn WalStore,
         receipt: ExecutionReceipt,
+        routes: &dyn RouteCommit,
     ) -> Result<FinalizerResult, FinalizerError> {
+        if receipt.request.swap_args.is_none() {
+            return Err(FinalizerError::Permanent("receipt has no swap request".to_string()));
+        }
         let LoadedFinalization {
             row,
             wrapper,
             payload,
             freshly_planned,
-        } = self.load_or_commit_plan(wal, &receipt).await?;
+        } = self.load_or_commit_plan(wal, &receipt, routes).await?;
         match payload {
             FinalizerMetaPayload::MultiVenueSwap(state) => {
                 let mut context = MultiVenueFinalizationContext::new(wal, row, wrapper, state);
-                if let Err(error) = self.advance_legs(&mut context).await {
+                if let Err(error) = self.advance_legs(&mut context, routes).await {
                     return Err(tag_custody_error(&context.state, error));
                 }
                 self.result_for_state(&context.state)
@@ -636,7 +759,10 @@ fn recovery_result(state: &RecoverySweepState) -> FinalizerResult {
     FinalizerResult {
         swap_result: None,
         finalized: state.status == RecoverySweepStatus::Completed,
-        operator_required: state.status == RecoverySweepStatus::OperatorRequired,
+        operator_required: matches!(
+            state.status,
+            RecoverySweepStatus::OperatorRequired | RecoverySweepStatus::Rejected
+        ),
         swapper: Some(RECOVERY_SWAPPER.to_string()),
         reason: Some(match (state.status, state.txid.as_ref()) {
             (RecoverySweepStatus::Completed, Some(txid)) => {
@@ -649,7 +775,7 @@ fn recovery_result(state: &RecoverySweepState) -> FinalizerResult {
                     state.reason
                 )
             }
-            (RecoverySweepStatus::OperatorRequired, _) => state
+            (RecoverySweepStatus::OperatorRequired | RecoverySweepStatus::Rejected, _) => state
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "recovery sweep requires operator reconciliation".to_string()),
@@ -797,57 +923,6 @@ fn unresumable_meta(error: impl std::fmt::Display) -> FinalizerError {
     FinalizerError::Unresumable(format!(
         "committed finalizer state cannot be read by this build: {error}"
     ))
-}
-
-#[async_trait]
-impl Finalizer for MultiVenueFinalizer {
-    async fn finalize(
-        &self,
-        wal: &dyn WalStore,
-        receipt: ExecutionReceipt,
-    ) -> Result<FinalizerResult, FinalizerError> {
-        self.finalize_inner(wal, receipt).await
-    }
-}
-
-impl MultiVenueFinalizer {
-    async fn finalize_inner(
-        &self,
-        wal: &dyn WalStore,
-        receipt: ExecutionReceipt,
-    ) -> Result<FinalizerResult, FinalizerError> {
-        if receipt.request.swap_args.is_none() {
-            return Err(FinalizerError::Permanent("receipt has no swap request".to_string()));
-        }
-
-        let liquidation_id = liq_id_from_receipt(&receipt)?;
-        let row = wal_load(wal, &liquidation_id)
-            .await?
-            .ok_or_else(|| format!("missing WAL row for liquidation {liquidation_id}"))?;
-        let wrapper = decode_receipt_wrapper(&row)
-            .map_err(unresumable_meta)?
-            .ok_or_else(|| format!("missing receipt wrapper for liquidation {liquidation_id}"))?;
-
-        // Routing precedence is deliberately based only on durable state. A
-        // row is never upgraded or sent through a different venue after any
-        // execution path has been committed.
-        if wrapper.meta_v2.is_some() {
-            return self.finalize_multi_venue(wal, receipt).await;
-        }
-        if wrapper.venue_execution.is_some()
-            || !wrapper.meta.is_empty()
-            || wrapper
-                .finalizer_decision
-                .as_ref()
-                .is_some_and(|decision| matches!(decision.chosen.as_str(), "dex" | "cex"))
-        {
-            return Err(FinalizerError::Permanent(format!(
-                "legacy execution state is not supported for liquidation {liquidation_id}"
-            )));
-        }
-
-        self.finalize_multi_venue(wal, receipt).await
-    }
 }
 
 /// Marks a retryable failure raised while a leg has already begun executing.

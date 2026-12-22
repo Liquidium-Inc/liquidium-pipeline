@@ -6,8 +6,9 @@ use candid::Principal;
 use futures::FutureExt;
 use tracing::{debug, error, info, warn};
 
-use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult};
-use crate::finalizers::liquidation_outcome::LiquidationOutcome;
+use super::swap_selection::{Admission, Selection, SwapBatch};
+use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult, RouteCommit};
+use crate::finalizers::liquidation_outcome::{LiquidationOutcome, Profit};
 use crate::finalizers::profit_calculator::ProfitCalculator;
 use crate::liquidation::collateral_payout_utils::collateral_landed;
 use crate::liquidation::funding_policy::SelectedFunding;
@@ -85,8 +86,24 @@ fn retry_delay_secs(base: u64, max: u64, error_count: i32) -> u64 {
     base.saturating_mul(multiplier).min(capped_max)
 }
 
+enum Preparation {
+    Swap,
+    Recovery,
+}
+
 /// A liquidation the stage finished, with the receipt its outcome reports.
 type Finished = (FinalizerResult, ExecutionReceipt);
+
+/// Keeps the claim when a failed journal read or write leaves the sweep outcome uncertain.
+fn may_have_recovery_sweep(row: &LiqResultRecord) -> bool {
+    match decode_receipt_wrapper(row) {
+        Ok(Some(meta)) => matches!(
+            meta.meta_v2.map(|saved| saved.payload),
+            Some(crate::persistance::FinalizerMetaPayload::RecoverySweep(_))
+        ),
+        _ => true,
+    }
+}
 
 /// An outcome is published only after its terminal status is durable. A failed
 /// write leaves the row to run again, so it is reported once (audit L18).
@@ -133,6 +150,47 @@ where
     /// Parks each settled row with its collateral kept, instead of selling it.
     /// Only a simulator build with no venue sets it.
     pub retain_collateral: bool,
+    selection: Option<Selection>,
+}
+
+#[async_trait]
+impl<F: Finalizer, D: WalStore, P: ProfitCalculator, A: PipelineAgent> RouteCommit for FinalizeStage<F, D, P, A> {
+    async fn check_hop(&self, id: &str, ledger: Principal, amount: &candid::Nat) -> Result<(), String> {
+        let selection = self.selection.as_ref().ok_or("Trader accounting unavailable")?;
+        let funds = selection
+            .funds(self.agent.as_ref(), ledger)
+            .await
+            .map_err(|e| e.to_string())?;
+        if funds.covers_hop(id, amount) {
+            Ok(())
+        } else {
+            Err(format!("Trader cannot cover the intermediate debit on {ledger}"))
+        }
+    }
+
+    async fn commit(&self, row: &mut LiqResultRecord, plan: &LiqMetaWrapper) -> Result<(), FinalizerError> {
+        let Some(selection) = &self.selection else {
+            #[cfg(test)]
+            return (self.wal.as_ref() as &dyn WalStore).commit(row, plan).await;
+            #[cfg(not(test))]
+            return Err(FinalizerError::TraderUnavailable(
+                "Trader accounting unavailable".into(),
+            ));
+        };
+        match selection.commit(self.agent.as_ref(), row, plan).await? {
+            Admission::Affordable => Ok(()),
+            Admission::Waiting => Err(FinalizerError::TraderUnavailable(
+                "Trader balance changed while quoting".into(),
+            )),
+            Admission::Parked(details) => {
+                if let Some(result) = &plan.receipt.liquidation_result {
+                    self.alert_operator(&plan.receipt, result.id, "Trader shortfall", details.clone())
+                        .await;
+                }
+                Err(FinalizerError::TraderUnavailable(details))
+            }
+        }
+    }
 }
 
 impl<F, D, P, A> FinalizeStage<F, D, P, A>
@@ -161,7 +219,16 @@ where
             cex_retry_max_secs,
             watchdog: noop_watchdog(),
             retain_collateral: false,
+            selection: None,
         }
+    }
+
+    pub(crate) fn with_trader(mut self, trader: Principal) -> Self
+    where
+        D: crate::accounting::trader::TraderJournal + 'static,
+    {
+        self.selection = Some(Selection::new(self.wal.clone(), trader));
+        self
     }
 
     pub fn with_watchdog(mut self, watchdog: Arc<dyn Watchdog>) -> Self {
@@ -258,7 +325,7 @@ where
         liq_id: &str,
         receipt: &ExecutionReceipt,
         expected_profit: i128,
-        realized_profit: i128,
+        profit: Profit,
     ) -> Result<(), String> {
         let row = self.wal.get_result(liq_id).await.map_err(|e| e.to_string())?;
         let Some(mut row) = row else {
@@ -268,7 +335,8 @@ where
         let mut wrapper = decode_receipt_wrapper(&row)?.unwrap_or(LiqMetaWrapper::new(receipt.clone()));
         wrapper.profit_snapshot = Some(WalProfitSnapshot {
             expected_profit_raw: expected_profit.to_string(),
-            realized_profit_raw: Some(realized_profit.to_string()),
+            realized_profit_raw: profit.realized().map(|value| value.to_string()),
+            estimated_profit_raw: profit.estimated().map(|value| value.to_string()),
             debt_symbol: receipt.request.debt_asset.symbol().to_string(),
             debt_decimals: receipt.request.debt_asset.decimals(),
             updated_at: now_ts(),
@@ -281,13 +349,13 @@ where
 
     /// Rows with a readable receipt and liquidation result. Any other row is
     /// quarantined, so it cannot block the rest.
-    async fn decode_rows(&self, rows: Vec<LiqResultRecord>) -> Vec<(LiqResultRecord, ExecutionReceipt)> {
+    async fn decode_rows(&self, rows: Vec<LiqResultRecord>) -> Vec<(LiqResultRecord, LiqMetaWrapper)> {
         let mut decoded = Vec::with_capacity(rows.len());
         for row in rows {
             let meta = decode_receipt_wrapper(&row)
                 .and_then(|meta| meta.ok_or_else(|| format!("receipt not found in WAL meta_json for {}", row.id)));
             match meta {
-                Ok(meta) if meta.receipt.liquidation_result.is_some() => decoded.push((row, meta.receipt)),
+                Ok(meta) if meta.receipt.liquidation_result.is_some() => decoded.push((row, meta)),
                 Ok(_) => {
                     let error = format!("missing liquidation_result for WAL id {}", row.id);
                     self.quarantine_row(&row.id, error).await;
@@ -304,6 +372,8 @@ where
         &self,
         row: &LiqResultRecord,
         mut receipt: ExecutionReceipt,
+        requires_swap: bool,
+        batch: &mut SwapBatch,
     ) -> Result<Option<Finished>, String> {
         let liq = receipt
             .liquidation_result
@@ -311,8 +381,7 @@ where
             .ok_or_else(|| "missing liquidation_result in receipt".to_string())?;
         let liq_id = liq.id;
         // A share payout, or a share request that seized nothing, has no collateral transfer to wait for.
-        let share_receiver = receipt.request.liquidation.collateral_share_receiver;
-        let refreshed = !collateral_landed(share_receiver, liq);
+        let refreshed = !collateral_landed(&receipt.request, liq);
         if refreshed {
             self.refresh_liquidation(&row.id, liq_id, &mut receipt).await;
         }
@@ -321,7 +390,7 @@ where
             .liquidation_result
             .as_ref()
             .ok_or_else(|| "missing liquidation_result in receipt".to_string())?;
-        if !collateral_landed(share_receiver, liq) {
+        if !collateral_landed(&receipt.request, liq) {
             info!(
                 "[finalize] ⏳ collateral_tx status={:?} liq_id={}",
                 liq.collateral_tx.status, liq_id
@@ -353,17 +422,17 @@ where
             receipt.request.collateral_asset.symbol(),
             liq.amounts.debt_repaid,
             liq.amounts.collateral_received,
-            receipt.request.swap_args.is_some(),
+            requires_swap,
             receipt.request.collateral_asset.symbol(),
             receipt.request.debt_asset.symbol()
         );
 
         // A liquidation that seized nothing finishes here, also when the strategy planned a swap for it.
-        if receipt.request.swap_args.is_none() || liq.amounts.paid_nothing() {
+        if !requires_swap || liq.amounts.paid_nothing() {
             self.refresh_pending_change(&row.id, liq_id, &mut receipt, refreshed)
                 .await;
             let result = FinalizerResult::finished_without_swap(Some("none".to_string()), None);
-            let write = self.finish_success(&row.id, &receipt, &result).await;
+            let write = wal_mark_succeeded(&*self.wal, &row.id).await;
             return Ok(published(write, liq_id, result, receipt));
         }
         let wrapper = decode_receipt_wrapper(row)?;
@@ -385,12 +454,34 @@ where
         if self.retry_not_due(row, liq_id, wrapper.as_ref()) {
             return Ok(None);
         }
+        if let Some(meta) = wrapper.as_ref().filter(|meta| Selection::needs_budget(meta))
+            && let Some(selection) = &self.selection
+        {
+            match selection
+                .preflight(self.agent.as_ref(), row, &receipt, meta, batch)
+                .await
+            {
+                Ok(Admission::Affordable) => {}
+                Ok(Admission::Waiting) => return Ok(None),
+                Ok(Admission::Parked(details)) => {
+                    warn!(%liq_id, "{details}");
+                    self.alert_operator(&receipt, liq_id, "Trader shortfall", details).await;
+                    return Ok(None);
+                }
+                Err(FinalizerError::TraderUnavailable(reason)) => return Err(reason),
+                Err(error) => return Ok(self.handle_error(row, liq_id, error, receipt).await),
+            }
+        } else {
+            wal_mark_inflight(&*self.wal, &row.id).await?;
+        }
         self.refresh_pending_change(&row.id, liq_id, &mut receipt, refreshed)
             .await;
-
-        wal_mark_inflight(&*self.wal, &row.id).await?;
         Ok(match self.run_finalizer(liq_id, &receipt).await {
             Ok(result) => self.handle_result(row, liq_id, result, receipt).await,
+            Err(FinalizerError::TraderUnavailable(reason)) => {
+                warn!(%liq_id, %reason, "Deferring uncommitted swap");
+                None
+            }
             Err(error) => self.handle_error(row, liq_id, error, receipt).await,
         })
     }
@@ -468,7 +559,7 @@ where
         // unwind escapes `process()` entirely, taking export, heartbeat and
         // every remaining row with it -- and `tokio::time::timeout` does not
         // catch panics, so a deterministic one would repeat every cycle.
-        AssertUnwindSafe(self.finalizer.finalize(&*self.wal, receipt.clone()))
+        AssertUnwindSafe(self.finalizer.finalize_with(&*self.wal, receipt.clone(), self))
             .catch_unwind()
             .await
             .unwrap_or_else(|panic| {
@@ -502,30 +593,13 @@ where
             return None;
         }
         if result.finalized {
-            let write = self.finish_success(&row.id, &receipt, &result).await;
+            let write = wal_mark_succeeded(&*self.wal, &row.id).await;
             return published(write, liq_id, result, receipt);
         }
         if let Err(error) = wal_mark_enqueued(&*self.wal, &row.id).await {
             warn!("Failed to re-enqueue unfinished WAL row {}: {}", row.id, error);
         }
         None
-    }
-
-    /// Commits confirmed debt-token proceeds with the liquidation's successful status.
-    async fn finish_success(
-        &self,
-        liq_id: &str,
-        receipt: &ExecutionReceipt,
-        result: &FinalizerResult,
-    ) -> Result<(), String> {
-        if let Some(proceeds) = super::super::liquidation::resupply_proceeds::confirmed_debt_proceeds(receipt, result) {
-            return self
-                .wal
-                .finish_with_resupply(liq_id, proceeds)
-                .await
-                .map_err(|error| error.to_string());
-        }
-        wal_mark_succeeded(&*self.wal, liq_id).await
     }
 
     /// The error variant decides the row's fate; the attempt count decides
@@ -537,16 +611,23 @@ where
         error: FinalizerError,
         receipt: ExecutionReceipt,
     ) -> Option<Finished> {
-        let mut strikes = row.error_count;
-        // A plan committed in this call drops the route-search strikes, so a
-        // row that would end or park reads its stored count again.
-        if strikes + 1 >= MAX_FINALIZER_ERRORS
-            && let Ok(Some(stored)) = self.wal.get_result(&row.id).await
-        {
-            strikes = stored.error_count;
-        }
-        let attempt = strikes + 1;
+        // Rechecks the saved plan because a new commitment resets the route-search strikes.
+        let stored = if row.error_count + 1 >= MAX_FINALIZER_ERRORS {
+            self.wal.get_result(&row.id).await.ok().flatten()
+        } else {
+            None
+        };
+        let attempt = stored.as_ref().unwrap_or(row).error_count + 1;
         let exhausted = attempt >= MAX_FINALIZER_ERRORS;
+        let error = match error {
+            FinalizerError::Retryable(reason)
+                if exhausted
+                    && (stored.as_ref().is_none_or(may_have_recovery_sweep) || may_have_recovery_sweep(row)) =>
+            {
+                FinalizerError::VenueCustody(reason)
+            }
+            other => other,
+        };
         let err_msg = error.message().to_string();
         warn!(
             "[finalize] finalization failed liq_id={} kind={} attempt={} err={}",
@@ -557,6 +638,13 @@ where
         );
 
         match error {
+            FinalizerError::InvalidRoute(_) => {
+                match wal_mark_operator_required_with_error(&*self.wal, &row.id, err_msg.clone()).await {
+                    Ok(()) => self.alert_operator(&receipt, liq_id, "route_admission", err_msg).await,
+                    Err(failure) => self.alert_journal_failure(&receipt, liq_id, &failure).await,
+                }
+                None
+            }
             FinalizerError::Unresumable(_) => {
                 // This build cannot read the committed row. The
                 // liquidation is not wrong, so it must not be failed:
@@ -588,9 +676,17 @@ where
                 self.retry_no_route(row, liq_id, attempt, &receipt, &err_msg).await;
                 None
             }
-            FinalizerError::RecoveryPreparation(_) => {
-                if let Err(error) = self.retry_recovery_preparation(row, liq_id, &receipt, &err_msg).await {
-                    warn!("Failed to save recovery preparation retry for {}: {error}", row.id);
+            FinalizerError::RoutePersistence(_) | FinalizerError::RecoveryPreparation(_) => {
+                let recovering_tokens = receipt.liquidation_result.as_ref().is_some_and(|result| {
+                    crate::liquidation::collateral_payout_utils::recovery_ledger(&receipt.request, result).is_some()
+                });
+                let step = if matches!(error, FinalizerError::RecoveryPreparation(_)) || recovering_tokens {
+                    Preparation::Recovery
+                } else {
+                    Preparation::Swap
+                };
+                if let Err(failure) = self.retry_preparation(row, liq_id, &receipt, &err_msg, step).await {
+                    self.alert_journal_failure(&receipt, liq_id, &failure).await;
                 }
                 None
             }
@@ -636,13 +732,22 @@ where
         self.escalate_custody_park(receipt, liq_id, reason, err_msg).await;
     }
 
-    /// Saves a recovery-preparation failure separately from route misses and parks after its budget is spent.
-    async fn retry_recovery_preparation(
+    /// Alerts immediately when the journal cannot even save the retry or parking decision.
+    async fn alert_journal_failure(&self, receipt: &ExecutionReceipt, liq_id: u128, failure: &str) {
+        let details = format!("Could not save the retry or park liquidation {liq_id}. Check the journal. {failure}");
+        warn!("{details}");
+        self.alert_operator(receipt, liq_id, "route_journal_unavailable", details)
+            .await;
+    }
+
+    /// Counts preparation failures separately from unsuccessful route searches.
+    async fn retry_preparation(
         &self,
         row: &LiqResultRecord,
         liq_id: u128,
         receipt: &ExecutionReceipt,
         error: &str,
+        step: Preparation,
     ) -> Result<(), String> {
         let mut stored = self
             .wal
@@ -652,14 +757,39 @@ where
             .ok_or_else(|| format!("missing WAL row {}", row.id))?;
         let mut wrapper =
             decode_receipt_wrapper(&stored)?.ok_or_else(|| format!("missing receipt wrapper for {}", row.id))?;
-        wrapper.recovery_preparation_failures = wrapper.recovery_preparation_failures.saturating_add(1);
-        wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation);
-        let exhausted = wrapper.recovery_preparation_failures >= MAX_RECOVERY_PREPARATION_FAILURES;
+        if !Selection::needs_budget(&wrapper)
+            || !matches!(
+                stored.status,
+                ResultStatus::Enqueued | ResultStatus::FailedRetryable | ResultStatus::InFlight
+            )
+        {
+            return Ok(());
+        }
+        let (exhausted, alert, operation) = match step {
+            Preparation::Swap => {
+                if wrapper.last_retry_reason.take().is_some() {
+                    stored.error_count = 0;
+                }
+                stored.error_count = stored.error_count.saturating_add(1);
+                (
+                    stored.error_count >= MAX_FINALIZER_ERRORS,
+                    "route_admission",
+                    "save its swap route",
+                )
+            }
+            Preparation::Recovery => {
+                wrapper.recovery_preparation_failures = wrapper.recovery_preparation_failures.saturating_add(1);
+                wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::RecoveryPreparation);
+                (
+                    wrapper.recovery_preparation_failures >= MAX_RECOVERY_PREPARATION_FAILURES,
+                    "recovery_preparation_exhausted",
+                    "prepare its recovery transfer",
+                )
+            }
+        };
         let details = if exhausted {
             format!(
-                "Liquidation {liq_id} could not prepare its recovery transfer in \
-                 {MAX_RECOVERY_PREPARATION_FAILURES} attempts and was parked for an operator. \
-                 No transfer was submitted; collateral remains in the settlement account. Last error: {error}"
+                "Liquidation {liq_id} could not {operation} and was parked for an operator. No transfer was submitted. Last error: {error}"
             )
         } else {
             error.to_string()
@@ -677,7 +807,7 @@ where
             .await
             .map_err(|error| error.to_string())?;
         if exhausted {
-            self.alert_operator(receipt, liq_id, "recovery_preparation_exhausted", details)
+            self.alert_operator(receipt, liq_id, alert, details)
                 .await;
         }
         Ok(())
@@ -725,6 +855,7 @@ where
         row: &LiqResultRecord,
         result: FinalizerResult,
         receipt: ExecutionReceipt,
+        requires_swap: bool,
     ) -> Result<LiquidationOutcome, String> {
         let req = &receipt.request;
         let liq = receipt
@@ -734,10 +865,19 @@ where
 
         let round_trip_secs = result.finalized.then(|| now_ts().saturating_sub(row.created_at));
         let expected_profit = self.profit_calc.expected(req, Some(liq));
-        let realized_profit = self.profit_calc.realized(req, liq, result.swap_result.as_ref());
+        let profit = if !requires_swap && liq.collateral_share_receiver.is_some() && !liq.amounts.paid_nothing() {
+            let holding = decode_receipt_wrapper(row)?
+                .and_then(|meta| meta.share_holding)
+                .ok_or("missing share settlement for no-swap liquidation")?;
+            let mut estimate = liq.clone();
+            estimate.amounts.collateral_received = holding.net_withdrawals() + holding.retained;
+            Profit::Estimated(self.profit_calc.realized(req, &estimate, None))
+        } else {
+            Profit::Realized(self.profit_calc.realized(req, liq, result.swap_result.as_ref()))
+        };
 
         if let Err(err) = self
-            .persist_profit_snapshot(&row.id, &receipt, expected_profit, realized_profit)
+            .persist_profit_snapshot(&row.id, &receipt, expected_profit, profit)
             .await
         {
             warn!("Failed to persist WAL profit snapshot for liq_id {}: {}", liq.id, err);
@@ -749,7 +889,7 @@ where
             finalizer_result: result,
             status: receipt.status.clone(),
             expected_profit,
-            realized_profit,
+            profit,
             round_trip_secs,
         })
     }
@@ -764,28 +904,40 @@ where
     A: PipelineAgent + Sync + Send,
 {
     async fn process(&self, _: &'a ()) -> Result<Vec<LiquidationOutcome>, String> {
-        let rows = self.wal.get_pending(100).await.map_err(|e| e.to_string())?;
-        debug!("Finalizing rows {:?}", rows);
+        let mut rows = self.wal.get_pending(100).await.map_err(|e| e.to_string())?;
+        if let Some(selection) = &self.selection {
+            selection.extend(&*self.wal, &mut rows).await?;
+        }
+        let mut rows = self.decode_rows(rows).await;
+        if self.selection.is_some() {
+            Selection::order(&mut rows);
+        }
+        let mut batch = SwapBatch::default();
+        debug!(count = rows.len(), "Finalizing pending rows");
 
         // Each row runs on its own. A row that fails or is not reached stays in
         // the WAL for the next cycle, and the finished rows keep their outcomes.
         let started = std::time::Instant::now();
         let mut finished = vec![];
-        for (row, receipt) in self.decode_rows(rows).await {
+        for (row, wrapper) in rows {
             if started.elapsed() > BATCH_TIME_BUDGET {
                 warn!("[finalize] batch time budget spent; the rest of the batch waits for the next cycle");
                 break;
             }
-            match self.finalize_row(&row, receipt).await {
-                Ok(Some(done)) => finished.push((row, done)),
+            let requires_swap = Selection::requires_swap(&wrapper);
+            match self
+                .finalize_row(&row, wrapper.receipt, requires_swap, &mut batch)
+                .await
+            {
+                Ok(Some(done)) => finished.push((row, done, requires_swap)),
                 Ok(None) => {}
                 Err(error) => warn!("[finalize] row {} waits for the next cycle: {error}", row.id),
             }
         }
 
         let mut outcomes = Vec::with_capacity(finished.len());
-        for (row, (result, receipt)) in finished {
-            match self.record_outcome(&row, result, receipt).await {
+        for (row, (result, receipt), requires_swap) in finished {
+            match self.record_outcome(&row, result, receipt, requires_swap).await {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(error) => warn!("[finalize] no outcome for row {}: {error}", row.id),
             }
@@ -855,7 +1007,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Finalizer for NoopFinalizer {
-        async fn finalize(&self, _: &dyn WalStore, _: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+        async fn finalize_with(
+            &self,
+            _: &dyn WalStore,
+            _: ExecutionReceipt,
+            _: &dyn RouteCommit,
+        ) -> Result<FinalizerResult, FinalizerError> {
             let mut calls = self.calls.lock().unwrap();
             *calls += 1;
             Ok(FinalizerResult {
@@ -878,7 +1035,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Finalizer for OperatorRequiredFinalizer {
-        async fn finalize(&self, _: &dyn WalStore, _: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+        async fn finalize_with(
+            &self,
+            _: &dyn WalStore,
+            _: ExecutionReceipt,
+            _: &dyn RouteCommit,
+        ) -> Result<FinalizerResult, FinalizerError> {
             Ok(FinalizerResult {
                 swap_result: None,
                 finalized: false,
@@ -892,7 +1054,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Finalizer for ErrorFinalizer {
-        async fn finalize(&self, _: &dyn WalStore, _: ExecutionReceipt) -> Result<FinalizerResult, FinalizerError> {
+        async fn finalize_with(
+            &self,
+            _: &dyn WalStore,
+            _: ExecutionReceipt,
+            _: &dyn RouteCommit,
+        ) -> Result<FinalizerResult, FinalizerError> {
             Err(self.error.clone())
         }
     }
@@ -1371,7 +1538,7 @@ mod tests {
             row.error_count = error_count;
             wal.upsert_result(row.clone()).await.unwrap();
             stage
-                .retry_recovery_preparation(&row, 930, &receipt, "WAL unavailable")
+                .retry_preparation(&row, 930, &receipt, "WAL unavailable", Preparation::Recovery)
                 .await
                 .unwrap();
             row = wal.get_result("930").await.unwrap().unwrap();
@@ -2270,6 +2437,7 @@ mod tests {
             profit_snapshot: Some(WalProfitSnapshot {
                 expected_profit_raw: "10".to_string(),
                 realized_profit_raw: Some("9".to_string()),
+                estimated_profit_raw: None,
                 debt_symbol: "ckBTC".to_string(),
                 debt_decimals: 8,
                 updated_at: 1,
@@ -2277,6 +2445,7 @@ mod tests {
             venue_execution: None,
             meta_v2: None,
             share_holding: None,
+            shortfall_since: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
             last_retry_reason: None,

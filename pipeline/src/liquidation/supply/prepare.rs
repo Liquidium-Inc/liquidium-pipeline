@@ -1,7 +1,6 @@
 //! Checks a queued request before preparing its funding or withdrawal.
 use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase};
 use crate::liquidation::{
-    share_position_adapter::{SharePositions, ledger_of},
     share_profile_adapter::{get_share_profile, resolve_share_profile},
     supply_adapter::{list_supply_pools, token_for_ledger},
 };
@@ -70,19 +69,11 @@ impl SupplyOperations {
                 Ok(())
             }
             Err(PreparationError::Frozen) => {
-                if operation.resupply.is_some() {
-                    operation.phase = SupplyPhase::Queued;
-                    operation.resupply_wallet_debit = None;
-                    operation.restart_review();
-                    operation.note = Some("waiting for the pool to unfreeze before refilling".into());
-                } else {
-                    operation.phase = SupplyPhase::Rejected {
-                        reason: "pool is frozen".into(),
-                    };
-                }
+                operation.phase = SupplyPhase::Rejected {
+                    reason: "pool is frozen".into(),
+                };
                 Ok(())
             }
-            Err(PreparationError::Rejected(reason)) if operation.resupply.is_some() => Err(reason),
             Err(PreparationError::Rejected(reason)) => {
                 operation.phase = SupplyPhase::Rejected { reason };
                 Ok(())
@@ -94,42 +85,21 @@ impl SupplyOperations {
     async fn prepare_request(&self, operation: &mut SupplyOperation) -> Result<(), PreparationError> {
         let pool = operation.request.pool;
         let deposit = matches!(operation.request.action, SupplyAction::Deposit { .. });
-        let token = self.checked_pool_token(pool, deposit).await?;
+        let token = self.checked_pool_token(pool).await?;
         check_deposit_asset(&operation.request.action, &token)?;
         operation.token = Some(token.clone());
-        let profile = self
-            .supply_profile(operation.owner, deposit && operation.resupply.is_none())
-            .await?;
-        if let Some(resupply) = &operation.resupply
-            && (profile != resupply.proceeds.profile || token.asset_id() != resupply.proceeds.token.asset_id()
-                || token.decimals() != resupply.proceeds.token.decimals())
-        {
-            return Err(PreparationError::Pending(
-                "resupply profile or token metadata changed".into(),
-            ));
+        if operation.request.action.uses_resupply() {
+            return Err(PreparationError::Rejected("refills require a prepared transfer".into()));
         }
+        let profile = self.supply_profile(operation.owner, deposit).await?;
         match operation.request.action {
             SupplyAction::Deposit { source, .. } => self.prepare_deposit(operation, source, token, profile).await,
-            SupplyAction::Withdraw => {
-                let ledger = ledger_of(&token)?;
-                let position = self.positions.confirmed_position(profile, pool, ledger).await?;
-                self.prepare_withdrawal(operation, token, profile, position).await
-            }
+            SupplyAction::Withdraw => self.prepare_withdrawal(operation, token, profile).await,
         }
     }
 
     /// Returns a registered pool's token only when manual supply changes are allowed.
-    async fn checked_pool_token(&self, pool: Principal, deposit: bool) -> Result<ChainToken, PreparationError> {
-        // Blocks withdrawals against held liquidation shares and all actions during uncertain share changes.
-        if self
-            .wal
-            .liquidation_supply_busy(pool, deposit)
-            .map_err(|e| e.to_string())?
-        {
-            return Err(PreparationError::Rejected(
-                "pool has liquidation-owned shares or an unresolved share withdrawal/payout".into(),
-            ));
-        }
+    async fn checked_pool_token(&self, pool: Principal) -> Result<ChainToken, PreparationError> {
         let pools = list_supply_pools(self.ctx.agent.as_ref(), self.ctx.config.lending_canister).await?;
         let pool_info = pools
             .iter()

@@ -116,6 +116,7 @@ pub async fn wal_mark_no_route(wal: &dyn WalStore, liq_id: &str, last_error: Str
         decode_receipt_wrapper(&row)?.ok_or_else(|| format!("missing receipt wrapper for liq_id {liq_id}"))?;
     let now = crate::utils::now_ts();
     let first_failure = wrapper.no_route_since.is_none();
+    wrapper.shortfall_since = None;
     wrapper.no_route_since.get_or_insert(now);
     wrapper.last_retry_reason = Some(crate::persistance::FinalizerRetryReason::NoRoute);
     row.status = ResultStatus::FailedRetryable;
@@ -398,6 +399,7 @@ mod tests {
             venue_execution: Some(VenueExecutionState::new(crate::swappers::icpswap::VENUE_ID, &state).unwrap()),
             meta_v2: None,
             share_holding: None,
+            shortfall_since: None,
             no_route_since: None,
             recovery_preparation_failures: 0,
             last_retry_reason: None,

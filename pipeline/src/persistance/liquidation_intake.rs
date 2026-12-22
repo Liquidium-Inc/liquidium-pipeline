@@ -9,6 +9,7 @@ use diesel::{
 use ic_agent::agent::signed::SignedUpdate;
 
 use crate::{
+    accounting::wallet::Wallet,
     executors::executor::ExecutorRequest,
     liquidation::{
         funding_policy::SelectedFunding,
@@ -22,21 +23,20 @@ use crate::{
     stages::executor::ExecutionReceipt,
 };
 
-use crate::liquidation::collateral_payout_utils::{CollateralPayout, classify_collateral_payout};
+use crate::liquidation::collateral_payout_utils::{CollateralPayout, delivery_payout};
 
-use super::{
-    sqlite::SqliteWalStore,
-    supply_records::{holdings_reserve_pool, manual_supply_reserves_pool},
-    supply_reservations::{self, SupplyJournalBlock},
-};
+use super::{sqlite::SqliteWalStore, supply_reservations};
 use liquidium_pipeline_core::types::protocol_types::{LiquidationResult, TransferStatus};
+
+#[path = "liquidation_intake/main_transfers.rs"]
+pub(crate) mod main_transfers;
 
 /// Names a payout result that needs reconciliation before collateral can be spent.
 pub const SHARE_PROFILE_MISMATCH: &str = "collateral payout does not match the requested lending profile; reconcile the position and transfers before releasing this row";
 
 /// Returns the initial row status from the credited profile and token settlement.
 fn first_status(receipt: &ExecutionReceipt, liquidation: &LiquidationResult) -> (ResultStatus, Option<&'static str>) {
-    match classify_collateral_payout(receipt.request.liquidation.collateral_share_receiver, liquidation) {
+    match delivery_payout(&receipt.request, liquidation) {
         Err(_) => (ResultStatus::OperatorRequired, Some(SHARE_PROFILE_MISMATCH)),
         Ok(CollateralPayout::Shares(_)) => (ResultStatus::HeldAsShares, None),
         Ok(CollateralPayout::NoCollateral) => (ResultStatus::Enqueued, None),
@@ -48,6 +48,41 @@ fn first_status(receipt: &ExecutionReceipt, liquidation: &LiquidationResult) -> 
 }
 
 impl SqliteWalStore {
+    /// Counts journaled share claims, credits and outcomes for one position.
+    pub(crate) fn supply_revision(&self, key: SupplyPositionKey) -> Result<i64> {
+        #[derive(QueryableByName)]
+        struct Revision {
+            #[diesel(sql_type = BigInt)]
+            revision: i64,
+        }
+        let row = diesel::sql_query(
+            "SELECT
+             (SELECT COUNT(*) FROM withdrawal_attempts WHERE pool = ?1 AND profile = ?2) +
+             (SELECT COALESCE(SUM(2 - active), 0) FROM supply_operations WHERE pool = ?1
+              AND CASE WHEN json_valid(state_json) THEN COALESCE(json_extract(state_json,'$.withdrawal_claim[0]'),
+                           json_extract(state_json,'$.deposit_profile')) = ?2 END) +
+             (SELECT COALESCE(SUM(1 + (status IN (?3, ?4))), 0) FROM liquidation_intents
+              WHERE CASE WHEN json_valid(scope_json) THEN (json_extract(scope_json,'$.debt_pool') = ?1
+                     AND json_extract(scope_json,'$.funding.Supply.profile') = ?2
+                     AND json_type(scope_json,'$.supply_claim') = 'object')
+                 OR (json_extract(scope_json,'$.collateral_pool') = ?1
+                     AND json_extract(scope_json,'$.receiver') = ?2) END) AS revision",
+        )
+        .bind::<Text, _>(key.pool.to_text())
+        .bind::<Text, _>(key.profile.to_text())
+        .bind::<Integer, _>(LiquidationIntentStatus::Accepted as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
+        .get_result::<Revision>(&mut self.get_conn()?)?;
+        Ok(row.revision)
+    }
+
+    pub(crate) fn pending_debts(&self) -> Result<std::collections::HashSet<(Principal, Principal)>> {
+        Ok(open_intents(&mut *self.get_conn()?)?
+            .into_iter()
+            .map(|entry| (entry.scope.borrower, entry.scope.debt_pool))
+            .collect())
+    }
+
     /// Records the operator's two evidence references only for a stale wallet call without a receipt.
     pub(crate) fn record_wallet_absence(&self, id: &str, lending: &str, ledger: &str) -> Result<()> {
         self.ensure_writable()?;
@@ -57,34 +92,41 @@ impl SqliteWalStore {
         );
         // Allows time for ingress expiry and clock skew before considering operator evidence.
         const QUIET_SECS: i64 = 15 * 60;
-        let now = now_secs();
-        let mut conn = self.get_conn()?;
-        let saved = diesel::sql_query("SELECT * FROM liquidation_intents WHERE intent_id = ?")
+        self.get_conn()?.immediate_transaction(|conn| {
+            let now = now_secs();
+            let saved = diesel::sql_query(
+                "SELECT intent_id, request_json, scope_json FROM liquidation_intents WHERE intent_id = ?",
+            )
             .bind::<Text, _>(id)
-            .get_result::<IntentSqlRow>(&mut conn)?;
-        let request: ExecutorRequest = serde_json::from_str(&saved.request_json)?;
-        anyhow::ensure!(request.funding == SelectedFunding::Wallet, "expected a wallet intent");
-        let changed = diesel::sql_query(
-            "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
-             WHERE intent_id = ? AND status IN (?, ?) AND updated_at < ?
-               AND liquidation_id IS NULL AND receipt_json IS NULL AND request_json = ?
-               AND NOT EXISTS (SELECT 1 FROM liquidation_supply_ingress WHERE intent_id = ?)",
-        )
-        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
-        .bind::<Text, _>(format!("operator verified absence, Lending {lending}, ledger {ledger}"))
-        .bind::<BigInt, _>(now)
-        .bind::<Text, _>(id)
-        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
-        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
-        .bind::<BigInt, _>(now.saturating_sub(QUIET_SECS))
-        .bind::<Text, _>(&saved.request_json)
-        .bind::<Text, _>(id)
-        .execute(&mut conn)?;
-        anyhow::ensure!(
-            changed == 1,
-            "expected an open wallet intent without an acceptance and unchanged for 15 minutes"
-        );
-        Ok(())
+            .get_result::<OpenRow>(conn)?;
+            let request = IntentScope::decode(saved.scope_json.as_deref(), &saved.request_json)?;
+            anyhow::ensure!(request.funding == SelectedFunding::Wallet, "expected a wallet intent");
+            if let Some(update) = Self::signed_ingress(conn, id, "$.wallet_ingress")? {
+                let expiry = i64::try_from(update.ingress_expiry / 1_000_000_000)?;
+                anyhow::ensure!(now > expiry.saturating_add(120), "wallet ingress has not expired");
+            }
+            let changed = diesel::sql_query(
+                "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
+                 WHERE intent_id = ? AND status IN (?, ?) AND updated_at < ?
+                   AND liquidation_id IS NULL AND receipt_json IS NULL AND request_json = ?
+                   AND CASE WHEN scope_json IS NULL THEN 1 WHEN json_valid(scope_json) THEN
+                       json_type(scope_json, '$.supply_ingress') IS NULL AND json_type(scope_json, '$.supply_claim') IS NULL END",
+            )
+            .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
+            .bind::<Text, _>(format!("operator verified absence, Lending {lending}, ledger {ledger}"))
+            .bind::<BigInt, _>(now)
+            .bind::<Text, _>(id)
+            .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+            .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+            .bind::<BigInt, _>(now.saturating_sub(QUIET_SECS))
+            .bind::<Text, _>(&saved.request_json)
+            .execute(conn)?;
+            anyhow::ensure!(
+                changed == 1,
+                "expected an open wallet intent without an acceptance and unchanged for 15 minutes"
+            );
+            Ok(())
+        })
     }
 
     pub fn set_daemon_paused(&self, paused: bool) -> Result<()> {
@@ -152,49 +194,113 @@ impl TryFrom<IntentSqlRow> for LiquidationIntentRecord {
     }
 }
 
-pub(super) struct OpenIntent {
-    pub id: String,
-    pub request: ExecutorRequest,
-    pub has_reservation: bool,
+/// Preserves the affected resources even when recovery cannot decode the whole request.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct IntentScope {
+    pub funding: SelectedFunding,
+    pub borrower: Principal,
+    pub debt_pool: Principal,
+    pub ledger: Option<Principal>,
+    pub debit: candid::Nat,
+    pub collateral_pool: Principal,
+    pub receiver: Option<Principal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supply_claim: Option<supply_reservations::SupplyClaim>,
 }
 
-/// Returns true while an unresolved wallet-funded liquidation may still debit the ledger.
-pub(super) fn wallet_payment_pending(conn: &mut SqliteConnection, ledger: Principal) -> Result<bool> {
-    Ok(open_intents(conn, true)?.into_iter().any(|entry| {
-        entry.request.funding == SelectedFunding::Wallet && ledger_of(&entry.request.debt_asset).ok() == Some(ledger)
-    }))
-}
-
-pub(super) fn open_intents(conn: &mut SqliteConnection, include_wallet: bool) -> Result<Vec<OpenIntent>> {
-    #[derive(QueryableByName)]
-    struct OpenRow {
-        #[diesel(sql_type = Text)]
-        intent_id: String,
-        #[diesel(sql_type = Text)]
-        request_json: String,
-        #[diesel(sql_type = Bool)]
-        has_reservation: bool,
+impl IntentScope {
+    pub fn spends(&self, key: SupplyPositionKey) -> bool {
+        self.funding == (SelectedFunding::Supply { profile: key.profile }) && self.debt_pool == key.pool
     }
 
+    pub fn credits(&self, key: SupplyPositionKey) -> bool {
+        self.receiver == Some(key.profile) && self.collateral_pool == key.pool
+    }
+
+    pub fn from_request(request: &ExecutorRequest) -> Self {
+        let liquidation = &request.liquidation;
+        Self {
+            funding: request.funding,
+            borrower: liquidation.borrower,
+            debt_pool: liquidation.debt_pool_id,
+            ledger: ledger_of(&request.debt_asset).ok(),
+            debit: liquidation.debt_amount.clone() + request.debt_asset.fee(),
+            collateral_pool: liquidation.collateral_pool_id,
+            receiver: liquidation.collateral_share_receiver,
+            supply_claim: None,
+        }
+    }
+
+    pub fn decode(scope: Option<&str>, request: &str) -> Result<Self> {
+        if let Some(saved) = scope.and_then(|json| serde_json::from_str(json).ok()) {
+            return Ok(saved);
+        }
+        if let Ok(full) = serde_json::from_str(request) {
+            return Ok(Self::from_request(&full));
+        }
+        // Recovers admission fields even when a legacy swap or profit payload is unreadable.
+        #[derive(serde::Deserialize)]
+        struct Admission {
+            #[serde(default)]
+            funding: SelectedFunding,
+            liquidation: Debt,
+            debt_asset: liquidium_pipeline_core::tokens::chain_token::ChainToken,
+        }
+        #[derive(serde::Deserialize)]
+        struct Debt {
+            borrower: Principal,
+            debt_pool_id: Principal,
+            collateral_pool_id: Principal,
+            collateral_share_receiver: Option<Principal>,
+            debt_amount: candid::Nat,
+        }
+        let Admission {
+            funding,
+            liquidation,
+            debt_asset,
+        } = serde_json::from_str(request)?;
+        Ok(Self {
+            funding,
+            borrower: liquidation.borrower,
+            debt_pool: liquidation.debt_pool_id,
+            ledger: Some(ledger_of(&debt_asset).map_err(anyhow::Error::msg)?),
+            debit: liquidation.debt_amount + debt_asset.fee(),
+            collateral_pool: liquidation.collateral_pool_id,
+            receiver: liquidation.collateral_share_receiver,
+            supply_claim: None,
+        })
+    }
+}
+
+pub(super) struct OpenIntent {
+    pub id: String,
+    pub scope: IntentScope,
+}
+
+#[derive(QueryableByName)]
+struct OpenRow {
+    #[diesel(sql_type = Text)]
+    intent_id: String,
+    #[diesel(sql_type = Text)]
+    request_json: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    scope_json: Option<String>,
+}
+
+pub(super) fn open_intents(conn: &mut SqliteConnection) -> Result<Vec<OpenIntent>> {
     diesel::sql_query(
-        "SELECT saved.intent_id, saved.request_json, reservation.intent_id IS NOT NULL AS has_reservation \
-         FROM liquidation_intents AS saved \
-         LEFT JOIN liquidation_supply_ingress AS ingress ON ingress.intent_id = saved.intent_id \
-         LEFT JOIN liquidation_supply_reservations AS reservation ON reservation.intent_id = saved.intent_id \
-         WHERE saved.status IN (?, ?) AND (? OR ingress.intent_id IS NOT NULL)",
+        "SELECT intent_id, request_json, scope_json FROM liquidation_intents WHERE status IN (?, ?)",
     )
     .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
     .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
-    .bind::<Bool, _>(include_wallet)
     .load::<OpenRow>(conn)?
     .into_iter()
     .map(|row| {
-        let request = serde_json::from_str(&row.request_json)
+        let scope = IntentScope::decode(row.scope_json.as_deref(), &row.request_json)
             .with_context(|| format!("decode unresolved liquidation intent {}", row.intent_id))?;
         Ok(OpenIntent {
             id: row.intent_id,
-            request,
-            has_reservation: row.has_reservation,
+            scope,
         })
     })
     .collect()
@@ -205,64 +311,91 @@ fn check_intent_conflicts(
     conn: &mut SqliteConnection,
     request: &ExecutorRequest,
     reservation_position: Option<SupplyPositionKey>,
-) -> Result<()> {
-    let uses_supply = matches!(request.funding, SelectedFunding::Supply { .. });
-    // Checks both funding modes for a supply request and only saved supply ingress for a wallet request.
-    for saved in open_intents(conn, uses_supply)? {
-        let previous = saved.request;
+) -> Result<Vec<OpenIntent>> {
+    let open = open_intents(conn)?;
+    for saved in &open {
+        let previous = &saved.scope;
 
         // Blocks a second attempt on the same borrower and debt pool across funding modes.
-        if previous.liquidation.borrower == request.liquidation.borrower
-            && previous.liquidation.debt_pool_id == request.liquidation.debt_pool_id
-        {
-            return Err(LiquidationIntentConflict::Position { intent_id: saved.id }.into());
+        if previous.borrower == request.liquidation.borrower && previous.debt_pool == request.liquidation.debt_pool_id {
+            return Err(LiquidationIntentConflict::Position {
+                intent_id: saved.id.clone(),
+            }
+            .into());
         }
 
         // Holds further supply debits from the profile if either request lacks an amount reservation.
         if let SelectedFunding::Supply { profile } = request.funding
             && previous.funding == request.funding
-            && (reservation_position.is_none() || !saved.has_reservation)
+            && previous.debt_pool == request.liquidation.debt_pool_id
+            && (reservation_position.is_none() || previous.supply_claim.is_none())
         {
             return Err(LiquidationIntentConflict::FundingProfile {
-                intent_id: saved.id,
+                intent_id: saved.id.clone(),
                 profile,
             }
             .into());
         }
-        if let Some(key) = reservation_position
-            && supply_reservations::credits_position(&previous, key)
-        {
-            return Err(supply_reservations::SupplyJournalBlock::PendingShareChange {
-                position: key,
-                intent_id: saved.id,
-            }
-            .into());
-        }
     }
-    if let Some(profile) = request.liquidation.collateral_share_receiver {
-        let pool = request.liquidation.collateral_pool_id;
-        if manual_supply_reserves_pool(conn, pool)? {
-            return Err(SupplyJournalBlock::ManualOperation {
-                position: SupplyPositionKey { profile, pool },
-            }
-            .into());
-        }
-        if holdings_reserve_pool(conn, pool, true)? {
-            return Err(SupplyJournalBlock::ShareWithdrawal { pool }.into());
-        }
-    }
-    Ok(())
+    Ok(open)
 }
 
-fn insert_submitting(conn: &mut SqliteConnection, intent_id: &str, request_json: &str) -> Result<()> {
+enum Submission<'a> {
+    Wallet {
+        update: &'a SignedUpdate,
+        fee: &'a candid::Nat,
+    },
+    Supply {
+        update: &'a SignedUpdate,
+        reservation: Option<(supply_reservations::SupplyClaim, &'a SharePosition)>,
+    },
+    Legacy,
+}
+
+fn insert_submitting(
+    conn: &mut SqliteConnection,
+    intent_id: &str,
+    request: &ExecutorRequest,
+    proof: Submission<'_>,
+) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Evidence<'a> {
+        #[serde(flatten)]
+        scope: IntentScope,
+        wallet_ingress: Option<&'a SignedUpdate>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        supply_ingress: Option<&'a SignedUpdate>,
+        supply_before: Option<String>,
+    }
+    let mut evidence = Evidence {
+        scope: IntentScope::from_request(request),
+        wallet_ingress: None,
+        supply_ingress: None,
+        supply_before: None,
+    };
+    match proof {
+        Submission::Wallet { update, fee } => {
+            evidence.scope.debit = request.liquidation.debt_amount.clone() + fee.clone();
+            evidence.wallet_ingress = Some(update);
+        }
+        Submission::Supply { update, reservation } => {
+            evidence.supply_ingress = Some(update);
+            if let Some((claim, position)) = reservation {
+                evidence.scope.supply_claim = Some(claim);
+                evidence.supply_before = Some(position.shares.0.to_string());
+            }
+        }
+        Submission::Legacy => {}
+    }
     let now = now_secs();
     diesel::sql_query(
         "INSERT INTO liquidation_intents \
-         (intent_id, status, request_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+         (intent_id, status, request_json, scope_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind::<Text, _>(intent_id)
     .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
-    .bind::<Text, _>(request_json)
+    .bind::<Text, _>(serde_json::to_string(request)?)
+    .bind::<Text, _>(serde_json::to_string(&evidence)?)
     .bind::<BigInt, _>(now)
     .bind::<BigInt, _>(now)
     .execute(conn)?;
@@ -270,6 +403,45 @@ fn insert_submitting(conn: &mut SqliteConnection, intent_id: &str, request_json:
 }
 
 impl SqliteWalStore {
+    fn signed_ingress(conn: &mut SqliteConnection, id: &str, path: &str) -> Result<Option<SignedUpdate>> {
+        #[derive(QueryableByName)]
+        struct Saved {
+            #[diesel(sql_type = Text)]
+            ingress: String,
+        }
+        let row = diesel::sql_query(
+            "SELECT json_extract(scope_json, ?) AS ingress FROM liquidation_intents
+             WHERE intent_id = ? AND CASE WHEN json_valid(scope_json) THEN json_type(scope_json, ?) = 'object' END",
+        )
+        .bind::<Text, _>(path)
+        .bind::<Text, _>(id)
+        .bind::<Text, _>(path)
+        .get_result::<Saved>(conn)
+        .optional()?;
+        row.map(|saved| serde_json::from_str(&saved.ingress).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Commits the Main debit and its signed request before the first network send.
+    pub(crate) fn admit_wallet(
+        &self,
+        id: &str,
+        request: &ExecutorRequest,
+        update: &SignedUpdate,
+        fee: &candid::Nat,
+        funds: &crate::liquidation::funding_policy::WalletFunds,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let ledger = ledger_of(&request.debt_asset).map_err(anyhow::Error::msg)?;
+        let required = request.liquidation.debt_amount.clone() + fee.clone();
+        self.get_conn()?.immediate_transaction(|conn| {
+            let open = check_intent_conflicts(conn, request, None)?;
+            let current = main_transfers::obligations_with_open(conn, update.sender, ledger, open)?;
+            funds.check(Wallet::Main(update.sender), ledger, &current, &required)?;
+            insert_submitting(conn, id, request, Submission::Wallet { update, fee })
+        })
+    }
+
     /// Saves the amount claim with the exact signed update, or rolls both back.
     pub(crate) fn create_supply_submitting_with_reservation(
         &self,
@@ -277,9 +449,10 @@ impl SqliteWalStore {
         request: &ExecutorRequest,
         update: &SignedUpdate,
         position: &SharePosition,
+        before: &supply_reservations::SupplyCheckpoint,
     ) -> Result<()> {
         let key = supply_reservations::validate_request(request, update)?;
-        self.save_supply_submitting(intent_id, request, update, Some((key, position)))
+        self.save_supply_submitting(intent_id, request, update, Some((key, position, before)))
     }
 
     fn save_supply_submitting(
@@ -287,26 +460,31 @@ impl SqliteWalStore {
         intent_id: &str,
         request: &ExecutorRequest,
         update: &SignedUpdate,
-        reservation: Option<(SupplyPositionKey, &SharePosition)>,
+        reservation: Option<(
+            SupplyPositionKey,
+            &SharePosition,
+            &supply_reservations::SupplyCheckpoint,
+        )>,
     ) -> Result<()> {
         self.ensure_writable()?;
-        let request_json = serde_json::to_string(request).context("encode supply liquidation request")?;
-        let signed_update_json = serde_json::to_string(update).context("encode signed supply ingress")?;
         let mut conn = self.get_conn()?;
         conn.immediate_transaction(|conn| {
-            check_intent_conflicts(conn, request, reservation.map(|(key, _)| key))?;
-            insert_submitting(conn, intent_id, &request_json)?;
-            if let Some((key, position)) = reservation {
-                supply_reservations::insert_claim(conn, intent_id, key, position, &request.liquidation.debt_amount)?;
-            }
-            diesel::sql_query(
-                "INSERT INTO liquidation_supply_ingress (intent_id, request_id, signed_update_json) VALUES (?, ?, ?)",
-            )
-            .bind::<Text, _>(intent_id)
-            .bind::<Text, _>(update.request_id.to_string())
-            .bind::<Text, _>(&signed_update_json)
-            .execute(conn)?;
-            Ok(())
+            let open = check_intent_conflicts(conn, request, reservation.map(|(key, ..)| key))?;
+            let reservation = match reservation {
+                Some((key, position, before)) => {
+                    let claim = supply_reservations::claim_for_offer(
+                        conn,
+                        &open,
+                        key,
+                        position,
+                        &request.liquidation.debt_amount,
+                        before,
+                    )?;
+                    Some((claim, position))
+                }
+                None => None,
+            };
+            insert_submitting(conn, intent_id, request, Submission::Supply { update, reservation })
         })
     }
 }
@@ -315,42 +493,26 @@ impl SqliteWalStore {
 impl LiquidationIntentStore for SqliteWalStore {
     async fn main_approval_allowed(&self, ledger: candid::Principal) -> Result<bool> {
         let mut conn = self.get_conn()?;
-        conn.transaction(|conn| {
-            Ok(!super::main_wallet::main_withdrawal_pending(conn, ledger)?
-                && !super::resupply::wallet_has_reserved_proceeds(conn, ledger)?)
-        })
+        Ok(!main_transfers::main_withdrawal_pending(&mut conn, ledger)?)
     }
 
-    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool> {
-        self.supply_mutation_pending(pool)
-    }
-
-    async fn supply_ceiling_needs_reconciliation(&self, key: SupplyPositionKey) -> Result<bool> {
-        let mut conn = self.get_conn()?;
-        supply_reservations::needs_reconciliation(&mut conn, key)
-    }
-
-    async fn reconcile_supply_ceiling(&self, key: SupplyPositionKey, position: &SharePosition) -> Result<()> {
-        self.save_reconciled_supply_ceiling(key, &position.shares, true)
+    async fn supply_checkpoint(&self, key: SupplyPositionKey) -> Result<supply_reservations::SupplyCheckpoint> {
+        self.position_checkpoint(key)
     }
 
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()> {
         self.ensure_writable()?;
-        let request_json = serde_json::to_string(request).context("encode liquidation intent request")?;
         let mut conn = self.get_conn()?;
         conn.immediate_transaction(|conn| {
             check_intent_conflicts(conn, request, None)?;
             if request.funding == SelectedFunding::Wallet
                 && let Ok(ledger) = ledger_of(&request.debt_asset)
             {
-                if super::main_wallet::main_withdrawal_pending(conn, ledger)? {
-                    return Err(super::main_wallet::MainWalletHold::Withdrawal(ledger).into());
-                }
-                if super::resupply::wallet_has_reserved_proceeds(conn, ledger)? {
-                    return Err(SupplyJournalBlock::WalletProceedsReserved { ledger }.into());
+                if main_transfers::main_withdrawal_pending(conn, ledger)? {
+                    return Err(main_transfers::WalletHold::Withdrawal(ledger).into());
                 }
             }
-            insert_submitting(conn, intent_id, &request_json)
+            insert_submitting(conn, intent_id, request, Submission::Legacy)
         })
     }
 
@@ -370,23 +532,49 @@ impl LiquidationIntentStore for SqliteWalStore {
         request: &ExecutorRequest,
         update: &SignedUpdate,
         position: &SharePosition,
+        before: &supply_reservations::SupplyCheckpoint,
     ) -> Result<()> {
-        self.create_supply_submitting_with_reservation(intent_id, request, update, position)
+        self.create_supply_submitting_with_reservation(intent_id, request, update, position, before)
+    }
+
+    async fn wallet_ingress(&self, id: &str) -> Result<Option<SignedUpdate>> {
+        Self::signed_ingress(&mut *self.get_conn()?, id, "$.wallet_ingress")
+    }
+
+    /// Identifies the pre-call balance and every later claim or movement for this position.
+    async fn supply_read_checkpoint(&self, intent_id: &str) -> Result<Option<(candid::Nat, i64)>> {
+        #[derive(QueryableByName)]
+        struct Baseline {
+            #[diesel(sql_type = Text)]
+            observed: String,
+            #[diesel(sql_type = Text)]
+            profile: String,
+            #[diesel(sql_type = Text)]
+            pool: String,
+        }
+        let row = diesel::sql_query(
+            "SELECT json_extract(scope_json,'$.supply_before') AS observed,
+                    json_extract(scope_json,'$.debt_pool') AS pool,
+                    json_extract(scope_json,'$.funding.Supply.profile') AS profile
+             FROM liquidation_intents WHERE intent_id = ?
+             AND CASE WHEN json_valid(scope_json) THEN json_type(scope_json,'$.supply_before') = 'text'
+             AND json_type(scope_json,'$.supply_claim') = 'object' END",
+        )
+        .bind::<Text, _>(intent_id)
+        .get_result::<Baseline>(&mut self.get_conn()?)
+        .optional()?;
+        row.map(|row| {
+            let key = SupplyPositionKey {
+                pool: Principal::from_text(row.pool)?,
+                profile: Principal::from_text(row.profile)?,
+            };
+            Ok((candid::Nat::parse(row.observed.as_bytes())?, self.supply_revision(key)?))
+        })
+        .transpose()
     }
 
     async fn get_supply_ingress(&self, intent_id: &str) -> Result<Option<SignedUpdate>> {
-        #[derive(QueryableByName)]
-        struct IngressRow {
-            #[diesel(sql_type = Text)]
-            signed_update_json: String,
-        }
-        let mut conn = self.get_conn()?;
-        diesel::sql_query("SELECT signed_update_json FROM liquidation_supply_ingress WHERE intent_id = ?")
-            .bind::<Text, _>(intent_id)
-            .get_result::<IngressRow>(&mut conn)
-            .optional()?
-            .map(|row| serde_json::from_str(&row.signed_update_json).context("decode signed supply ingress"))
-            .transpose()
+        Self::signed_ingress(&mut *self.get_conn()?, intent_id, "$.supply_ingress")
     }
 
     async fn mark_accepted(&self, intent_id: &str, liquidation_id: &str, receipt: &ExecutionReceipt) -> Result<()> {
@@ -410,6 +598,7 @@ impl LiquidationIntentStore for SqliteWalStore {
             profit_snapshot: Some(WalProfitSnapshot {
                 expected_profit_raw: receipt.request.expected_profit.to_string(),
                 realized_profit_raw: None,
+                estimated_profit_raw: None,
                 debt_symbol: receipt.request.debt_asset.symbol().to_string(),
                 debt_decimals: receipt.request.debt_asset.decimals(),
                 updated_at: now,
@@ -437,18 +626,7 @@ impl LiquidationIntentStore for SqliteWalStore {
             if updated != 1 {
                 anyhow::bail!("intent {intent_id} is missing or already closed");
             }
-            supply_reservations::apply_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
-            if let Some(profile) = liquidation
-                .collateral_share_receiver
-                .or(receipt.request.liquidation.collateral_share_receiver)
-                && !liquidation.amounts.paid_nothing()
-            {
-                supply_reservations::dirty_ceiling(
-                    conn,
-                    receipt.request.liquidation.collateral_pool_id,
-                    Some(profile),
-                )?;
-            }
+            supply_reservations::validate_accepted_debit(conn, intent_id, &receipt.request, liquidation)?;
             diesel::sql_query(
                 "INSERT INTO liquidation_results (liq_id, status, created_at, updated_at, meta_json, last_error) \
                  SELECT ?, ?, created_at, ?, ?, ? FROM liquidation_intents WHERE intent_id = ?",
@@ -469,7 +647,7 @@ impl LiquidationIntentStore for SqliteWalStore {
                         profile,
                     }
                 });
-            super::supply_records::record_holding_scope(conn, liquidation_id, scope)?;
+            super::supply_records::record_holding_scope(conn, liquidation_id, scope, None)?;
             Ok(())
         })
     }
@@ -482,6 +660,12 @@ impl LiquidationIntentStore for SqliteWalStore {
         error: &str,
     ) -> Result<()> {
         self.ensure_writable()?;
+        if let Some(result) = receipt.as_ref().and_then(|saved| saved.liquidation_result.as_ref()) {
+            anyhow::ensure!(
+                liquidation_id.as_ref() == Some(&result.id.to_string()),
+                "failed receipt liquidation id mismatch"
+            );
+        }
         let receipt_json = receipt
             .as_ref()
             .map(serde_json::to_string)
@@ -489,27 +673,34 @@ impl LiquidationIntentStore for SqliteWalStore {
             .context("encode failed liquidation receipt")?;
         let no_acceptance = liquidation_id.is_none() && receipt_json.is_none();
         let mut conn = self.get_conn()?;
+        conn.immediate_transaction(|conn| {
         let updated = diesel::sql_query(
             "UPDATE liquidation_intents SET liquidation_id = ?, status = ?, receipt_json = ?, \
              last_error = ?, updated_at = ? WHERE intent_id = ? AND status IN (?, ?) \
-             AND ((liquidation_id IS NULL AND receipt_json IS NULL AND ?) OR NOT EXISTS ( \
-                 SELECT 1 FROM liquidation_supply_reservations AS reservation \
-                 WHERE reservation.intent_id = liquidation_intents.intent_id))",
-        )
-        .bind::<Nullable<Text>, _>(liquidation_id)
-        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
-        .bind::<Nullable<Text>, _>(receipt_json)
-        .bind::<Text, _>(error)
-        .bind::<BigInt, _>(now_secs())
-        .bind::<Text, _>(intent_id)
-        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
-        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
-        .bind::<Bool, _>(no_acceptance)
-        .execute(&mut conn)?;
-        if updated != 1 {
-            anyhow::bail!("intent {intent_id} is missing or already closed");
-        }
-        Ok(())
+             AND (liquidation_id IS NULL OR liquidation_id = ?)
+             AND CASE WHEN scope_json IS NOT NULL AND json_valid(scope_json) IS NOT 1 THEN 0
+                      WHEN scope_json IS NULL AND json_valid(request_json) IS NOT 1 THEN 0
+                      WHEN scope_json IS NULL AND json_type(request_json, '$.funding') IS NOT NULL
+                           AND json_extract(request_json, '$.funding') IS NOT 'Wallet' THEN 0
+                      WHEN ? THEN liquidation_id IS NULL AND receipt_json IS NULL
+                      ELSE json_type(scope_json, '$.supply_claim') IS NULL END",
+            )
+            .bind::<Nullable<Text>, _>(liquidation_id.as_deref())
+            .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
+            .bind::<Nullable<Text>, _>(receipt_json)
+            .bind::<Text, _>(error)
+            .bind::<BigInt, _>(now_secs())
+            .bind::<Text, _>(intent_id)
+            .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+            .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
+            .bind::<Nullable<Text>, _>(liquidation_id.as_deref())
+            .bind::<Bool, _>(no_acceptance)
+            .execute(conn)?;
+            if updated != 1 {
+                anyhow::bail!("intent {intent_id} is missing or already closed");
+            }
+            Ok(())
+        })
     }
 
     async fn record_supply_intent_absent(&self, intent_id: &str, evidence: &str) -> Result<()> {
@@ -521,8 +712,7 @@ impl LiquidationIntentStore for SqliteWalStore {
         let updated = diesel::sql_query(
             "UPDATE liquidation_intents SET status = ?, last_error = ?, updated_at = ?
              WHERE intent_id = ? AND status IN (?, ?) AND liquidation_id IS NULL AND receipt_json IS NULL
-             AND EXISTS (SELECT 1 FROM liquidation_supply_ingress AS ingress
-                         WHERE ingress.intent_id = liquidation_intents.intent_id)",
+             AND CASE WHEN json_valid(scope_json) THEN json_type(scope_json, '$.supply_ingress') = 'object' END",
         )
         .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
         .bind::<Text, _>(format!("operator verified absence: {evidence}"))
@@ -584,10 +774,9 @@ impl LiquidationIntentStore for SqliteWalStore {
         diesel::sql_query(
             "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
              created_at, updated_at FROM liquidation_intents WHERE status = ? OR
-             (status = ? AND updated_at < ? AND NOT EXISTS (
-                 SELECT 1 FROM liquidation_supply_ingress AS ingress
-                 WHERE ingress.intent_id = liquidation_intents.intent_id
-             )) ORDER BY created_at ASC",
+             (status = ? AND updated_at < ? AND CASE WHEN json_valid(scope_json)
+                 THEN json_type(scope_json, '$.supply_ingress') IS NOT 'object' ELSE 0 END)
+             ORDER BY created_at ASC",
         )
         .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
         .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
@@ -603,8 +792,8 @@ impl LiquidationIntentStore for SqliteWalStore {
         diesel::sql_query(
             "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
              created_at, updated_at FROM liquidation_intents \
-             JOIN liquidation_supply_ingress USING (intent_id)
-             WHERE status = ? OR (status = ? AND updated_at < ?) ORDER BY created_at ASC",
+             WHERE CASE WHEN json_valid(scope_json) THEN json_type(scope_json, '$.supply_ingress') = 'object' END
+             AND (status = ? OR (status = ? AND updated_at < ?)) ORDER BY created_at ASC",
         )
         .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
         .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
@@ -619,9 +808,13 @@ impl LiquidationIntentStore for SqliteWalStore {
         let mut conn = self.get_conn()?;
         diesel::sql_query(
             "SELECT intent_id, liquidation_id, status, request_json, receipt_json, last_error, \
-             created_at, updated_at FROM liquidation_intents WHERE intent_id = ? LIMIT 1",
+             created_at, updated_at FROM liquidation_intents WHERE intent_id = ? AND status IN (?, ?, ?, ?) LIMIT 1",
         )
         .bind::<Text, _>(intent_id)
+        .bind::<Integer, _>(LiquidationIntentStatus::Submitting as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Accepted as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Failed as i32)
+        .bind::<Integer, _>(LiquidationIntentStatus::Ambiguous as i32)
         .get_result::<IntentSqlRow>(&mut conn)
         .optional()?
         .map(TryInto::try_into)
@@ -650,18 +843,13 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
             liquidation_id TEXT UNIQUE,
             status INTEGER NOT NULL,
             request_json TEXT NOT NULL,
+            scope_json TEXT,
             receipt_json TEXT,
             last_error TEXT,
             created_at BIGINT NOT NULL,
             updated_at BIGINT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_liquidation_intents_status ON liquidation_intents(status);
-
-        CREATE TABLE IF NOT EXISTS liquidation_supply_ingress (
-            intent_id TEXT PRIMARY KEY NOT NULL REFERENCES liquidation_intents(intent_id),
-            request_id TEXT UNIQUE NOT NULL,
-            signed_update_json TEXT NOT NULL
-        );
 
         CREATE TABLE IF NOT EXISTS daemon_control_state (
             singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
@@ -672,7 +860,23 @@ pub(super) fn initialize_schema(conn: &mut SqliteConnection) -> Result<()> {
         VALUES (1, 0, CAST(strftime('%s','now') AS INTEGER));
         "#,
     )?;
-    supply_reservations::initialize_schema(conn)?;
+    #[derive(QueryableByName)]
+    struct Column {
+        #[diesel(sql_type = Bool)]
+        present: bool,
+    }
+    let schema = diesel::sql_query(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('liquidation_intents') WHERE name='scope_json') AS present",
+    )
+    .get_result::<Column>(conn)?;
+    if !schema.present {
+        conn.batch_execute("ALTER TABLE liquidation_intents ADD COLUMN scope_json TEXT")?;
+    }
+    conn.batch_execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_request_id
+         ON liquidation_intents(json_extract(scope_json, '$.supply_ingress.request_id'))
+         WHERE CASE WHEN json_valid(scope_json) THEN json_type(scope_json, '$.supply_ingress') = 'object' END;",
+    )?;
     Ok(())
 }
 
@@ -804,6 +1008,102 @@ pub(in crate::persistance) mod tests {
     }
 
     #[tokio::test]
+    async fn failed_wallet_recovery_accepts_missing_scope_but_preserves_unverified_claims() {
+        use diesel::connection::SimpleConnection;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
+        store.create_submitting("old", &request()).await.unwrap();
+        let mut conn = store.get_conn().unwrap();
+        conn.batch_execute("UPDATE liquidation_intents SET scope_json = '{'")
+            .unwrap();
+        assert!(store.mark_failed("old", None, None, "refused").await.is_err());
+        conn.batch_execute(
+            "UPDATE liquidation_intents SET scope_json = NULL,
+             request_json = json_set(request_json, '$.funding', json_object('Supply', json_object()))",
+        )
+        .unwrap();
+        assert!(store.mark_failed("old", None, None, "refused").await.is_err());
+        conn.batch_execute(
+            "UPDATE liquidation_intents SET request_json = json_remove(request_json, '$.funding'),
+             liquidation_id = '42', status = 3",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(store.mark_failed("old", None, None, "missing").await.is_err());
+        let mut failed = receipt(42);
+        failed.liquidation_result.as_mut().unwrap().status = LiquidationStatus::FailedLiquidation("refused".into());
+        store
+            .mark_failed("old", Some("42".into()), Some(failed), "failed on Lending")
+            .await
+            .unwrap();
+        assert!(store.pending_debts().unwrap().is_empty());
+        store.create_submitting("next", &request()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_debts_use_saved_scope_and_read_released_wallet_requests() {
+        use diesel::connection::SimpleConnection;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
+        let offer = request();
+        let debt = (offer.liquidation.borrower, offer.liquidation.debt_pool_id);
+        store.create_submitting("old", &offer).await.unwrap();
+        store.get_conn().unwrap().batch_execute(
+            "UPDATE liquidation_intents SET scope_json = NULL, request_json = json_set(json_remove(request_json, '$.funding'), '$.swap_args', 42)"
+        ).unwrap();
+        assert!(store.pending_debts().unwrap().contains(&debt));
+        let mut other = offer.clone();
+        other.liquidation.borrower = Principal::self_authenticating(b"other");
+        store.create_submitting("new", &other).await.unwrap();
+        store
+            .get_conn()
+            .unwrap()
+            .batch_execute("UPDATE liquidation_intents SET request_json = '{}' WHERE intent_id = 'new'")
+            .unwrap();
+        assert_eq!(store.pending_debts().unwrap().len(), 2);
+        assert!(store.create_submitting("duplicate", &other).await.is_err());
+        other.liquidation.borrower = Principal::self_authenticating(b"unrelated");
+        store.create_submitting("different", &other).await.unwrap();
+        store
+            .get_conn()
+            .unwrap()
+            .batch_execute("UPDATE liquidation_intents SET updated_at = 0")
+            .unwrap();
+        for id in ["old", "new"] {
+            store.record_wallet_absence(id, "events 1-30", "blocks 4-28").unwrap();
+        }
+        assert_eq!(store.pending_debts().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn competing_wallet_absence_decisions_need_only_one_connection_each() {
+        use diesel::RunQueryDsl;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
+        store.create_submitting("lost", &request()).await.unwrap();
+        store.mark_ambiguous("lost", "timeout", None).await.unwrap();
+        let mut reader = store.get_conn().unwrap();
+        diesel::sql_query("UPDATE liquidation_intents SET updated_at = 0")
+            .execute(&mut reader)
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let decide = || {
+            barrier.wait();
+            store.record_wallet_absence("lost", "events", "blocks")
+        };
+        std::thread::scope(|scope| {
+            let competing = scope.spawn(decide);
+            let current = decide();
+            assert_ne!(current.is_ok(), competing.join().unwrap().is_ok());
+        });
+        drop(reader);
+        assert_eq!(
+            store.get_intent("lost").await.unwrap().unwrap().status,
+            LiquidationIntentStatus::Failed
+        );
+    }
+
+    #[tokio::test]
     async fn verified_wallet_absence_releases_only_an_old_unanswered_offer() {
         use diesel::RunQueryDsl;
 
@@ -811,10 +1111,11 @@ pub(in crate::persistance) mod tests {
         let store = SqliteWalStore::new(temp.path().to_str().unwrap()).unwrap();
         let mut offer = request();
         offer.liquidation.collateral_share_receiver = Some(principal("2vxsx-fae"));
-        let pool = offer.liquidation.collateral_pool_id;
+        offer.liquidation.borrower = Principal::self_authenticating(b"absent");
+        let debt = (offer.liquidation.borrower, offer.liquidation.debt_pool_id);
         store.create_submitting("lost", &offer).await.unwrap();
         store.mark_ambiguous("lost", "timeout", None).await.unwrap();
-        assert!(store.liquidation_supply_busy(pool, false).unwrap());
+        assert!(store.pending_debts().unwrap().contains(&debt));
         let reconcile = |id| store.record_wallet_absence(id, "events 1-30", "blocks 4-28");
         assert!(reconcile("lost").is_err());
         store.create_submitting("saved", &request()).await.unwrap();
@@ -825,9 +1126,18 @@ pub(in crate::persistance) mod tests {
         assert!(reconcile("saved").is_err());
         assert!(store.record_wallet_absence("lost", "", "blocks").is_err());
         assert!(store.record_wallet_absence("lost", "events", " ").is_err());
+        let owner = offer.liquidation.receiver_address;
+        let ledger = crate::liquidation::share_position_adapter::ledger_of(&offer.debt_asset).unwrap();
+        let available = || {
+            crate::liquidation::funding_policy::WalletFunds::preview(&store, owner, ledger, 300_000u64.into())
+                .unwrap()
+                .available()
+        };
+        assert_eq!(available(), 80_000u64);
         reconcile("lost").unwrap();
+        assert_eq!(available(), 190_000u64);
         assert!(reconcile("lost").is_err());
-        assert!(!store.liquidation_supply_busy(pool, false).unwrap());
+        assert!(!store.pending_debts().unwrap().contains(&debt));
         let saved = store.get_intent("lost").await.unwrap().unwrap();
         assert_eq!(saved.status, LiquidationIntentStatus::Failed);
         let evidence = saved.last_error.unwrap();
@@ -917,6 +1227,30 @@ pub(in crate::persistance) mod tests {
             assert_eq!(status, case.status, "{}", case.name);
             assert_eq!(note.is_some(), case.note, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn only_unambiguous_token_fallbacks_can_enter_recovery() {
+        let mut receipt = receipt(42);
+        receipt.request.liquidation.collateral_share_receiver = Some(Principal::anonymous());
+        receipt.request.swap_args = Some(swap_request());
+        let ChainToken::Icp { ledger, .. } = &receipt.request.collateral_asset else {
+            unreachable!()
+        };
+        let mut result = receipt.liquidation_result.clone().unwrap();
+        result.collateral_asset = AssetType::CkAsset(*ledger);
+        result.collateral_tx.status = TransferStatus::Pending;
+        assert_eq!(
+            super::first_status(&receipt, &result).0,
+            ResultStatus::WaitingCollateral
+        );
+        result.collateral_tx.status = TransferStatus::Success;
+        assert_eq!(super::first_status(&receipt, &result).0, ResultStatus::Enqueued);
+        result.amounts.collateral_received_as_shares_native = Some(1u8.into());
+        assert_eq!(super::first_status(&receipt, &result).0, ResultStatus::OperatorRequired);
+        result.amounts.collateral_received_as_shares_native = None;
+        receipt.request.swap_args = None;
+        assert_eq!(super::first_status(&receipt, &result).0, ResultStatus::OperatorRequired);
     }
 
     /// A share payout has `collateral_tx = Success` and no tokens. Thus the row must not go to the swap.

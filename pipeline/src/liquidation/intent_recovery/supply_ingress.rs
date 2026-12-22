@@ -8,7 +8,7 @@ use liquidium_pipeline_connectors::{
     pipeline_agent::PipelineAgent,
 };
 use liquidium_pipeline_core::types::{
-    lending_bindings::{ProtocolEvent, ProtocolEventType},
+    lending_bindings::{ProtocolError, ProtocolEvent, ProtocolEventType},
     protocol_types::SupplyFundedLiquidationResult,
 };
 use tracing::{debug, info, warn};
@@ -30,13 +30,32 @@ pub(crate) enum SupplyIntentDecision {
     Absent { evidence: String },
 }
 
+/// Matches the original offer and funding position, including partial repayments.
+fn supply_event_id(event: &ProtocolEvent, expected: &ExecutorRequest, profile: Principal) -> Result<Option<u128>> {
+    let ProtocolEventType::LiquidationExecuted { request, result } = &event.event_type else {
+        return Ok(None);
+    };
+    if !super::offer_matching::same_offer(request, &expected.liquidation)
+        || !result
+            .supply_funding
+            .as_ref()
+            .is_some_and(|funding| funding.funding_profile == profile)
+    {
+        return Ok(None);
+    }
+    Ok(Some(u128::try_from(&result.id.0)?))
+}
+
 impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D> {
     /// Reconciles supply-funded intents using saved receipts or the original certified ingress reply.
     pub async fn resolve_ambiguous_supply(&self) -> Result<RecoverySummary> {
-        let entries = self.store.list_ambiguous_supply().await?;
+        let entries = super::bounded(super::REQUEST_BUDGET, self.store.list_ambiguous_supply()).await??;
         let mut summary = RecoverySummary::default();
         for entry in &entries {
-            match self.resolve_supply_intent(entry).await {
+            let result = super::bounded(super::REQUEST_BUDGET, self.resolve_supply_intent(entry))
+                .await
+                .unwrap_or_else(|error| Err(error.into()));
+            match result {
                 Ok(Resolution::Recovered) => summary.recovered += 1,
                 Ok(Resolution::Failed) => summary.failed += 1,
                 Ok(Resolution::Open) => summary.open += 1,
@@ -87,46 +106,25 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
             SupplyIntentDecision::Landed { event } => {
                 let found: Option<ProtocolEvent> = self
                     .agent
-                    .call_query(&self.lending_canister, "get_event", Encode!(&Nat::from(event))?)
+                    .call_update(&self.lending_canister, "get_event", Encode!(&Nat::from(event))?)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 let found = found.context("Lending event was not found")?;
-                let ProtocolEventType::LiquidationExecuted {
-                    request: original,
-                    result,
-                } = found.event_type
-                else {
-                    anyhow::bail!("event does not record an executed liquidation");
-                };
-                let expected = &request.liquidation;
+                let liquidation_id = supply_event_id(&found, &request, profile)?
+                    .context("Lending event does not match the saved supply ingress")?;
                 let at = i64::try_from(found.timestamp)?;
                 ensure!(
                     found.id == Nat::from(event)
                         && at >= entry.created_at.saturating_sub(CLOCK_MARGIN_SECS)
                         && at <= expiry.saturating_add(CLOCK_MARGIN_SECS)
-                        && original.borrower == expected.borrower
-                        && original.debt_pool_id == expected.debt_pool_id
-                        && original.collateral_pool_id == expected.collateral_pool_id
-                        && original.debt_amount == expected.debt_amount
-                        && original.receiver_address == expected.receiver_address
-                        && original.collateral_share_receiver == expected.collateral_share_receiver
-                        && original.buy_bad_debt == expected.buy_bad_debt,
+                        && !self
+                            .is_held_elsewhere(liquidation_id, &entry)
+                            .await
+                            .map_err(anyhow::Error::msg)?,
                     "Lending event does not match the saved supply ingress"
                 );
-                let liquidation_id = u128::try_from(&result.id.0)?;
-                let result = crate::liquidation::lending_queries::get_supply_funded_liquidation(
-                    self.agent.as_ref(),
-                    &self.lending_canister,
-                    liquidation_id,
-                )
-                .await
-                .map_err(anyhow::Error::msg)?
-                .map_err(|error| anyhow::anyhow!("Lending could not read the supply-funded result: {error:?}"))?;
-                ensure!(
-                    result.liquidation.id == liquidation_id,
-                    "Lending returned a different liquidation ID"
-                );
-                self.finish_supply_intent(&entry, request, profile, result).await?;
+                self.finish_supply_event(&entry, request, profile, liquidation_id)
+                    .await?;
             }
             SupplyIntentDecision::Absent { evidence } => {
                 ensure!(
@@ -193,8 +191,27 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
         )
         .await
         .context("supply ingress status check timed out")??;
+        if super::rejected_before_execution(&status) && entry.liquidation_id.is_none() {
+            self.store
+                .mark_failed(&entry.intent_id, None, None, "certified routing rejection")
+                .await?;
+            return Ok(Resolution::Failed);
+        }
         let RequestStatusResponse::Replied(reply) = status else {
-            // A certified reject can follow a trap after repayment was applied.
+            let expiry = authorization.data.expiry_timestamp;
+            if now_ts() as u64 > expiry.saturating_add(120)
+                && !matches!(
+                    status,
+                    RequestStatusResponse::Processing | RequestStatusResponse::Received
+                )
+            {
+                ensure!(
+                    update.sender == self.liquidator,
+                    "saved supply ingress has a different signer"
+                );
+                return self.expired_supply(entry, &request, profile, expiry).await;
+            }
+            // Keeps a callback trap open because repayment may have already happened.
             debug!(intent_id = %entry.intent_id, ?status, "[recovery] supply ingress has no conclusive reply");
             return Ok(Resolution::Open);
         };
@@ -213,6 +230,114 @@ impl<A: PipelineAgent, D: LiquidationIntentStore + WalStore> IntentRecovery<A, D
                 Ok(Resolution::Failed)
             }
         }
+    }
+
+    /// Reads the current result for a matched liquidation before saving the recovery receipt.
+    async fn finish_supply_event(
+        &self,
+        entry: &LiquidationIntentRecord,
+        request: ExecutorRequest,
+        profile: Principal,
+        liquidation_id: u128,
+    ) -> Result<Resolution> {
+        let reply: Result<SupplyFundedLiquidationResult, ProtocolError> = self
+            .agent
+            .call_update(
+                &self.lending_canister,
+                "get_supply_funded_liquidation",
+                Encode!(&liquidation_id)?,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let result =
+            reply.map_err(|error| anyhow::anyhow!("Lending could not read the supply-funded result: {error:?}"))?;
+        ensure!(
+            result.liquidation.id == liquidation_id,
+            "Lending returned a different liquidation ID"
+        );
+        self.finish_supply_intent(entry, request, profile, result).await
+    }
+
+    /// Checks Lending records and rules out any credit that could hide a supply debit.
+    async fn expired_supply(
+        &self,
+        entry: &LiquidationIntentRecord,
+        request: &ExecutorRequest,
+        profile: Principal,
+        expiry: u64,
+    ) -> Result<Resolution> {
+        use crate::liquidation::{
+            lending_history::history,
+            share_position_adapter::{ledger_of, read_share_position},
+        };
+        let id = &entry.intent_id;
+        let expected = &request.liquidation;
+        let pool = expected.debt_pool_id;
+        let start = entry.created_at.saturating_sub(120).max(0) as u64;
+        let end = expiry.saturating_add(120);
+        let window = history(self.agent.as_ref(), self.lending_canister, start, end)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let mut candidate = None;
+        for event in &window.records {
+            if !(start..=end).contains(&event.timestamp) {
+                continue;
+            }
+            let Some(liquidation_id) = supply_event_id(event, request, profile)? else {
+                continue;
+            };
+            if self
+                .is_held_elsewhere(liquidation_id, entry)
+                .await
+                .map_err(anyhow::Error::msg)?
+            {
+                continue;
+            }
+            if candidate.replace(liquidation_id).is_some() {
+                return Ok(Resolution::Open);
+            }
+        }
+        if let Some(liquidation_id) = candidate {
+            if !window.covers_call() {
+                return Ok(Resolution::Open);
+            }
+            return self
+                .finish_supply_event(entry, request.clone(), profile, liquidation_id)
+                .await;
+        }
+        if window.could_mask(profile, pool)
+            || entry.liquidation_id.is_some()
+            || (expected.collateral_share_receiver == Some(profile) && expected.collateral_pool_id == pool)
+        {
+            return Ok(Resolution::Open);
+        }
+        let Some(checkpoint) = self.store.supply_read_checkpoint(id).await? else {
+            return Ok(Resolution::Open);
+        };
+        let ledger = ledger_of(&request.debt_asset).map_err(anyhow::Error::msg)?;
+        let position = read_share_position(self.agent.as_ref(), self.lending_canister, profile, pool, ledger, true)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        if position.shares != checkpoint.0 {
+            return Ok(Resolution::Open);
+        }
+        if !window
+            .unchanged_tip(self.agent.as_ref(), self.lending_canister)
+            .await
+            .map_err(anyhow::Error::msg)?
+            || self.store.supply_read_checkpoint(id).await?.as_ref() != Some(&checkpoint)
+        {
+            return Ok(Resolution::Open);
+        }
+        self.store
+            .mark_failed(
+                id,
+                None,
+                None,
+                "expired supply call with unchanged verified shares and no incoming credit",
+            )
+            .await?;
+        Ok(Resolution::Failed)
     }
 
     async fn finish_supply_intent(

@@ -10,7 +10,6 @@ use icrc_ledger_types::{
 use liquidium_pipeline_commons::env::config_dir;
 use liquidium_pipeline_connectors::{
     account::icp_account::derive_icp_identity,
-    backend::ledger_history_backend::IndexLedgerHistory,
     lending::{get_emergency_pause, get_liquidators},
     pipeline_agent::PipelineAgent,
 };
@@ -126,10 +125,10 @@ async fn quote(
     let config = FundingConfig::from_env()?;
     let db_path = expand_tilde(&env::var("DB_PATH").unwrap_or_else(|_| format!("{}/wal.db", config_dir())));
     let wal = if db_path.exists() {
-        Some(SqliteWalStore::new_read_only_with_busy_timeout(
-            db_path.to_str().context("DB_PATH must be UTF-8")?,
-            5_000,
-        )?)
+        let wal =
+            SqliteWalStore::new_read_only_with_busy_timeout(db_path.to_str().context("DB_PATH must be UTF-8")?, 5_000)?;
+        wal.require_funding_schema()?;
+        Some(wal)
     } else {
         None
     };
@@ -194,17 +193,16 @@ async fn quote(
         if allowance.allowance < approval_threshold(&ledger) {
             wallet_fee += debt_token.fee();
         }
-        if let Some(wal) = &reservations.0
-            && wal.wallet_funding_is_held(ledger)?
-        {
-            println!("Wallet funding for this ledger waits for a Main withdrawal or liquidation proceeds");
-        } else {
-            wallet.insert(ledger, balance);
-        }
+        let available = match &reservations.0 {
+            Some(wal) => {
+                crate::liquidation::funding_policy::WalletFunds::preview(wal, caller, ledger, balance)?.available()
+            }
+            None => balance,
+        };
+        wallet.insert(ledger, available);
     }
     let positions = Arc::new(LendingSharePositions::new(
         agent.clone(),
-        Arc::new(IndexLedgerHistory::new(agent.clone())),
         lending,
         caller,
     ));

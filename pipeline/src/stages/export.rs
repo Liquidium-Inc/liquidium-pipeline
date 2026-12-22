@@ -1,5 +1,8 @@
-use std::fs::OpenOptions;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, Metadata, OpenOptions};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
 use csv::WriterBuilder;
@@ -7,7 +10,115 @@ use serde::{Deserialize, Serialize};
 
 use crate::{finalizers::liquidation_outcome::LiquidationOutcome, stage::PipelineStage};
 
-static CSV_APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CSV_APPEND: LazyLock<Mutex<HashMap<PathBuf, FeeIndex>>> = LazyLock::new(Mutex::default);
+
+struct FeeIndex {
+    file: Metadata,
+    batch: Arc<()>,
+    ids: Option<HashSet<String>>,
+}
+
+struct FeeBatch {
+    batch: Arc<()>,
+    ids: HashSet<String>,
+}
+
+impl FeeIndex {
+    fn matches(&self, current: &Metadata) -> bool {
+        self.file.dev() == current.dev()
+            && self.file.ino() == current.ino()
+            && self.file.len() == current.len()
+            && self.file.mtime() == current.mtime()
+            && self.file.mtime_nsec() == current.mtime_nsec()
+    }
+}
+
+impl FeeBatch {
+    /// Leaves the file metadata available for execution writes during a fee scan.
+    fn begin(path: &Path, file: &File) -> anyhow::Result<Self> {
+        let batch = Arc::new(());
+        let mut cache = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
+        let metadata = file.metadata()?;
+        let length = metadata.len();
+        let cached = cache.remove(path).filter(|index| index.matches(&metadata));
+        cache.insert(
+            path.to_owned(),
+            FeeIndex {
+                file: metadata,
+                batch: batch.clone(),
+                ids: None,
+            },
+        );
+        drop(cache);
+        if let Some(ids) = cached.and_then(|index| index.ids) {
+            return Ok(Self { batch, ids });
+        }
+
+        let mut ids = HashSet::new();
+        let mut reader = csv::Reader::from_reader(std::io::Read::take(file, length));
+        for row in reader.deserialize::<ExportedFee>() {
+            let row = row?;
+            if row.status == ExportKind::ResupplyFee
+                && let Some(id) = row.liquidation_tx_id
+            {
+                ids.insert(id);
+            }
+        }
+        Ok(Self { batch, ids })
+    }
+}
+
+/// Publishes fee IDs only after appending every row to the expected file.
+fn append_rows(
+    path: &Path,
+    rows: impl IntoIterator<Item = ExecutionAnalyticsRow>,
+    fees: Option<(File, FeeBatch)>,
+) -> anyhow::Result<()> {
+    let mut cache = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut file, fees) = match fees {
+        Some((file, batch)) => (file, Some(batch)),
+        None => {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| anyhow::anyhow!(format_file_error("open export file", path, &e)))?;
+            (file, None)
+        }
+    };
+    let metadata = file.metadata()?;
+    if let Some(fees) = &fees {
+        let index = cache
+            .get(path)
+            .filter(|index| Arc::ptr_eq(&index.batch, &fees.batch) && index.matches(&metadata));
+        let Some(index) = index else {
+            anyhow::bail!("export file changed while preparing refill fees");
+        };
+        if !index.matches(&path.metadata()?) {
+            anyhow::bail!("export file was replaced while preparing refill fees");
+        }
+    }
+    let cached = cache.remove(path).filter(|index| index.matches(&metadata));
+    let mut writer = WriterBuilder::new()
+        .has_headers(metadata.len() == 0)
+        .from_writer(Vec::new());
+    for row in rows {
+        writer.serialize(row)?;
+    }
+    let bytes = writer.into_inner()?;
+    std::io::Write::write_all(&mut file, &bytes)?;
+    if let Some(mut index) = cached
+        && let Ok(after) = file.metadata()
+        && after.len() == metadata.len() + bytes.len() as u64
+    {
+        if let Some(fees) = fees {
+            index.ids = Some(fees.ids);
+        }
+        index.file = after;
+        cache.insert(path.to_owned(), index);
+    }
+    Ok(())
+}
 
 pub struct ExportStage {
     pub path: String,
@@ -18,7 +129,7 @@ struct ExecutionAnalyticsRow {
     status: String,
     swapper: String,
     expected_profit: i128,
-    realized_profit: i128,
+    realized_profit: Option<i128>,
     liquidation_tx_id: Option<String>,
     swap_tx_id: Option<u64>,
     pay_chain: Option<String>,
@@ -34,6 +145,7 @@ struct ExecutionAnalyticsRow {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) enum ExportKind {
+    Estimated,
     ResupplyFee,
     #[serde(other)]
     Execution,
@@ -46,49 +158,42 @@ struct ExportedFee {
 }
 
 impl ExportStage {
-    /// Appends each completed refill fee once, including credits saved while the worker was offline.
+    /// Appends each refill expense once even when funding and sweep receipts arrive in different cycles.
     pub(crate) fn export_refill_fees(&self, wal: &crate::persistance::sqlite::SqliteWalStore) -> anyhow::Result<()> {
-        let refills = wal.completed_refills()?;
-        if refills.is_empty() || !Path::new(&self.path).try_exists()? {
+        let refills = wal.funded_refills()?;
+        if refills.is_empty() {
             return Ok(());
         }
-        let mut recorded = std::collections::HashSet::new();
-        let mut reader = csv::Reader::from_path(&self.path)?;
-        for row in reader.deserialize::<ExportedFee>() {
-            let row = row?;
-            if row.status == ExportKind::ResupplyFee
-                && let Some(id) = row.liquidation_tx_id
-            {
-                recorded.insert(id);
-            }
+        let path = Path::new(&self.path);
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
         }
-        let _guard = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
-        if reader.get_ref().metadata()?.len() == 0 {
-            return Ok(());
-        }
-        let mut writer = WriterBuilder::new()
-            .has_headers(false)
-            .from_writer(OpenOptions::new().append(true).open(&self.path)?);
+        let file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+        let mut index = FeeBatch::begin(path, &file)?;
+        let mut rows = Vec::new();
         for operation in refills {
-            let Some(deposit) = operation.resupply else {
+            let Some(token) = operation.token.as_ref() else {
                 continue;
             };
-            let id = format!("resupply:{}", deposit.liquidation_id);
-            if !recorded.insert(id.clone()) {
-                continue;
+            let fee = token.fee();
+            for leg in ["transfer", "sweep"]
+                .into_iter()
+                .take(usize::from(operation.refill_fee_count()))
+            {
+                let id = format!("resupply:{}:{leg}", operation.request.id);
+                if fee == 0u8 || !index.ids.insert(id.clone()) {
+                    continue;
+                }
+                rows.push(ExecutionAnalyticsRow {
+                    status: "ResupplyFee".into(),
+                    liquidation_tx_id: Some(id),
+                    realized_profit: Some(-i128::try_from(&fee.0)?),
+                    receive_symbol: Some(token.symbol()),
+                    ..Default::default()
+                });
             }
-            let token = operation.token.as_ref().unwrap_or(&deposit.proceeds.token);
-            let fee = i128::try_from((token.fee() * 2u8).0)?;
-            writer.serialize(ExecutionAnalyticsRow {
-                status: "ResupplyFee".into(),
-                liquidation_tx_id: Some(id),
-                realized_profit: -fee,
-                receive_symbol: Some(token.symbol()),
-                ..Default::default()
-            })?;
         }
-        writer.flush()?;
-        Ok(())
+        append_rows(path, rows, Some((file, index)))
     }
 }
 
@@ -103,30 +208,18 @@ impl<'a> PipelineStage<'a, Vec<LiquidationOutcome>, ()> for ExportStage {
                 .map_err(|e| format_file_error("create export parent directory", path, &e))?;
         }
 
-        let _guard = CSV_APPEND.lock().unwrap_or_else(|error| error.into_inner());
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| format_file_error("open export file", path, &e))?;
-
-        let is_empty = file
-            .metadata()
-            .map(|m| m.len() == 0)
-            .map_err(|e| format_file_error("read export file metadata", path, &e))?;
-        let mut wtr = WriterBuilder::new();
-        if !is_empty {
-            wtr.has_headers(false);
-        }
-
-        let mut wtr = wtr.from_writer(file);
-
+        let mut rows = Vec::with_capacity(input.len());
         for r in input {
-            let row = ExecutionAnalyticsRow {
-                status: r.status.description(),
+            rows.push(ExecutionAnalyticsRow {
+                status: if r.profit.estimated().is_some() {
+                    "Estimated".into()
+                } else {
+                    r.status.description()
+                },
                 swapper: r.formatted_swapper(),
-                expected_profit: r.request.expected_profit,
-                realized_profit: r.realized_profit,
+                // Keeps the CSV shape and writes provisional proceeds only in the estimate column.
+                expected_profit: r.profit.estimated().unwrap_or(r.expected_profit),
+                realized_profit: r.profit.realized(),
                 liquidation_tx_id: r
                     .execution_receipt
                     .liquidation_result
@@ -159,10 +252,10 @@ impl<'a> PipelineStage<'a, Vec<LiquidationOutcome>, ()> for ExportStage {
                     .as_ref()
                     .map(|s| s.receive_asset.symbol.clone())
                     .or_else(|| {
-                        matches!(
+                        (r.profit.estimated().is_some() || matches!(
                             r.request.funding,
                             crate::liquidation::funding_policy::SelectedFunding::Supply { .. }
-                        )
+                        ))
                         .then(|| r.request.debt_asset.symbol())
                     }),
                 receive_amount: r
@@ -177,12 +270,9 @@ impl<'a> PipelineStage<'a, Vec<LiquidationOutcome>, ()> for ExportStage {
                     .as_ref()
                     .map(|s| s.realized_slippage_bps),
                 swap_ts: r.finalizer_result.swap_result.as_ref().map(|s| s.ts),
-            };
-            wtr.serialize(row).map_err(|e| format!("CSV serialize error: {}", e))?;
+            });
         }
-
-        wtr.flush().map_err(|e| format!("CSV flush error: {}", e))?;
-        Ok(())
+        append_rows(path, rows, None).map_err(|error| format!("CSV export error: {error}"))
     }
 }
 
@@ -196,3 +286,7 @@ fn format_file_error(action: &str, path: &Path, err: &std::io::Error) -> String 
         format!("{action} '{}' failed: {err}", path.display())
     }
 }
+
+#[cfg(test)]
+#[path = "export/tests/mod.rs"]
+mod tests;
