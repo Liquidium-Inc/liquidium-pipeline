@@ -41,7 +41,7 @@ use crate::outbound::driver::OperatorDecision;
 use crate::operator::{ReconcileAction, ReconcileRequest};
 
 #[derive(Parser)]
-#[command(name = "liquidator")]
+#[command(name = "liquidator", version)]
 #[command(about = "Liquidator Bot CLI to run liquidations, check balances, withdraw funds, and manage accounts.")]
 struct Cli {
     #[command(subcommand)]

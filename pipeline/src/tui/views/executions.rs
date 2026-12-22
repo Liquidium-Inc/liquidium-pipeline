@@ -13,6 +13,8 @@ use serde_json::Value;
 use crate::finalizers::cex::profile::CexVenueProfile;
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::finalizers::multi_venue::RIFT_VENUE_ID;
+use crate::liquidation::collateral_payout_utils::{CollateralPayout, delivery_payout};
+use crate::liquidation::funding_policy::SelectedFunding;
 use crate::persistance::{
     FinalizerMetaPayload, FinalizerMetaV2, LiqMetaWrapper, ResultStatus, VenueExecutionState, VenueLegState,
     WalProfitSnapshot,
@@ -99,6 +101,7 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
     let header = Row::new(vec![
         Cell::new("Status"),
         Cell::new("Liq ID"),
+        Cell::new("Funding → Payout"),
         Cell::new("Att"),
         Cell::new("Err"),
         Cell::new("Age"),
@@ -165,6 +168,7 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
     // than fit in the panel.
     let visible_rows = body_layout[0].height.saturating_sub(3) as usize;
     let viewport_start = wal_viewport_start(app.executions_selected, exec.rows.len(), visible_rows);
+    let id_width: u16 = if body_layout[0].width >= 92 { 14 } else { 7 };
     let rows = exec
         .rows
         .iter()
@@ -177,7 +181,12 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
 
             let age_secs = now.saturating_sub(r.updated_at);
             let updated = format_age(age_secs);
-            let profit_cell = profit_cell_for_row(r, app);
+            let meta = execution_meta(&r.meta_json);
+            let route = meta
+                .as_ref()
+                .map(|m| funding_and_payout(&m.receipt))
+                .unwrap_or_else(|| "—".into());
+            let profit_cell = profit_cell_for_row(r, app, meta.as_ref());
             let last_error = r
                 .last_error
                 .as_deref()
@@ -186,7 +195,8 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
 
             let mut row = Row::new(vec![
                 status_cell,
-                Cell::new(truncate(&r.liq_id, 14)).style(Style::default().fg(Color::Cyan)),
+                Cell::new(truncate(&r.liq_id, id_width.into())).style(Style::default().fg(Color::Cyan)),
+                Cell::new(route),
                 Cell::new(r.attempt.to_string()),
                 Cell::new(r.error_count.to_string()).style(Style::default().fg(if r.error_count > 0 {
                     Color::Red
@@ -208,9 +218,10 @@ pub(super) fn draw_executions(f: &mut Frame<'_>, area: Rect, app: &App) {
         rows,
         [
             Constraint::Length(12),
+            Constraint::Length(id_width),
             Constraint::Length(16),
-            Constraint::Length(4),
-            Constraint::Length(4),
+            Constraint::Length(3),
+            Constraint::Length(3),
             Constraint::Length(6),
             Constraint::Length(16),
             Constraint::Min(0),
@@ -664,6 +675,7 @@ fn icpswap_account_principal(execution: &VenueExecutionState) -> Result<String, 
 fn append_receipt_lines(lines: &mut Vec<Line<'static>>, receipt: &ExecutionReceipt) {
     push_section_title(lines, "Request");
     let req = &receipt.request;
+    lines.push(Line::from(format!("Funding → Payout: {}", funding_and_payout(receipt))));
     lines.push(Line::from(format!("Borrower: {}", req.liquidation.borrower.to_text())));
     lines.push(Line::from(format!(
         "Debt pool: {}",
@@ -883,9 +895,34 @@ fn format_ts(secs: i64) -> String {
     secs.to_string()
 }
 
-fn profit_cell_for_row(row: &ExecutionRowData, app: &App) -> Cell<'static> {
-    if let Some(snapshot) = profit_snapshot_from_meta(&row.meta_json)
-        && let Some((formatted, style)) = profit_display_from_snapshot(&snapshot)
+/// Shows the original payout even after the watcher withdraws the shares.
+fn funding_and_payout(receipt: &ExecutionReceipt) -> String {
+    let result = receipt.liquidation_result.as_ref();
+    let funding = match receipt.request.funding {
+        SelectedFunding::Supply { .. } => "Supply",
+        SelectedFunding::Wallet if result.is_some_and(|r| r.supply_funding.is_some()) => "Supply",
+        SelectedFunding::Wallet => "Wallet",
+    };
+    let payout = match result {
+        None => "—",
+        Some(r) if r.amounts.paid_nothing() => "None",
+        Some(r) => match delivery_payout(&receipt.request, r) {
+            Ok(CollateralPayout::Shares(_)) => "Shares",
+            Ok(CollateralPayout::Underlying) => match r.collateral_tx.status {
+                TransferStatus::Success => "Tokens",
+                TransferStatus::Pending => "Pending",
+                TransferStatus::Failed(_) => "Failed",
+            },
+            Ok(CollateralPayout::NoCollateral) => "None",
+            Err(_) => "Unknown",
+        },
+    };
+    format!("{funding} → {payout}")
+}
+
+fn profit_cell_for_row(row: &ExecutionRowData, app: &App, meta: Option<&LiqMetaWrapper>) -> Cell<'static> {
+    if let Some(snapshot) = meta.and_then(|m| m.profit_snapshot.as_ref())
+        && let Some((formatted, style)) = profit_display_from_snapshot(snapshot)
     {
         return Cell::new(formatted).style(style);
     }
@@ -896,7 +933,11 @@ fn profit_cell_for_row(row: &ExecutionRowData, app: &App) -> Cell<'static> {
         return Cell::new(outcome.formatted_profit()).style(style);
     }
 
-    if let Some((expected, decimals, symbol)) = expected_profit_from_meta(&row.meta_json) {
+    if let Some(meta) = meta {
+        let request = &meta.receipt.request;
+        let expected = request.expected_profit;
+        let decimals = request.debt_asset.decimals();
+        let symbol = request.debt_asset.symbol();
         let style = profit_style_from_delta(expected);
         let formatted = format_profit(expected, decimals, &symbol);
         return Cell::new(formatted).style(style);
@@ -905,13 +946,13 @@ fn profit_cell_for_row(row: &ExecutionRowData, app: &App) -> Cell<'static> {
     Cell::new("-").style(Style::default().fg(Color::DarkGray))
 }
 
-fn profit_snapshot_from_meta(raw: &str) -> Option<WalProfitSnapshot> {
+fn execution_meta(raw: &str) -> Option<LiqMetaWrapper> {
     if raw.trim().is_empty() || raw.trim() == "{}" {
         return None;
     }
     serde_json::from_str::<LiqMetaWrapper>(raw)
+        .or_else(|_| serde_json::from_str::<ExecutionReceipt>(raw).map(LiqMetaWrapper::new))
         .ok()
-        .and_then(|wrapper| wrapper.profit_snapshot)
 }
 
 fn profit_display_from_snapshot(snapshot: &WalProfitSnapshot) -> Option<(String, Style)> {
@@ -951,27 +992,6 @@ fn latest_outcome_for<'a>(app: &'a App, liq_id: &str) -> Option<&'a LiquidationO
     None
 }
 
-fn expected_profit_from_meta(raw: &str) -> Option<(i128, u8, String)> {
-    let receipt = extract_receipt(raw)?;
-    let expected = receipt.request.expected_profit;
-    let decimals = receipt.request.debt_asset.decimals();
-    let symbol = receipt.request.debt_asset.symbol().to_string();
-    Some((expected, decimals, symbol))
-}
-
-fn extract_receipt(raw: &str) -> Option<ExecutionReceipt> {
-    if raw.trim().is_empty() || raw.trim() == "{}" {
-        return None;
-    }
-    if let Ok(wrapper) = serde_json::from_str::<LiqMetaWrapper>(raw) {
-        return Some(wrapper.receipt);
-    }
-    if let Ok(receipt) = serde_json::from_str::<ExecutionReceipt>(raw) {
-        return Some(receipt);
-    }
-    None
-}
-
 fn profit_style_from_delta(delta: i128) -> Style {
     match delta.cmp(&0) {
         std::cmp::Ordering::Greater => Style::default().fg(Color::Green),
@@ -984,6 +1004,10 @@ fn format_profit(amount: i128, decimals: u8, symbol: &str) -> String {
     let scaled = (amount as f64) / 10f64.powi(decimals as i32);
     format!("{scaled} {symbol}")
 }
+
+#[cfg(test)]
+#[path = "../tests/execution_routes.rs"]
+mod execution_routes;
 
 #[cfg(test)]
 mod tests {

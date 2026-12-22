@@ -173,7 +173,7 @@ pub async fn wal_mark_operator_required_with_error(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use candid::{Nat, Principal};
     use icrc_ledger_types::icrc1::account::Account;
@@ -194,7 +194,7 @@ mod tests {
     };
     use crate::swappers::model::SwapRequest;
 
-    fn make_receipt() -> ExecutionReceipt {
+    pub(crate) fn make_receipt() -> ExecutionReceipt {
         let collateral = ChainToken::Icp {
             ledger: Principal::anonymous(),
             symbol: "ckBTC".to_string(),

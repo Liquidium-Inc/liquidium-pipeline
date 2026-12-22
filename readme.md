@@ -8,6 +8,7 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 - [Features](#features)
 - [At a Glance](#at-a-glance)
 - [Bot architecture](#bot-architecture)
+- [Use supply-funded liquidations](#use-supply-funded-liquidations)
 - [Supply-Funded Liquidation Implementation](#supply-funded-liquidation-implementation)
 - [Quick Install](#quick-install)
 - [Configuration](#configuration)
@@ -75,6 +76,91 @@ At startup and on each cycle, live reads supply the balances for the resources b
 A quote can become stale. Before sending, the bot checks the relevant journal state again inside a short SQLite transaction. A competing claim can reduce the offer or require a fresh read. Network calls happen outside the transaction. An unavailable source can be skipped while other funding sources continue.
 
 The journal records the bot's own actions. An external withdrawal and an incoming credit can offset each other between two balance reads. A balance change alone cannot identify a liquidation, prove a swap completed or authorize replaying an uncertain withdrawal. Keep the original request IDs and settlement evidence for recovery.
+
+## Use supply-funded liquidations
+
+Lending can burn the bot's supply shares to repay a borrower's debt.
+The bot does not need to withdraw the tokens first.
+For example, to repay ckUSDC debt against ICP collateral, supply **ckUSDC**.
+
+### 1. Select the funding source
+
+The bot uses the Lending profile linked to its Main ICP principal.
+The profile must have no debt. It must differ from the borrower's profile.
+
+To use supply first and Main as a fallback, set one value in the [bot configuration](#configuration).
+
+```dotenv
+LIQUIDATION_PREFERENCE=supply,wallet
+```
+
+Leave `LIQUIDATION_FUNDING_PROFILE` unset for normal use.
+Set it only to check the linked profile ID. If the IDs differ, the bot cannot use supply.
+
+| Preference | How the bot selects funds |
+|---|---|
+| `wallet,supply` (default) | Prefer Main when both sources cover the target. |
+| `supply,wallet` | Prefer supply when both sources cover the target. |
+| `supply` | Use only the supply position. |
+| `wallet` | Use only Main. |
+
+The bot uses one source per liquidation. It never adds the two balances together.
+If only one enabled source covers the target, the bot uses that source.
+Otherwise, the bot compares the available offers. It selects the larger offer.
+If the offers are equal, it uses the first source in the list.
+It checks the profit again before submission.
+
+### 2. Fund the debt pool
+
+1. Open `liquidator tui`. Leave the daemon stopped if it is offline.
+2. If the daemon is running, check its status. Press `r` only if you need to pause it.
+3. Press `w` to open the transfer form.
+4. Select `main` as the source.
+5. Select the debt asset and the `supplied` destination for its pool.
+6. Enter the amount in tokens. Leave enough in Main for the transfer fee.
+7. Check the pool ID and amount before you select **Submit**.
+8. Wait for Lending to credit the deposit. Check the supplied balance in **Balances**.
+
+Only free shares can fund a repayment. The bot excludes held collateral and pending debits.
+
+### 3. Check the offer
+
+Use the same network, configuration and `DB_PATH` as the daemon.
+Set the three shell variables below to the borrower profile and the two pool principals.
+This read-only example requests 10 ckUSDC. The ckUSDC ledger uses six decimal places.
+
+```bash
+liquidator liquidation-dry-run \
+  --borrower "${BORROWER:?Set the borrower profile}" \
+  --debt-pool "${DEBT_POOL:?Set the ckUSDC pool}" \
+  --collateral-pool "${COLLATERAL_POOL:?Set the ICP pool}" \
+  --repayment-native 10000000
+```
+
+Look for `Funding Supply` and `partial false`.
+Suppose supply has 6 ckUSDC available and Main has 12 ckUSDC.
+With `supply,wallet`, the bot offers all 10 ckUSDC from Main.
+If the borrower is healthy, the command stops after the funding check.
+See [Quote a Liquidation](#quote-a-liquidation) for caller options.
+
+Check the funding source and amount before you start or restart the daemon.
+Start it only when you are ready for live liquidations. A restart clears the pause.
+
+### 4. Check the result
+
+Open **Executions**. Find the liquidation ID. Read **Funding → Payout**.
+
+- **Supply → Tokens** means Lending burned supply shares and paid collateral in tokens.
+- **Supply → Shares** means Lending burned supply shares and credited collateral shares.
+
+`SHARE_PAYOUT_ENABLED` controls the collateral payout. It does not select the repayment source.
+If the bot must swap the collateral, check the return to **Resupply**.
+The worker deposits available tokens from that account when the pool has capacity.
+Check the Lending credit separately. A completed swap does not confirm the refill.
+If Lending pays shares in the same funding position, the shares stay supplied.
+
+If a request times out, do not submit a second request.
+Follow the [Operations Runbook](#operations-runbook) to check the original request.
 
 ## Supply-Funded Liquidation Implementation
 
