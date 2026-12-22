@@ -18,6 +18,7 @@ use liquidium_pipeline_connectors::pipeline_agent::PipelineAgent;
 
 use crate::{
     approval_state::ApprovalState,
+    liquidation::funding_policy::{FundingConfig, FundingSource},
     persistance::LiquidationIntentStore,
     utils::{approval_threshold, max_for_ledger},
     watchdog::{Watchdog, noop_watchdog},
@@ -46,6 +47,7 @@ pub struct BasicExecutor<A: PipelineAgent, D: LiquidationIntentStore + Sync + Se
     pub lending_canister: Principal,
     pub intents: Arc<D>,
     pub approval_state: Arc<ApprovalState>,
+    pub(crate) liquidation_funding: FundingConfig,
     /// Where a liquidation that may have run without a WAL row is reported.
     pub(crate) watchdog: Arc<dyn Watchdog>,
     /// True after a confirmed profile error. No share request is submitted until the bot restarts.
@@ -62,6 +64,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         lending_canister: Principal,
         intents: Arc<D>,
         approval_state: Arc<ApprovalState>,
+        liquidation_funding: FundingConfig,
     ) -> Self {
         Self {
             agent,
@@ -69,6 +72,7 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
             lending_canister,
             intents,
             approval_state,
+            liquidation_funding,
             watchdog: noop_watchdog(),
             share_profile_failed: std::sync::atomic::AtomicBool::new(false),
             share_profile_unverified: std::sync::atomic::AtomicBool::new(false),
@@ -92,6 +96,9 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
     }
 
     pub async fn refresh_allowances(&self, tokens: &[Principal]) -> Result<(), String> {
+        if !self.liquidation_funding.preference().contains(&FundingSource::Wallet) {
+            return Ok(());
+        }
         for (ledger, result) in self.collect_allowance_results(tokens).await {
             self.log_refresh_allowance_result(ledger, result);
         }
@@ -108,7 +115,13 @@ impl<A: PipelineAgent, D: LiquidationIntentStore> BasicExecutor<A, D> {
         let mut allowance_after = allowance_before.clone();
         let mut approval_attempted = false;
 
-        if allowance_before < threshold {
+        if allowance_before < threshold
+            && self
+                .intents
+                .main_approval_allowed(ledger)
+                .await
+                .map_err(|error| error.to_string())?
+        {
             approval_attempted = true;
             let approved_amount = max_for_ledger(&ledger);
             let approve_result = self.approve(&ledger, spender_account, approved_amount.clone()).await?;
@@ -369,7 +382,8 @@ mod tests {
     }
 
     fn make_executor(agent: MockPipelineAgent) -> BasicExecutor<MockPipelineAgent, MockLiquidationIntentStore> {
-        let intents = MockLiquidationIntentStore::new();
+        let mut intents = MockLiquidationIntentStore::new();
+        intents.expect_main_approval_allowed().returning(|_| Ok(true));
         BasicExecutor::new(
             Arc::new(agent),
             Account {
@@ -379,6 +393,7 @@ mod tests {
             p("nja4y-2yaaa-aaaae-qddxa-cai"),
             Arc::new(intents),
             Arc::new(ApprovalState::new()),
+            FundingConfig::parse(None, None, None, None).unwrap(),
         )
     }
 

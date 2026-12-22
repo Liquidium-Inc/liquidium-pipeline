@@ -106,6 +106,22 @@ pub(super) fn registry() -> Arc<TokenRegistry> {
     ])))
 }
 
+fn funding_send(replay_safe: bool) -> liquidium_pipeline_core::outbound::PreparedSend {
+    let send = liquidium_pipeline_connectors::outbound::IcpSend {
+        ledger: Principal::from_slice(&[1]),
+        to: liquidium_pipeline_core::account::model::ChainAccount::Icp(Principal::anonymous().into()),
+        amount: 100u64.into(),
+        fee: None,
+        created_at_time_nanos: crate::utils::now_ts() as u64 * 1_000_000_000,
+    };
+    liquidium_pipeline_core::outbound::PreparedSend {
+        sender: "icp".into(),
+        identity: send.created_at_time_nanos.to_string(),
+        payload: serde_json::to_string(&send).unwrap(),
+        replay_safe,
+    }
+}
+
 /// A leg saved before the receive chain existed paid out on Ethereum.
 #[test]
 fn an_older_saved_leg_receives_on_ethereum() {
@@ -215,17 +231,11 @@ pub(super) fn order_state(status: RiftOrderStatus, amount_out: Option<&str>) -> 
     }
 }
 
-/// A trader sender whose funding transfer lands on the first try.
+/// Returns a trader sender whose funding transfer lands on the first try.
 pub(super) fn landing_sender() -> MockOutboundSender {
     let mut sender = MockOutboundSender::new();
-    sender.expect_prepare().returning(|_| {
-        Ok(liquidium_pipeline_core::outbound::PreparedSend {
-            sender: "icp".into(),
-            identity: "funding-1".into(),
-            payload: "{}".into(),
-            replay_safe: true,
-        })
-    });
+    sender.expect_prepare().returning(|_| Ok(funding_send(true)));
+    sender.expect_open_window_secs().return_const(3600i64);
     sender.expect_submit().returning(|_| SendOutcome::Landed {
         receipt: "block-9".into(),
     });

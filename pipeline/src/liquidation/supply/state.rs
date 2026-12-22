@@ -1,6 +1,11 @@
 //! Describes queued manual supply operations and their saved outcomes.
 use super::{CLOCK_MARGIN_SECS, OPERATION_REVIEW_SECS};
-use crate::{config::ConfigTrait, context::PipelineContext, outbound::driver::OperatorDecision, utils::now_ts};
+use crate::{
+    config::ConfigTrait,
+    context::PipelineContext,
+    outbound::driver::{LedgerTransferAttempt, OperatorDecision},
+    utils::now_ts,
+};
 use candid::{Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
 use liquidium_pipeline_core::{
@@ -166,13 +171,22 @@ pub struct SupplyOperation {
     pub phase: SupplyPhase,
     pub token: Option<ChainToken>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) review_started_at: Option<i64>,
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) withdrawal_payout: Option<WithdrawalPayout>,
+    /// Restores existing deposits as replays because their first send may have run.
+    #[serde(default)]
+    pub(super) funding_attempt: LedgerTransferAttempt,
     #[serde(default)]
     pub(super) credit_event_cursor: Option<u128>,
     #[serde(default)]
     pub(super) deposit_sweep: Option<u64>,
+    #[serde(default)]
+    pub(crate) resupply: Option<crate::persistance::resupply::ResupplyDeposit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resupply_wallet_debit: Option<candid::Nat>,
 }
 
 impl SupplyOperation {
@@ -185,10 +199,14 @@ impl SupplyOperation {
             phase: SupplyPhase::Queued,
             token: None,
             created_at: now_ts(),
+            review_started_at: None,
             note: None,
             withdrawal_payout: None,
             credit_event_cursor: None,
             deposit_sweep: None,
+            funding_attempt: LedgerTransferAttempt::First,
+            resupply: None,
+            resupply_wallet_debit: None,
         }
     }
 
@@ -222,9 +240,14 @@ impl SupplyOperation {
         self.active() && !matches!(self.phase, SupplyPhase::NeedsReview { .. })
     }
 
-    /// Returns true after an unresolved operation has waited more than one hour.
+    /// Starts a fresh review window without changing the audit timestamp.
+    pub(super) fn restart_review(&mut self) {
+        self.review_started_at = Some(now_ts());
+    }
+
+    /// Returns true after an unresolved phase has waited more than one hour.
     pub(super) fn review_due(&self) -> bool {
-        now_ts() - self.created_at > OPERATION_REVIEW_SECS
+        now_ts().saturating_sub(self.review_started_at.unwrap_or(self.created_at)) > OPERATION_REVIEW_SECS
     }
 
     pub fn status(&self) -> &'static str {
@@ -255,6 +278,7 @@ impl SupplyOperation {
     pub(super) fn recheck(&mut self) {
         if let SupplyPhase::NeedsReview { previous, .. } = &self.phase {
             self.phase = *previous.clone();
+            self.restart_review();
         }
     }
 

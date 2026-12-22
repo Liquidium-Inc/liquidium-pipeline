@@ -7,6 +7,7 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 
 - [Features](#features)
 - [At a Glance](#at-a-glance)
+- [Supply-Funded Liquidation Implementation](#supply-funded-liquidation-implementation)
 - [Quick Install](#quick-install)
 - [Configuration](#configuration)
 - [Identity Management](#identity-management)
@@ -38,6 +39,48 @@ Inspired by Artemis/MEV patterns and designed for permissionless, community-driv
 - **Required env vars (minimum):** `MNEMONIC_FILE`, `IC_URL`, `EVM_RPC_URL`, `LENDING_CANISTER`, `DEBT_ASSETS`, `COLLATERAL_ASSETS`.
 - **Primary operations:** `liquidator run`, `liquidator tui`, `liquidator balance`, `liquidator withdraw`, `liquidator reconcile`, `liquidator account show`.
 - **Persistence:** Single SQLite WAL (`DB_PATH`) shared by discovery, execution, and TUI. The older two-database layout (`LIQUIDATIONS_DB_PATH` / `intake_import_state`) is rejected at startup rather than auto-migrated; reconcile those files before upgrading.
+
+---
+
+## Supply-Funded Liquidation Implementation
+
+The diagram follows a liquidation from funding selection through settlement and supply replenishment.
+
+```mermaid
+flowchart TD
+    A[Discover liquidation candidate] --> B[Build native-unit quote]
+    B --> C[Try configured funding order]
+    C --> D{Full target covered?}
+    D -->|Yes| E[Select first eligible source]
+    D -->|Neither source| F[Try partial sizing in preference order]
+    F --> E
+    E --> G{Funding source}
+    G -->|Wallet| H[Existing authorization and funding flow]
+    G -->|Supply| I[Check linked profile, no debt and supplied balance]
+    I --> J[Authorize supply request with caller and expiry]
+    H --> K{SHARE_PAYOUT_ENABLED}
+    J --> K
+    K -->|False| L[Require collateral liquidity]
+    K -->|True| N[Select tokens or shares from liquidity and margin]
+    N -->|Tokens| L
+    N -->|Shares| M[Credit authorized profile]
+    L --> O[Persist exact submission intent, then submit]
+    M --> O
+    O --> P{Submission outcome}
+    P -->|Accepted| Q[Persist liquidation ID and funding metadata]
+    P -->|Ambiguous| R[Reconcile original submission and canister records]
+    R -->|Acceptance established| Q
+    R -->|Unresolved| S[Keep reservation and block replacement]
+    Q --> T[Track repayment and collateral delivery separately]
+    T --> U{Collateral received}
+    U -->|Tokens| V[Existing token settlement]
+    U -->|Shares| W[Record holding and withdraw when liquidity returns]
+    W --> V
+    V --> X{Original funding source}
+    X -->|Wallet| Y[Keep existing proceeds destination]
+    X -->|Supply| Z[Journal resupply of recovered debt tokens and profit]
+    Z --> AA[Confirm deposit credit without duplicate transfers]
+```
 
 ---
 
@@ -81,6 +124,11 @@ See [`config.env`](config.env) for the complete, annotated list of configuration
 - **Bad debt:** `BUY_BAD_DEBT=true` also repays unprofitable and zero-collateral debt (a zero-collateral repayment can lose the full repaid amount); `MULTI_VENUE_BAD_DEBT_MIN_NET_EDGE_BPS` (default `-500`) only governs swap planning afterwards. Normal settlement uses `MULTI_VENUE_SETTLEMENT_MIN_NET_EDGE_BPS` (default `-150`).
 - **Share payout:** `SHARE_PAYOUT_ENABLED` (default `true`) takes collateral as pool supply shares when free liquidity is below seized collateral plus `SHARE_PAYOUT_LIQUIDITY_MARGIN_BPS` (default `500`), then withdraws when liquidity returns.
   - **No cap & price risk:** nothing caps total held shares; watch `share_holding_total`, `share_holding_total_usd`, and low-balance alerts. Turning `SHARE_PAYOUT_ENABLED=false` stops new share liquidations while still withdrawing existing held rows.
+
+- **Funding order.** Use `LIQUIDATION_PREFERENCE=wallet,supply` for wallet-first funding, `supply,wallet` for supply-first funding, or list a single source. The bot tries each source for the full offer before trying partial sizes. Each liquidation uses a single funding source.
+- **Supply account.** The bot uses the ICP caller's registered lending profile. Set `LIQUIDATION_FUNDING_PROFILE` to pin it. The profile must have no outstanding debt, differ from the borrower, and cover the full offer in the debt asset. Frozen pools can still qualify for supply-funded liquidations.
+- **Supply authorization.** `SUPPLY_COLLATERAL_SLIPPAGE_BPS` defaults to `500` and applies to gross collateral after share rounding. `SUPPLY_LIQUIDATION_EXPIRY_SECS` defaults to `120` and accepts `1` to `300` seconds. Emergency-pause permissions apply to the caller principal.
+- **Replenishment.** After a supply-funded liquidation settles, the bot reserves the confirmed debt-token proceeds, including profit, and deposits them into the funding profile after fees. Wallet-funded liquidations in that debt token wait while Main still holds the reserved proceeds. Main-wallet ICP withdrawals through the CLI and TUI can use the balance above those reservations and the ledger fee. Once the deposit transfer is confirmed, the wallet hold clears while the pool guard stays in place until the credit is resolved. Proceeds too small to cover both fees stay in the wallet.
 
 ### Parked Rows & Operator Reconciliation
 
@@ -141,6 +189,33 @@ liquidator run --log-file ./bot.log    # custom log path (--no-log-file disables
 
 Default control socket: `/run/liquidator/ctl.sock` on Linux, `<temp>/liquidator/ctl.sock` elsewhere. For non-systemd Linux runs without a writable `/run/liquidator`, pass `--sock-path /tmp/liquidator/ctl.sock`.
 
+### Quote a Liquidation
+
+Use the dev Lending canister with a borrower and pool IDs from the dev market. `--repayment-native` is the maximum offer in the debt ledger's smallest unit. Pass the bot's ICP principal with `--caller`, or let the command derive that principal locally from `MNEMONIC_FILE`.
+
+```bash
+IC_URL=https://icp0.io LENDING_CANISTER=nja4y-2yaaa-aaaae-qddxa-cai \
+LIQUIDATION_PREFERENCE=supply,wallet liquidator liquidation-dry-run \
+  --caller <bot-icp-principal> --borrower <borrower-profile> \
+  --debt-pool <debt-pool> --collateral-pool <collateral-pool> \
+  --repayment-native 1000000
+```
+
+The command uses read-only canister calls and opens `DB_PATH` read-only if it exists. It reports the funding selection, caller and profile, payout mode, native amounts, and supply authorization lifetime. Quotes use the current on-chain price and position views. The daemon checks the reservation again before it submits.
+
+Supply quotes budget both the transfer and sweep fee. After a refill completes, the worker appends one `ResupplyFee` entry to `executions.csv` with `resupply:<liquidation-id>` in the transaction column. Sum realized profit across all entries and exclude fee entries from trade counts. The TUI does this automatically.
+
+### Reconcile a missing wallet offer
+
+Stop the daemon and check the full call window in Lending for the borrower and debt pool. Check the synced Main ledger through its latest block for the offer debit. If either history is incomplete or a match is possible, keep the intent open.
+
+Record both evidence references only after verifying that the call cannot execute and no debit landed. The command records your verification in the existing journal. It refuses intents updated within 15 minutes, supply-funded intents and saved acceptances.
+
+```bash
+liquidator wallet-intent-absent <intent-id> --db-path <journal> \
+  --lending-evidence "<checked event range>" --ledger-evidence "<checked block range>"
+```
+
 ### Attachable TUI
 
 ```bash
@@ -172,6 +247,12 @@ liquidator withdraw \
 ---
 
 ## Operations Runbook
+
+For a timed-out supply submission, reconcile the original ingress request ID. Keep the reservation until a certified reply establishes acceptance or a pre-debit refusal. Once accepted, track the liquidation ID with `get_supply_funded_liquidation` or `get_liquidation`. Pending or failed collateral delivery leaves the repayment and share burn in effect. The saved funding metadata provides the exact burn.
+
+A position with an unresolved share withdrawal, deposit, or unattributed collateral credit can temporarily block new funding from that position. The worker continues payout recovery and deferred withdrawal. Supply replenishment with an ambiguous transfer reuses its saved transfer identity and stays reserved if a replay is refused. Use the supply operations view to reconcile the original transfer. The SDK needs current Candid bindings and the canonical wallet-signing message with the current nonce for wallet-signed supply requests. This daemon submits supply requests with its ICP caller identity.
+
+A Main-wallet withdrawal that reports a pending operation ID remains in the SQLite journal. The daemon rechecks the exact transfer on the same ledger. If the automatic recovery window passes, use the operation ID and ledger in the worker log to reconcile the transfer before further Main-wallet sends on that ledger.
 
 1. Verify account wiring and balances:
    ```bash

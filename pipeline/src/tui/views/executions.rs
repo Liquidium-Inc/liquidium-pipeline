@@ -852,6 +852,7 @@ fn format_execution_status(status: &ExecutionStatus) -> String {
 
 fn format_liquidation_status(status: &LiquidationStatus) -> String {
     match status {
+        LiquidationStatus::Pending => "pending".to_string(),
         LiquidationStatus::Success => "success".to_string(),
         LiquidationStatus::FailedLiquidation(err) => format!("failed liquidation ({err})"),
         LiquidationStatus::CollateralTransferFailed(err) => format!("collateral transfer failed ({err})"),

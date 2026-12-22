@@ -208,6 +208,7 @@ mod tests {
         };
 
         let request = ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),
@@ -238,6 +239,7 @@ mod tests {
         ExecutionReceipt {
             request,
             liquidation_result: Some(LiquidationResult {
+                supply_funding: None,
                 id: 42,
                 timestamp: 0,
                 amounts: LiquidationAmounts {

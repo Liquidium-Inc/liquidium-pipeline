@@ -1,9 +1,9 @@
 //! Checks a queued request before preparing its funding or withdrawal.
 use super::{SupplyAction, SupplyOperation, SupplyOperations, SupplyPhase};
 use crate::liquidation::{
-    share_position_adapter::SharePositions,
+    share_position_adapter::{SharePositions, ledger_of},
     share_profile_adapter::{get_share_profile, resolve_share_profile},
-    supply_adapter::list_supply_pools,
+    supply_adapter::{list_supply_pools, token_for_ledger},
 };
 use candid::{Nat, Principal};
 use liquidium_pipeline_core::{
@@ -13,6 +13,7 @@ use liquidium_pipeline_core::{
 
 #[derive(Debug)]
 pub(super) enum PreparationError {
+    Frozen,
     /// Closes a request that failed validation before funds could move.
     Rejected(String),
     /// Keeps the saved phase unchanged when a dependency cannot answer.
@@ -53,8 +54,35 @@ pub(super) fn check_deposit_asset(action: &SupplyAction, token: &ChainToken) -> 
 impl SupplyOperations {
     /// Rejects invalid requests and leaves dependency failures pending for a later tick.
     pub(super) async fn prepare(&self, operation: &mut SupplyOperation) -> Result<(), String> {
-        match self.prepare_request(operation).await {
-            Ok(()) => Ok(()),
+        let result = self.prepare_request(operation).await;
+        Self::finish_preparation(operation, result)
+    }
+
+    pub(super) fn finish_preparation(
+        operation: &mut SupplyOperation,
+        result: Result<(), PreparationError>,
+    ) -> Result<(), String> {
+        match result {
+            Ok(()) => {
+                if matches!(operation.phase, SupplyPhase::Funding { .. }) {
+                    operation.restart_review();
+                }
+                Ok(())
+            }
+            Err(PreparationError::Frozen) => {
+                if operation.resupply.is_some() {
+                    operation.phase = SupplyPhase::Queued;
+                    operation.resupply_wallet_debit = None;
+                    operation.restart_review();
+                    operation.note = Some("waiting for the pool to unfreeze before refilling".into());
+                } else {
+                    operation.phase = SupplyPhase::Rejected {
+                        reason: "pool is frozen".into(),
+                    };
+                }
+                Ok(())
+            }
+            Err(PreparationError::Rejected(reason)) if operation.resupply.is_some() => Err(reason),
             Err(PreparationError::Rejected(reason)) => {
                 operation.phase = SupplyPhase::Rejected { reason };
                 Ok(())
@@ -69,11 +97,22 @@ impl SupplyOperations {
         let token = self.checked_pool_token(pool, deposit).await?;
         check_deposit_asset(&operation.request.action, &token)?;
         operation.token = Some(token.clone());
-        let profile = self.supply_profile(operation.owner, deposit).await?;
+        let profile = self
+            .supply_profile(operation.owner, deposit && operation.resupply.is_none())
+            .await?;
+        if let Some(resupply) = &operation.resupply
+            && (profile != resupply.proceeds.profile || token.asset_id() != resupply.proceeds.token.asset_id()
+                || token.decimals() != resupply.proceeds.token.decimals())
+        {
+            return Err(PreparationError::Pending(
+                "resupply profile or token metadata changed".into(),
+            ));
+        }
         match operation.request.action {
             SupplyAction::Deposit { source, .. } => self.prepare_deposit(operation, source, token, profile).await,
             SupplyAction::Withdraw => {
-                let position = self.positions.position(profile, pool).await?;
+                let ledger = ledger_of(&token)?;
+                let position = self.positions.confirmed_position(profile, pool, ledger).await?;
                 self.prepare_withdrawal(operation, token, profile, position).await
             }
         }
@@ -97,17 +136,12 @@ impl SupplyOperations {
             .find(|pool_info| pool_info.principal == pool)
             .ok_or_else(|| PreparationError::Rejected("pool is not registered".into()))?;
         if pool_info.frozen {
-            return Err(PreparationError::Rejected("pool is frozen".into()));
+            return Err(PreparationError::Frozen);
         }
         let AssetType::CkAsset(ledger) = pool_info.asset_type else {
             return Err(PreparationError::Rejected("pool ledger is unknown".into()));
         };
-        self.ctx
-            .registry
-            .tokens
-            .values()
-            .find(|t| matches!(t, ChainToken::Icp { ledger: l, .. } if *l == ledger))
-            .cloned()
+        token_for_ledger(&self.ctx.registry, ledger)
             .ok_or_else(|| PreparationError::Rejected("pool ledger is not in the token registry".into()))
     }
 

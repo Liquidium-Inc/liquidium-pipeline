@@ -10,7 +10,8 @@ use crate::finalizers::finalizer::{Finalizer, FinalizerError, FinalizerResult};
 use crate::finalizers::liquidation_outcome::LiquidationOutcome;
 use crate::finalizers::profit_calculator::ProfitCalculator;
 use crate::liquidation::collateral_payout_utils::collateral_landed;
-use crate::liquidation::lending_queries::get_liquidation;
+use crate::liquidation::funding_policy::SelectedFunding;
+use crate::liquidation::lending_queries::refresh_liquidation_receipt;
 
 use crate::persistance::{LiqMetaWrapper, LiqResultRecord, ResultStatus, WalProfitSnapshot, WalStore};
 use crate::stage::PipelineStage;
@@ -362,7 +363,7 @@ where
             self.refresh_pending_change(&row.id, liq_id, &mut receipt, refreshed)
                 .await;
             let result = FinalizerResult::finished_without_swap(Some("none".to_string()), None);
-            let write = wal_mark_succeeded(&*self.wal, &row.id).await;
+            let write = self.finish_success(&row.id, &receipt, &result).await;
             return Ok(published(write, liq_id, result, receipt));
         }
         let wrapper = decode_receipt_wrapper(row)?;
@@ -403,6 +404,9 @@ where
         receipt: &mut ExecutionReceipt,
         refreshed: bool,
     ) {
+        if matches!(receipt.request.funding, SelectedFunding::Supply { .. }) {
+            return;
+        }
         let change_pending = receipt
             .liquidation_result
             .as_ref()
@@ -415,15 +419,14 @@ where
     /// Asks the pool again while the collateral transfer is open, and saves a
     /// receipt that changed.
     async fn refresh_liquidation(&self, row_id: &str, liq_id: u128, receipt: &mut ExecutionReceipt) {
-        match get_liquidation(self.agent.as_ref(), &self.lending_canister, liq_id).await {
-            Ok(fresh) => {
-                if receipt.apply_pool_view(fresh)
-                    && let Err(err) = self.update_receipt_meta(row_id, receipt).await
-                {
+        match refresh_liquidation_receipt(self.agent.as_ref(), &self.lending_canister, receipt).await {
+            Ok(true) => {
+                if let Err(err) = self.update_receipt_meta(row_id, receipt).await {
                     warn!("Failed to update WAL meta for liq_id {}: {}", liq_id, err);
                 }
             }
-            Err(err) => warn!("[finalize] get_liquidation failed liq_id={} err={}", liq_id, err),
+            Ok(false) => {}
+            Err(err) => warn!("[finalize] liquidation refresh failed liq_id={} err={}", liq_id, err),
         }
     }
 
@@ -499,13 +502,30 @@ where
             return None;
         }
         if result.finalized {
-            let write = wal_mark_succeeded(&*self.wal, &row.id).await;
+            let write = self.finish_success(&row.id, &receipt, &result).await;
             return published(write, liq_id, result, receipt);
         }
         if let Err(error) = wal_mark_enqueued(&*self.wal, &row.id).await {
             warn!("Failed to re-enqueue unfinished WAL row {}: {}", row.id, error);
         }
         None
+    }
+
+    /// Commits confirmed debt-token proceeds with the liquidation's successful status.
+    async fn finish_success(
+        &self,
+        liq_id: &str,
+        receipt: &ExecutionReceipt,
+        result: &FinalizerResult,
+    ) -> Result<(), String> {
+        if let Some(proceeds) = super::super::liquidation::resupply_proceeds::confirmed_debt_proceeds(receipt, result) {
+            return self
+                .wal
+                .finish_with_resupply(liq_id, proceeds)
+                .await
+                .map_err(|error| error.to_string());
+        }
+        wal_mark_succeeded(&*self.wal, liq_id).await
     }
 
     /// The error variant decides the row's fate; the attempt count decides
@@ -907,6 +927,7 @@ mod tests {
             fee: Nat::from(1_000u64),
         };
         ExecutorRequest {
+            funding: Default::default(),
             liquidation: LiquidationRequest {
                 borrower: Principal::anonymous(),
                 debt_pool_id: Principal::anonymous(),
@@ -930,6 +951,7 @@ mod tests {
 
     fn make_liq_result(liq_id: u128, collateral_status: TransferStatus, ts: u64) -> LiquidationResult {
         LiquidationResult {
+            supply_funding: None,
             id: liq_id,
             amounts: LiquidationAmounts {
                 // 1 ckUSDT, the amount of `make_swap_request`. A row that seized nothing never swaps.
@@ -1798,7 +1820,8 @@ mod tests {
         wal.expect_upsert_result().times(1).returning(|_| Ok(()));
         wal.expect_update_status().times(0);
 
-        let fresh_liq = make_liq_result(liq_id, TransferStatus::Pending, 1);
+        let mut fresh_liq = initial_liq;
+        fresh_liq.collateral_tx.tx_id = Some("pending-42".into());
         let args = Encode!(&liq_id).expect("encode should succeed");
 
         let mut agent = MockPipelineAgent::new();
@@ -1860,7 +1883,8 @@ mod tests {
             .times(1)
             .returning(|_, _, _| Ok(()));
 
-        let fresh_liq = make_liq_result(liq_id, TransferStatus::Success, 1);
+        let mut fresh_liq = initial_liq;
+        fresh_liq.collateral_tx.status = TransferStatus::Success;
         let args = Encode!(&liq_id).expect("encode should succeed");
 
         let mut agent = MockPipelineAgent::new();

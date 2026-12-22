@@ -89,8 +89,8 @@ async fn a_pool_without_liquidity_sends_no_withdraw() {
     let mut positions = MockSharePositions::new();
     positions.expect_available_liquidity().returning(|_| Ok(Nat::from(0u8)));
     positions
-        .expect_position()
-        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+        .expect_confirmed_position()
+        .returning(|_, _, _| Ok(position(SEIZED, SHARES)));
     positions.expect_withdraw().times(0);
     fixture.tick(positions).await;
 
@@ -213,7 +213,7 @@ async fn an_empty_position_parks_the_row_and_a_written_off_rest_sends_it_to_the_
 }
 
 #[tokio::test]
-async fn an_unknown_outcome_is_retried_only_with_proof_that_the_call_did_not_run() {
+async fn an_expired_unknown_withdraw_is_parked_without_a_position_read_or_retry() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
     let mut positions = liquid_pool(1_000_000, SEIZED);
     positions
@@ -226,29 +226,29 @@ async fn an_unknown_outcome_is_retried_only_with_proof_that_the_call_did_not_run
         Some(OpenWithdraw::Submitting { .. })
     ));
 
-    let unchanged = || {
+    let no_recovery_calls = || {
         let mut positions = MockSharePositions::new();
-        positions
-            .expect_position()
-            .returning(|_, _| Ok(position(SEIZED + 1, SHARES)));
+        positions.expect_confirmed_position().times(0);
         positions.expect_withdraw().times(0);
         positions
     };
-    // The request can still run until its expiry, so the same share count proves nothing yet.
+    // Waits through the signed expiry and clock margin.
     fixture
         .age_open_withdraw("7", WITHDRAW_EXPIRY_SECS + CLOCK_MARGIN_SECS - 5)
         .await;
-    fixture.tick(unchanged()).await;
+    fixture.tick(no_recovery_calls()).await;
     assert!(matches!(
         fixture.holding("7").await.open,
         Some(OpenWithdraw::Submitting { .. })
     ));
 
-    // After the expiry, the same share count proves that the call did not run, and the row is free again.
     fixture.age_open_withdraw("7", 10).await;
-    fixture.tick(unchanged()).await;
-    assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
-    assert_eq!(fixture.holding("7").await.open, None);
+    fixture.tick(no_recovery_calls()).await;
+    assert_eq!(fixture.row("7").await.0.status, ResultStatus::OperatorRequired);
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Submitting { .. })
+    ));
 }
 
 /// Sends the exact expiry already stored in the durable intent, even when the reply is lost.
@@ -292,10 +292,7 @@ async fn an_old_start_does_not_expire_a_newer_signed_request() {
     .await;
     with_submitting_withdraw(&fixture, Some((now_ts() + 30) as u64), now_ts() - 181).await;
     let mut positions = MockSharePositions::new();
-    positions
-        .expect_position()
-        .times(1)
-        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+    positions.expect_confirmed_position().times(0);
     positions.expect_withdraw().times(0);
 
     fixture.tick(positions).await;
@@ -307,46 +304,13 @@ async fn an_old_start_does_not_expire_a_newer_signed_request() {
     assert!(fixture.holding("8").await.open.is_none());
 }
 
-/// Keeps an unchanged read that began before the deadline, then clears the intent after a fresh read.
-#[tokio::test]
-async fn an_unchanged_reply_after_the_deadline_does_not_make_an_early_read_safe() {
-    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
-    let deadline = now_ts() + 2;
-    with_submitting_withdraw(&fixture, Some((deadline - CLOCK_MARGIN_SECS) as u64), now_ts() - 181).await;
-    let mut early = MockSharePositions::new();
-    early.expect_position().times(1).returning(move |_, _| {
-        assert!(now_ts() <= deadline, "the position read must start before the deadline");
-        std::thread::sleep(Duration::from_secs(3));
-        assert!(now_ts() > deadline, "the reply must arrive after the deadline");
-        Ok(position(SEIZED, SHARES))
-    });
-    early.expect_withdraw().times(0);
-
-    fixture.tick(early).await;
-
-    assert!(matches!(
-        fixture.holding("7").await.open,
-        Some(OpenWithdraw::Submitting { .. })
-    ));
-    let mut fresh = MockSharePositions::new();
-    fresh
-        .expect_position()
-        .times(1)
-        .returning(|_, _| Ok(position(SEIZED, SHARES)));
-    fresh.expect_withdraw().times(0);
-    fixture.tick(fresh).await;
-    assert!(fixture.holding("7").await.open.is_none());
-}
-
 /// Parks a legacy intent without guessing its signed expiry, and keeps its open withdraw.
 #[tokio::test]
 async fn an_unknown_withdraw_without_a_saved_expiry_needs_an_operator() {
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
     with_submitting_withdraw(&fixture, None, now_ts() - 8 * 86_400).await;
     let mut positions = MockSharePositions::new();
-    positions
-        .expect_position()
-        .returning(|_, _| Ok(position(SEIZED, SHARES)));
+    positions.expect_confirmed_position().times(0);
     positions.expect_withdraw().times(0);
 
     fixture.tick(positions).await;
@@ -356,45 +320,6 @@ async fn an_unknown_withdraw_without_a_saved_expiry_needs_an_operator() {
         fixture.holding("7").await.open,
         Some(OpenWithdraw::Submitting { .. })
     ));
-}
-
-#[tokio::test]
-async fn an_unknown_outcome_with_a_smaller_position_goes_to_an_operator() {
-    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
-    let mut positions = liquid_pool(1_000_000, SEIZED);
-    positions
-        .expect_withdraw()
-        .times(1)
-        .returning(|_, _, _, _, _| Err(WithdrawFailure::Ambiguous("timeout".to_string())));
-    fixture.tick(positions).await;
-
-    let mut emptied = MockSharePositions::new();
-    emptied.expect_position().returning(|_, _| Ok(position(0, 0)));
-    emptied.expect_withdraw().times(0);
-    fixture.tick(emptied).await;
-    let (row, _) = fixture.row("7").await;
-    assert_eq!(row.status, ResultStatus::OperatorRequired);
-    assert!(row.last_error.unwrap().contains("not known"));
-}
-
-/// A small withdraw ran, and interest then made the value larger than before. Only the share count shows the withdraw.
-#[tokio::test]
-async fn interest_does_not_hide_a_withdraw_that_ran() {
-    let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
-    let mut positions = liquid_pool(1_000_000, SEIZED);
-    positions
-        .expect_withdraw()
-        .times(1)
-        .returning(|_, _, _, _, _| Err(WithdrawFailure::Ambiguous("timeout".to_string())));
-    fixture.tick(positions).await;
-
-    let mut grown = MockSharePositions::new();
-    grown
-        .expect_position()
-        .returning(|_, _| Ok(position(SEIZED + 5, SHARES - 1)));
-    grown.expect_withdraw().times(0);
-    fixture.tick(grown).await;
-    assert_eq!(fixture.row("7").await.0.status, ResultStatus::OperatorRequired);
 }
 
 /// The payout of a parked row can still arrive. Until then, no other row of the pool starts a withdraw.
@@ -569,7 +494,7 @@ async fn parked_liquidation_shares_remain_reserved_for_manual_withdrawals() {
 }
 
 #[tokio::test]
-async fn a_manual_supply_operation_keeps_the_automatic_withdrawal_waiting() {
+async fn a_queued_main_deposit_does_not_prevent_withdrawing_held_shares() {
     use crate::liquidation::supply_service::{SupplyAction, SupplyRequest, SupplyWallet};
     let fixture = Fixture::with_rows(vec![held_record("7", SEIZED, 100, true)]).await;
     fixture
@@ -589,7 +514,13 @@ async fn a_manual_supply_operation_keeps_the_automatic_withdrawal_waiting() {
             "http://localhost:8000".into(),
         )
         .unwrap();
-    fixture.tick(MockSharePositions::new()).await;
-    assert!(fixture.holding("7").await.open.is_none());
+    assert!(fixture.wal.supply_pool_busy(pool()).unwrap());
+    let mut positions = liquid_pool(1_000_000, SEIZED + 50);
+    accept(&mut positions, SEIZED, SEIZED, "withdraw_1");
+    fixture.tick(positions).await;
+    assert!(matches!(
+        fixture.holding("7").await.open,
+        Some(OpenWithdraw::Accepted { .. })
+    ));
     assert_eq!(fixture.row("7").await.0.status, ResultStatus::HeldAsShares);
 }
