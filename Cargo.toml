@@ -2,6 +2,9 @@
 members = ["core", "connectors", "pipeline", "commons"]
 resolver = "2"
 
+[workspace.package]
+version = "0.9.0"
+
 [workspace.lints.clippy]
 collapsible_if = "allow"
 
