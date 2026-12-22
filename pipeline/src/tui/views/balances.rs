@@ -1,18 +1,23 @@
+use candid::Nat;
+use liquidium_pipeline_core::tokens::{asset_id::AssetId, chain_token_amount::ChainTokenAmount};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, Wrap};
 
-use super::super::app::{App, BalancesPanel, WithdrawDestination, WithdrawField, WithdrawSource};
+use super::super::app::{
+    App, BalancesPanel, SupplyBalance, SupplyDepositAddress, WithdrawDestination, WithdrawField, WithdrawSource,
+};
 use super::super::withdraw::mexc_deposit_lookup_for_asset;
+use crate::liquidation::supply_service::{SupplyError, SupplyPhase};
 
 pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     if let Some(b) = &app.balances {
         lines.push(Line::from(format!("Updated @ {}", b.at.format("%H:%M:%S"))));
         lines.push(Line::from(
-            "Keys: ↑/↓ select · w withdraw · d deposit · b refresh · Esc close panel",
+            "Keys: ↑/↓ select · w transfer · d MEXC address · b refresh",
         ));
     } else {
         lines.push(Line::from("No balances yet (press 'b' to refresh)"));
@@ -24,13 +29,36 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         )));
     }
 
+    if let Some(error) = &app.supply_history_error {
+        lines.push(Line::from(Span::styled(
+            format!("Supply history error: {error}"),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    if app.supplies_loading {
+        lines.push(Line::from("Supplies: refreshing…"));
+    }
+    if let Some(snapshot) = &app.supplies {
+        lines.push(Line::from(format!(
+            "Supplies updated @ {}",
+            snapshot.at.format("%H:%M:%S")
+        )));
+    }
+    if let Some(error) = &app.supplies_error {
+        lines.push(Line::from(Span::styled(
+            format!("Supplies error: {error}"),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(lines.len() as u16 + 2), Constraint::Min(0)])
         .split(area);
 
     let header = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("Balances"))
+        .block(super::panel_block("Balances"))
         .wrap(Wrap { trim: false });
     f.render_widget(header, layout[0]);
 
@@ -38,10 +66,33 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     };
 
+    let address_lines = balance_address_lines(app);
+    // Keeps every panel in the same place when opening or closing a transfer.
+    let address_height = layout[1].height.saturating_sub(10).clamp(3, 18);
+    let content = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(address_height)])
+        .split(layout[1]);
     let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(layout[1]);
+        .split(content[0]);
+
+    let addresses = Paragraph::new(address_lines).wrap(Wrap { trim: false });
+    let height = content[1].height.saturating_sub(2);
+    let rows = addresses.line_count(content[1].width.saturating_sub(2));
+    let last = u16::try_from(rows).unwrap_or(u16::MAX).saturating_sub(height);
+    let offset = app.address_scroll.get().min(last);
+    app.address_scroll.set(offset);
+    let title = if last == 0 {
+        " Deposit addresses ".to_owned()
+    } else {
+        format!(" Deposit addresses · PgUp/PgDn · {}/{} ", offset + 1, last + 1)
+    };
+    f.render_widget(
+        addresses.block(super::panel_block(title)).scroll((offset, 0)),
+        content[1],
+    );
 
     let header = Row::new(vec![
         Cell::new("Asset"),
@@ -49,8 +100,9 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         Cell::new("Trader"),
         Cell::new("Recovery"),
         Cell::new("Bridge"),
+        Cell::new("Supplied"),
     ])
-    .style(Style::default().add_modifier(Modifier::BOLD));
+    .style(super::table_header_style());
 
     let rows = b.rows.iter().enumerate().map(|(idx, r)| {
         let asset_label = format!("{}:{}", r.asset.chain, r.asset.symbol);
@@ -60,9 +112,10 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
             Cell::new(r.trader.clone()),
             Cell::new(r.recovery.clone()),
             Cell::new(r.bridge.clone()),
+            Cell::new(supplied_cell(app, &r.asset)),
         ]);
         if idx == app.balances_selected {
-            row = row.style(Style::default().bg(Color::DarkGray));
+            row = row.style(super::selection_style());
         }
         row
     });
@@ -71,19 +124,22 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
         rows,
         [
             Constraint::Length(16),
-            Constraint::Percentage(21),
-            Constraint::Percentage(21),
-            Constraint::Percentage(21),
-            Constraint::Percentage(21),
+            Constraint::Percentage(17),
+            Constraint::Percentage(17),
+            Constraint::Percentage(17),
+            Constraint::Percentage(17),
+            Constraint::Percentage(17),
         ],
     )
     .header(header)
-    .block(Block::default().borders(Borders::ALL).title("Assets"));
+    .block(super::panel_block("Assets"));
 
-    f.render_widget(table, body[0]);
+    let mut state = ratatui::widgets::TableState::default();
+    state.select(Some(app.balances_selected));
+    f.render_stateful_widget(table, body[0], &mut state);
 
     match app.balances_panel {
-        BalancesPanel::None => draw_balances_actions(f, body[1], app),
+        BalancesPanel::None => draw_balances_actions(f, body[1]),
         BalancesPanel::Withdraw => draw_withdraw(f, body[1], app),
         BalancesPanel::Deposit => draw_deposit(f, body[1], app),
     }
@@ -95,74 +151,187 @@ pub(super) fn draw_balances(f: &mut Frame<'_>, area: Rect, app: &App) {
     }
 }
 
-fn draw_balances_actions(f: &mut Frame<'_>, area: Rect, app: &App) {
-    let mut lines: Vec<Line> = vec![
-        Line::from("Actions"),
-        Line::from("  w  withdraw selected"),
-        Line::from("  d  MEXC deposit address"),
-        Line::from("  Esc  close panel"),
-        Line::from(""),
-        Line::from("Bridge accounts:"),
-        Line::from(format!("  EVM source : {}", app.config.bridge_evm_address)),
-        Line::from(format!("  SOL source : {}", app.config.bridge_solana_address)),
-        Line::from(format!("  ICP owner  : {}", app.config.bridge_ic_owner_principal)),
-        Line::from(format!("  BTC address: {}", app.config.bridge_btc_address)),
-        Line::from(""),
-    ];
-
-    if let Some(balances) = &app.balances
-        && let Some(selected) = balances.rows.get(app.balances_selected)
-    {
-        lines.push(Line::from(format!(
-            "Selected: {}:{}",
-            selected.asset.chain, selected.asset.symbol
-        )));
-        lines.push(Line::from("Liquidator deposit address:"));
-        if selected.asset.chain.eq_ignore_ascii_case("icp") {
-            lines.push(Line::from(format!("  ICP: {}", app.config.liquidator_principal)));
-        } else if selected.asset.chain.eq_ignore_ascii_case("sol") {
-            lines.push(Line::from(format!("  SOL: {}", app.config.solana_address)));
-        } else {
-            lines.push(Line::from(format!(
-                "  {}: {}",
-                selected.asset.chain.to_ascii_uppercase(),
-                app.config.evm_address
-            )));
-        }
-        lines.push(Line::from(""));
+fn supplied_cell(app: &App, asset: &AssetId) -> String {
+    if !asset.chain.eq_ignore_ascii_case("icp") {
+        return "-".to_string();
     }
+    let Some(snapshot) = &app.supplies else {
+        return if app.supplies_loading {
+            "loading…"
+        } else if app.supplies_error.is_some() {
+            "error"
+        } else {
+            "-"
+        }
+        .to_string();
+    };
+    let mut total = None;
+    for entry in snapshot.positions.iter().filter(|entry| entry.asset == *asset) {
+        let Ok(amount) = &entry.supplied else {
+            return "error".to_string();
+        };
+        let sum = total.get_or_insert_with(|| {
+            ChainTokenAmount::from_raw(
+                amount.token.clone(),
+                Nat::from(0u8),
+            )
+        });
+        sum.value += amount.value.clone();
+    }
+    total
+        .as_ref()
+        .map(super::super::format::format_chain_balance)
+        .unwrap_or_else(|| "-".to_string())
+}
 
-    if app.deposit.in_flight {
-        lines.push(Line::from(Span::styled(
-            "Deposit: fetching…",
-            Style::default().fg(Color::Yellow),
+/// Shows the complete deposit account returned for this pool and profile.
+fn append_pool_deposit_address(lines: &mut Vec<Line<'static>>, entry: &SupplyBalance) {
+    lines.push(Line::from("Pool deposit address:"));
+    match &entry.deposit_address {
+        SupplyDepositAddress::Available(account) => {
+            lines.push(Line::from(account.to_string()));
+            if entry.asset.address == crate::utils::ICP_LEDGER_PRINCIPAL {
+                let subaccount = ic_ledger_types::Subaccount(account.effective_subaccount().to_owned());
+                let account_id = ic_ledger_types::AccountIdentifier::new(&account.owner, &subaccount);
+                lines.push(Line::from(format!("ICP account ID: {}", account_id.to_hex())));
+            }
+        }
+        SupplyDepositAddress::ProfileMissing => {
+            lines.push(Line::from("Register a profile by making a pool deposit first."))
+        }
+        SupplyDepositAddress::Failed(error) => lines.push(Line::from(format!("Address unavailable: {error}"))),
+    }
+}
+
+/// Groups complete wallet, pool, and bridge addresses in one full-width panel.
+fn balance_address_lines(app: &App) -> Vec<Line<'static>> {
+    let mut wallet = Vec::new();
+    let mut pools = Vec::new();
+    let mut bridge = Vec::new();
+    let selected = if matches!(app.balances_panel, BalancesPanel::Withdraw) {
+        app.withdraw_assets.get(app.withdraw.asset_idx)
+    } else {
+        app.balances
+            .as_ref()
+            .and_then(|balances| balances.rows.get(app.balances_selected))
+            .map(|row| &row.asset)
+    };
+    if let Some(asset) = selected {
+        wallet.push(Line::from(Span::styled(
+            format!("Wallet deposit · {} · {}", asset.chain, asset.symbol),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )));
-    } else if let Some(res) = &app.deposit.last {
-        match res {
-            Ok(addr) => {
-                lines.push(Line::from("Last deposit address:"));
-                lines.push(Line::from(format!("  asset   : {}", addr.asset)));
-                lines.push(Line::from(format!("  network : {}", addr.network)));
-                lines.push(Line::from(format!("  address : {}", addr.address)));
-                if let Some(tag) = addr.tag.as_ref()
-                    && !tag.is_empty()
-                {
-                    lines.push(Line::from(format!("  tag     : {}", tag)));
+        let address = if asset.chain.eq_ignore_ascii_case("icp") {
+            &app.config.liquidator_principal
+        } else if asset.chain.eq_ignore_ascii_case("sol") {
+            &app.config.solana_address
+        } else {
+            &app.config.evm_address
+        };
+        wallet.push(Line::from(address.clone()));
+        if let Some(snapshot) = &app.supplies {
+            for entry in snapshot.positions.iter().filter(|entry| entry.asset == *asset) {
+                pools.push(Line::from(Span::styled(
+                    format!(
+                        "Pool · {}{}",
+                        asset.symbol,
+                        if entry.pool.frozen { " · frozen" } else { "" }
+                    ),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )));
+                pools.push(Line::from(format!("Pool: {}", entry.pool.principal)));
+                if let Some(profile) = snapshot.profile {
+                    pools.push(Line::from(format!("Profile: {profile}")));
+                }
+                let amount = entry
+                    .supplied
+                    .as_ref()
+                    .map(ChainTokenAmount::formatted)
+                    .unwrap_or_else(|error| format!("error: {error}"));
+                pools.push(Line::from(Span::styled(
+                    format!("Supplied: {amount}"),
+                    Style::default().fg(Color::Green),
+                )));
+                append_pool_deposit_address(&mut pools, entry);
+                pools.push(Line::from(""));
+            }
+        }
+        if pools.is_empty() {
+            pools.push(Line::from(if app.supplies_loading {
+                "Loading pools…"
+            } else {
+                "No pool available for this asset"
+            }));
+        }
+    } else {
+        wallet.push(Line::from("Select an asset above"));
+        pools.push(Line::from("Select an asset above"));
+    }
+    bridge.push(Line::from(Span::styled(
+        "Bridge accounts",
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    )));
+    for (label, address) in [
+        ("EVM", &app.config.bridge_evm_address),
+        ("Solana", &app.config.bridge_solana_address),
+        ("ICP owner", &app.config.bridge_ic_owner_principal),
+        ("Bitcoin", &app.config.bridge_btc_address),
+    ] {
+        bridge.push(Line::from(vec![
+            Span::styled(format!("{label:<14}"), Style::default().fg(Color::DarkGray)),
+            Span::raw(address.clone()),
+        ]));
+    }
+    if let Some(asset) = selected {
+        let (_, network) = mexc_deposit_lookup_for_asset(asset);
+        if app.deposit.asset.as_ref() == Some(asset) && app.deposit.network.as_ref() == Some(&network) {
+            if app.deposit.in_flight {
+                bridge.push(Line::from("MEXC address: fetching…"));
+            } else if let Some(result) = &app.deposit.last {
+                match result {
+                    Ok(address) => {
+                        bridge.push(Line::from(format!("MEXC · {}: {}", address.network, address.address)));
+                        if let Some(tag) = &address.tag {
+                            bridge.push(Line::from(format!("MEXC tag: {tag}")));
+                        }
+                    }
+                    Err(error) => bridge.push(Line::from(format!("MEXC address: {error}"))),
                 }
             }
-            Err(err) => {
-                lines.push(Line::from(Span::styled(
-                    format!("Last deposit error: {}", err),
-                    Style::default().fg(Color::Red),
-                )));
-            }
         }
     }
+    wallet.push(Line::from(""));
+    wallet.extend(pools);
+    wallet.extend(bridge);
+    wallet
+}
 
-    let w = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("Panel"))
-        .wrap(Wrap { trim: false });
-    f.render_widget(w, area);
+fn draw_balances_actions(f: &mut Frame<'_>, area: Rect) {
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("w    ", Style::default().fg(Color::Cyan)),
+            Span::raw("Transfer"),
+        ]),
+        Line::from(vec![
+            Span::styled("d    ", Style::default().fg(Color::Cyan)),
+            Span::raw("MEXC address"),
+        ]),
+        Line::from(vec![
+            Span::styled("b    ", Style::default().fg(Color::Cyan)),
+            Span::raw("Refresh"),
+        ]),
+        Line::from(vec![
+            Span::styled("↑/↓  ", Style::default().fg(Color::Cyan)),
+            Span::raw("Select asset"),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(super::panel_block(" Actions "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn draw_deposit(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -218,7 +387,7 @@ fn draw_deposit(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
 
     let w = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(title))
+        .block(super::panel_block(title))
         .wrap(Wrap { trim: false });
     f.render_widget(w, area);
 }
@@ -232,29 +401,24 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
         .unwrap_or(true);
 
     let source = match app.withdraw.source {
-        WithdrawSource::Main => "main",
-        WithdrawSource::Trader => "trader",
-        WithdrawSource::Recovery => "recovery",
-        WithdrawSource::Bridge => "bridge",
+        WithdrawSource::Main => "main".to_string(),
+        WithdrawSource::Trader => "trader".to_string(),
+        WithdrawSource::Recovery => "recovery".to_string(),
+        WithdrawSource::Bridge => "bridge".to_string(),
+        WithdrawSource::Supplied(pool) => format!("supplied ({})", truncate_middle(&pool.to_text(), 14)),
     };
     let destination = match app.withdraw.destination {
-        WithdrawDestination::Main => "main",
-        WithdrawDestination::Trader => {
-            if is_icp_asset {
-                "trader"
-            } else {
-                "trader (ICP-only)"
-            }
+        WithdrawDestination::Main => "main".to_string(),
+        WithdrawDestination::Trader => if is_icp_asset { "trader" } else { "trader (ICP-only)" }.to_string(),
+        WithdrawDestination::Recovery => if is_icp_asset {
+            "recovery"
+        } else {
+            "recovery (ICP-only)"
         }
-        WithdrawDestination::Recovery => {
-            if is_icp_asset {
-                "recovery"
-            } else {
-                "recovery (ICP-only)"
-            }
-        }
-        WithdrawDestination::Bridge => "bridge",
-        WithdrawDestination::Manual => "manual",
+        .to_string(),
+        WithdrawDestination::Bridge => "bridge".to_string(),
+        WithdrawDestination::Manual => "manual".to_string(),
+        WithdrawDestination::Supplied(pool) => format!("supplied ({})", truncate_middle(&pool.to_text(), 14)),
     };
 
     let asset_label = selected_asset
@@ -291,105 +455,113 @@ fn draw_withdraw(f: &mut Frame<'_>, area: Rect, app: &App) {
     for (field, label, value) in fields {
         let mut row = Row::new(vec![Cell::new(label), Cell::new(value)]);
         if field == app.withdraw.field {
-            row = row.style(Style::default().bg(Color::DarkGray));
+            row = row.style(super::selection_style());
         }
         rows.push(row);
     }
 
-    let table = Table::new(rows, [Constraint::Length(14), Constraint::Min(0)])
-        .block(Block::default().borders(Borders::ALL).title("Withdraw"))
-        .header(
-            Row::new(vec![Cell::new("Field"), Cell::new("Value")]).style(Style::default().add_modifier(Modifier::BOLD)),
-        );
-
-    let mut footer_lines: Vec<Line> = Vec::new();
-    footer_lines.push(Line::from(
-        "Controls: ↑/↓ select · ←/→ change · Enter edit/submit · d deposit · Esc close/cancel",
-    ));
-    if !is_icp_asset {
-        footer_lines.push(Line::from(
-            "Destination options for non-ICP assets: main, bridge, or manual (EVM: 0x..., Solana: base58)",
-        ));
+    let table = Table::new(rows, [Constraint::Length(14), Constraint::Min(0)]);
+    let mut status_lines: Vec<Line> = Vec::new();
+    let pool = match (app.withdraw.source, app.withdraw.destination) {
+        (WithdrawSource::Supplied(pool), _) | (_, WithdrawDestination::Supplied(pool)) => Some(pool),
+        _ => None,
+    };
+    let saved = pool.and_then(|pool| app.active_supply_operation(pool));
+    let reply = app.withdraw.supply_result.as_ref().filter(|_| {
+        !app.withdraw.in_flight
+            && pool.is_some()
+            && app
+                .withdraw
+                .supply_request
+                .as_ref()
+                .is_none_or(|request| Some(request.pool) == pool)
+    });
+    let unconfirmed = match reply {
+        Some(Err(SupplyError::Unavailable(_) | SupplyError::Storage(_))) => app.withdraw.supply_request.as_ref(),
+        Some(Err(SupplyError::Busy | SupplyError::AtCapacity)) => app
+            .withdraw
+            .supply_request
+            .as_ref()
+            .filter(|request| app.supply_request_uncertain(&request.id)),
+        _ => None,
+    };
+    let operation = reply
+        .and_then(|reply| reply.as_ref().ok())
+        .or(saved)
+        .filter(|op| unconfirmed.is_none_or(|request| request.id == op.request.id));
+    let request = unconfirmed.or_else(|| operation.map(|op| &op.request));
+    if let Some(request) = request {
+        status_lines.push(Line::from(request.id.as_str()));
     }
-
-    footer_lines.push(Line::from(""));
-    footer_lines.push(Line::from("Last withdraw result:"));
-    if let Some(res) = &app.withdraw.last_result {
-        match res {
-            Ok(tx) => footer_lines.push(Line::from(Span::styled(
-                format!("  ok: {}", tx),
-                Style::default().fg(Color::Green),
-            ))),
-            Err(e) => footer_lines.push(Line::from(Span::styled(
-                format!("  error: {}", e),
-                Style::default().fg(Color::Red),
-            ))),
-        }
-    } else {
-        footer_lines.push(Line::from("  -"));
+    if let Some(Err(error)) = reply {
+        let message = match error {
+            SupplyError::Invalid(reason) => reason.clone(),
+            _ => error.to_string(),
+        };
+        status_lines.push(Line::from(Span::styled(message, Style::default().fg(Color::Red))));
     }
-
-    // Show MEXC deposit address for the selected withdraw asset (if available).
-    if let Some(asset) = app.withdraw_assets.get(app.withdraw.asset_idx) {
-        let (_, expected_network) = mexc_deposit_lookup_for_asset(asset);
-        let matches = app.deposit.asset.as_ref() == Some(asset)
-            && app.deposit.network.as_deref() == Some(expected_network.as_str());
-
-        footer_lines.push(Line::from(""));
-        footer_lines.push(Line::from("MEXC deposit address:"));
-
-        if matches && app.deposit.in_flight {
-            footer_lines.push(Line::from(Span::styled(
-                "  fetching…",
-                Style::default().fg(Color::Yellow),
-            )));
-        } else if matches {
-            match app.deposit.last.as_ref() {
-                Some(Ok(addr)) => {
-                    footer_lines.push(Line::from(format!("  network : {}", addr.network)));
-                    footer_lines.push(Line::from(format!("  address : {}", addr.address)));
-                    if let Some(tag) = addr.tag.as_ref()
-                        && !tag.is_empty()
-                    {
-                        footer_lines.push(Line::from(format!("  tag     : {}", tag)));
-                    }
-                }
-                Some(Err(err)) => {
-                    footer_lines.push(Line::from(Span::styled(
-                        format!("  error: {}", err),
-                        Style::default().fg(Color::Red),
-                    )));
-                    footer_lines.push(Line::from("  press 'd' to retry"));
-                }
-                None => {
-                    footer_lines.push(Line::from("  (press 'd' to fetch)"));
-                }
+    if let Some(operation) = operation {
+        match &operation.phase {
+            SupplyPhase::Rejected { reason } | SupplyPhase::NeedsReview { reason, .. } => {
+                status_lines.push(Line::from(reason.clone()));
             }
-        } else {
-            footer_lines.push(Line::from("  (press 'd' to fetch)"));
+            SupplyPhase::Completed { receipt } | SupplyPhase::Refunded { receipt } => {
+                status_lines.push(Line::from(format!("Receipt: {receipt}")));
+            }
+            _ => {}
+        }
+        if let Some(outflow_id) = operation.payout_outflow_id() {
+            status_lines.push(Line::from(format!("Outflow: {outflow_id}")));
+        }
+        status_lines.push(Line::from(format!("Requested amount: {}", operation.request.amount)));
+    }
+    if let Some(pool) = pool {
+        for earlier in app.supply_operations_for_pool(pool) {
+            if let Some(outflow_id) = earlier.payout_outflow_id()
+                && operation.is_none_or(|shown| shown.request.id != earlier.request.id)
+            {
+                status_lines.push(Line::from(format!(
+                    "Unresolved payout: {} ({outflow_id})",
+                    earlier.request.id
+                )));
+            }
         }
     }
-
-    if app.withdraw.editing.is_some() {
-        footer_lines.push(Line::from(Span::styled(
-            "Editing… (Enter to save, Esc to cancel)",
-            Style::default().fg(Color::Yellow),
-        )));
+    if pool.is_none()
+        && let Some(result) = &app.withdraw.last_result
+    {
+        let (message, color) = match result {
+            Ok(receipt) => (format!("Sent: {receipt}"), Color::Green),
+            Err(error) => (format!("Error: {error}"), Color::Red),
+        };
+        status_lines.push(Line::from(Span::styled(message, Style::default().fg(color))));
     }
-    let help_height = if app.withdraw.last_result.is_some() { 13 } else { 11 };
 
-    let layout = Layout::default()
+    let mut block = super::panel_block("Withdraw");
+    if unconfirmed.is_some() {
+        block = block.title_bottom("Check ID before retrying");
+    } else if let Some(operation) = operation {
+        block = block.title_bottom(operation.status());
+    }
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let status_rows = match request {
+        Some(request) => request.id.len().div_ceil(usize::from(inner.width.max(1))) as u16,
+        None if matches!(reply, Some(Err(_))) => 2,
+        None => 0,
+    };
+    let field_height = 7.min(inner.height.saturating_sub(status_rows));
+    let table = if field_height >= 7 {
+        table.header(Row::new(vec![Cell::new("Field"), Cell::new("Value")]).style(super::table_header_style()))
+    } else {
+        table
+    };
+    let content = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(help_height)])
-        .split(area);
-
-    f.render_widget(table, layout[0]);
-    f.render_widget(
-        Paragraph::new(footer_lines)
-            .block(Block::default().borders(Borders::ALL).title("Help"))
-            .wrap(Wrap { trim: false }),
-        layout[1],
-    );
+        .constraints([Constraint::Length(field_height), Constraint::Min(0)])
+        .split(inner);
+    f.render_widget(table, content[0]);
+    f.render_widget(Paragraph::new(status_lines).wrap(Wrap { trim: false }), content[1]);
 }
 
 fn draw_withdraw_destination_popup(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -412,7 +584,7 @@ fn draw_withdraw_destination_popup(f: &mut Frame<'_>, area: Rect, app: &App) {
     ];
 
     let w = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("Withdraw Address"))
+        .block(super::panel_block("Withdraw Address"))
         .wrap(Wrap { trim: false });
     f.render_widget(w, popup);
 }
@@ -466,3 +638,7 @@ fn truncate_middle(s: &str, max: usize) -> String {
         .collect();
     format!("{head}…{tail}")
 }
+
+#[cfg(test)]
+#[path = "../tests/supply_snapshots.rs"]
+mod supply_tests;

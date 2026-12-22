@@ -1,0 +1,548 @@
+use super::*;
+use crate::{
+    liquidation::supply_service::state::WithdrawalPayout,
+    persistance::{
+        LiquidationIntentStatus, ResultStatus, ShareHolding,
+        supply_records::{HoldingScope, SupplyPayoutConflict},
+    },
+};
+use diesel::{
+    Connection, RunQueryDsl,
+    connection::SimpleConnection,
+    sql_types::{Integer, Nullable, Text},
+};
+
+use liquidium_pipeline_core::tokens::chain_token::ChainToken;
+
+fn insert_result(connection: &mut diesel::SqliteConnection, id: &str, status: ResultStatus, metadata: &str) {
+    diesel::sql_query(
+        "INSERT INTO liquidation_results (liq_id, status, created_at, updated_at, meta_json) VALUES (?, ?, 0, 0, ?)",
+    )
+    .bind::<Text, _>(id)
+    .bind::<Integer, _>(status as i32)
+    .bind::<Text, _>(metadata)
+    .execute(connection)
+    .unwrap();
+}
+
+fn insert_intent(
+    connection: &mut diesel::SqliteConnection,
+    request: &serde_json::Value,
+    receipt: Option<&serde_json::Value>,
+) {
+    diesel::sql_query(
+        "INSERT INTO liquidation_intents
+         (intent_id, liquidation_id, status, request_json, receipt_json, created_at, updated_at)
+         VALUES ('intent', '1', ?, ?, ?, 0, 0)",
+    )
+    .bind::<Integer, _>(LiquidationIntentStatus::Accepted as i32)
+    .bind::<Text, _>(request.to_string())
+    .bind::<Nullable<Text>, _>(receipt.map(ToString::to_string))
+    .execute(connection)
+    .unwrap();
+}
+
+fn awaiting_payout(wal: &SqliteWalStore, pool: Principal, ledger: u8, outflow: &str) -> SupplyOperation {
+    let mut request = request();
+    request.pool = pool;
+    request.action = SupplyAction::Withdraw;
+    let mut op = save_new(wal, request);
+    op.token = Some(ChainToken::Icp {
+        ledger: Principal::from_slice(&[ledger]),
+        symbol: "ICP".into(),
+        decimals: 8,
+        fee: Nat::from(1u8),
+    });
+    op.phase = SupplyPhase::AwaitingPayout {
+        amount: Nat::from(100u8),
+        outflow_id: outflow.into(),
+        after_index: 41,
+    };
+    wal.save_supply_operation(&op).unwrap();
+    op
+}
+
+fn payout_claim(op: &mut SupplyOperation, block: u64, memo: &[u8]) {
+    op.withdrawal_payout = Some(WithdrawalPayout {
+        outflow_id: op.payout_outflow_id().unwrap().into(),
+        memo: Some(memo.to_vec()),
+    });
+    op.phase = SupplyPhase::Completed {
+        receipt: block.to_string(),
+    };
+}
+
+#[test]
+fn a_duplicate_id_keeps_the_saved_transfer_and_a_different_request_is_refused() {
+    let (_file, wal) = journal();
+    let request = request();
+    let mut op = save_new(&wal, request.clone());
+    op.phase = SupplyPhase::Funding {
+        prepared: prepared(),
+        profile: pool(),
+        source_account: Principal::from_slice(&[3]).into(),
+    };
+    wal.save_supply_operation(&op).unwrap();
+    // Returns the saved transfer instead of creating a replacement for a repeated request.
+    let repeated = save_new(&wal, request.clone());
+    assert!(matches!(repeated.phase, SupplyPhase::Funding { ref prepared, .. } if prepared.identity == "12345"));
+    let mut changed = request;
+    changed.amount = "2".into();
+    assert!(
+        wal.insert_supply_operation(changed, op.owner, op.lending_canister, op.ic_url)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_restart_keeps_an_unknown_withdrawal_active_and_preserves_its_expiry() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    let mut op = save_new(&wal, request());
+    op.phase = SupplyPhase::Withdrawing {
+        profile: pool(),
+        amount: Nat::from(100u64),
+        expiry: 123456,
+        after_index: 42,
+    };
+    wal.save_supply_operation(&op).unwrap();
+    // Reopens from disk to prove the saved intent survives a daemon restart.
+    drop(wal);
+    let reopened = SqliteWalStore::new(path).unwrap();
+    let operations = reopened.active_supply_operations().unwrap();
+    assert_eq!(operations.len(), 1);
+    assert!(matches!(
+        operations[0].phase,
+        SupplyPhase::Withdrawing {
+            expiry: 123456,
+            after_index: 42,
+            ..
+        }
+    ));
+    assert!(reopened.supply_pool_busy(pool()).unwrap());
+    assert!(!reopened.supply_pool_busy(Principal::from_slice(&[99])).unwrap());
+}
+
+#[test]
+fn a_step_timeout_recovers_the_phase_written_before_the_send_and_parks_when_due() {
+    let (_file, wal) = journal();
+    let mut operation = save_new(&wal, request());
+    operation.phase = funding();
+    wal.save_supply_operation(&operation).unwrap();
+    let recovered = super::super::reload_timed_out_operation(&wal, &operation.request.id).unwrap();
+    assert!(matches!(recovered.phase, SupplyPhase::Funding { .. }));
+    operation.created_at -= super::super::OPERATION_REVIEW_SECS + 1;
+    wal.save_supply_operation(&operation).unwrap();
+    let recovered = super::super::reload_timed_out_operation(&wal, &operation.request.id).unwrap();
+    assert!(matches!(
+        recovered.phase,
+        SupplyPhase::NeedsReview { previous, .. }
+            if matches!(&*previous, SupplyPhase::Funding { prepared, .. } if prepared.identity == "12345")
+    ));
+}
+
+#[test]
+fn malformed_result_uses_the_intake_receipt_to_protect_only_the_affected_pool() {
+    let (file, wal) = journal();
+    let mut connection = diesel::SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
+    insert_result(&mut connection, "1", ResultStatus::Unresumable, "{ unreadable");
+    let receipt = serde_json::json!({
+        "request": {"liquidation": {"collateral_pool_id": pool()}},
+        "liquidation_result": {"collateral_share_receiver": Principal::from_slice(&[1])},
+    });
+    insert_intent(&mut connection, &serde_json::json!({}), Some(&receipt));
+
+    assert!(wal.liquidation_supply_busy(pool(), false).unwrap());
+    assert!(!wal.liquidation_supply_busy(pool(), true).unwrap());
+    let unrelated = Principal::from_slice(&[99]);
+    assert!(!wal.liquidation_supply_busy(unrelated, false).unwrap());
+    assert!(!wal.liquidation_supply_busy(unrelated, true).unwrap());
+
+    diesel::sql_query("UPDATE liquidation_results SET status = ? WHERE liq_id = '1'")
+        .bind::<Integer, _>(ResultStatus::OperatorRequired as i32)
+        .execute(&mut connection)
+        .unwrap();
+    assert!(wal.liquidation_supply_busy(pool(), true).unwrap());
+    assert!(wal.liquidation_supply_busy(pool(), false).unwrap());
+
+    let token_receipt = serde_json::json!({
+        "request": {"liquidation": {"collateral_pool_id": pool()}},
+        "liquidation_result": {"collateral_share_receiver": null},
+    });
+    diesel::sql_query("UPDATE liquidation_intents SET receipt_json = ? WHERE intent_id = 'intent'")
+        .bind::<Text, _>(token_receipt.to_string())
+        .execute(&mut connection)
+        .unwrap();
+    assert!(!wal.liquidation_supply_busy(pool(), false).unwrap());
+    assert!(!wal.liquidation_supply_busy(pool(), true).unwrap());
+}
+
+#[test]
+fn an_unreadable_result_with_only_a_token_payout_request_does_not_reserve_the_pool() {
+    let (file, wal) = journal();
+    let mut connection = diesel::SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
+    insert_result(&mut connection, "1", ResultStatus::OperatorRequired, "{ unreadable");
+    let request = serde_json::json!({
+        "liquidation": {"collateral_pool_id": pool(), "collateral_share_receiver": null},
+    });
+    insert_intent(&mut connection, &request, None);
+
+    assert!(!wal.liquidation_supply_busy(pool(), false).unwrap());
+    assert!(!wal.liquidation_supply_busy(pool(), true).unwrap());
+}
+
+#[test]
+fn an_unreadable_result_with_only_a_share_payout_request_uses_the_parked_row_rule() {
+    for (status, deposits_blocked) in [
+        (ResultStatus::Unresumable, false),
+        (ResultStatus::OperatorRequired, true),
+    ] {
+        let (file, wal) = journal();
+        let mut connection = diesel::SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
+        insert_result(&mut connection, "1", status, "{ unreadable");
+        let request = serde_json::json!({
+            "liquidation": {
+                "collateral_pool_id": pool(),
+                "collateral_share_receiver": Principal::from_slice(&[1]),
+            },
+        });
+        insert_intent(&mut connection, &request, None);
+
+        assert!(wal.liquidation_supply_busy(pool(), false).unwrap());
+        assert_eq!(wal.liquidation_supply_busy(pool(), true).unwrap(), deposits_blocked);
+        let unrelated = Principal::from_slice(&[99]);
+        assert!(!wal.liquidation_supply_busy(unrelated, false).unwrap());
+        assert!(!wal.liquidation_supply_busy(unrelated, true).unwrap());
+    }
+}
+
+#[test]
+fn a_share_holding_is_readable_even_when_the_venue_metadata_is_not() {
+    let (file, wal) = journal();
+    let mut connection = diesel::SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
+    let holding = ShareHolding::new(Principal::from_slice(&[1]), pool(), Nat::from(100u8), 0);
+    let metadata = serde_json::json!({"share_holding": holding, "meta_v2": "unknown venue state"});
+    insert_result(&mut connection, "1", ResultStatus::Unresumable, &metadata.to_string());
+
+    assert!(wal.liquidation_supply_busy(pool(), false).unwrap());
+    assert!(!wal.liquidation_supply_busy(pool(), true).unwrap());
+    assert!(
+        !wal.liquidation_supply_busy(Principal::from_slice(&[99]), false)
+            .unwrap()
+    );
+}
+
+#[test]
+fn an_unattributed_result_protects_withdrawals_without_blocking_deposits() {
+    let (file, wal) = journal();
+    let mut connection = diesel::SqliteConnection::establish(file.path().to_str().unwrap()).unwrap();
+    insert_result(&mut connection, "1", ResultStatus::Succeeded, "{ unreadable");
+    assert!(!wal.liquidation_supply_busy(pool(), false).unwrap());
+    for (id, status) in [("2", ResultStatus::Unresumable), ("3", ResultStatus::OperatorRequired)] {
+        insert_result(&mut connection, id, status, "{ unreadable");
+        assert!(!wal.liquidation_supply_busy(pool(), true).unwrap());
+        assert!(wal.liquidation_supply_busy(pool(), false).unwrap());
+    }
+}
+
+#[test]
+fn recovered_scope_keeps_other_pools_open_after_a_restart() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    let mut connection = diesel::SqliteConnection::establish(path).unwrap();
+    insert_result(&mut connection, "1", ResultStatus::Unresumable, "{ unreadable");
+    insert_result(
+        &mut connection,
+        "2",
+        ResultStatus::OperatorRequired,
+        r#"{"unknown_version": 1}"#,
+    );
+    let row = wal.unscoped_holding_after(0).unwrap().unwrap();
+    assert_eq!(row.liq_id, "1");
+    assert_eq!(wal.unscoped_holding_after(row.cursor).unwrap().unwrap().liq_id, "2");
+    wal.record_holding_scope(
+        "1",
+        HoldingScope::Shares {
+            pool: pool(),
+            profile: Principal::from_slice(&[1]),
+        },
+    )
+    .unwrap();
+    wal.reconcile_holding_scope("2", HoldingScope::NoShares, "Lending payout receipt")
+        .unwrap();
+    assert!(
+        wal.reconcile_holding_scope("2", HoldingScope::NoShares, "different evidence")
+            .is_err()
+    );
+    drop(wal);
+
+    let reopened = SqliteWalStore::new(path).unwrap();
+    assert!(reopened.unscoped_holding_after(0).unwrap().is_none());
+    assert!(reopened.liquidation_supply_busy(pool(), false).unwrap());
+    assert!(!reopened.liquidation_supply_busy(pool(), true).unwrap());
+    let other = Principal::from_slice(&[99]);
+    assert!(!reopened.liquidation_supply_busy(other, false).unwrap());
+    assert!(!reopened.liquidation_supply_busy(other, true).unwrap());
+}
+
+#[tokio::test]
+async fn an_accepted_payout_releases_the_pool_and_an_old_recheck_does_not_take_it_back() {
+    let (_file, wal) = journal();
+    let mut op = save_new(&wal, request());
+    op.phase = SupplyPhase::AwaitingPayout {
+        amount: Nat::from(100u8),
+        outflow_id: "withdraw_7".into(),
+        after_index: 10,
+    };
+    wal.save_supply_operation(&op).unwrap();
+    assert!(!wal.supply_pool_busy(pool()).unwrap());
+    assert!(op.can_advance());
+    op.park("ledger unreachable");
+    wal.save_supply_operation(&op).unwrap();
+    assert!(
+        !crate::persistance::WalStore::manual_supply_busy(&wal, pool())
+            .await
+            .unwrap()
+    );
+    assert!(!op.can_advance());
+    assert!(
+        matches!(wal.supply_operation(&op.request.id).unwrap().unwrap().phase, SupplyPhase::NeedsReview { previous, .. } if matches!(*previous, SupplyPhase::AwaitingPayout { .. }))
+    );
+    let newer = save_new(&wal, request());
+    op.recheck();
+    wal.save_supply_operation(&op).unwrap();
+    assert!(wal.supply_pool_busy(pool()).unwrap());
+    op.phase = SupplyPhase::Completed {
+        receipt: "withdraw_7".into(),
+    };
+    wal.save_supply_operation(&op).unwrap();
+    assert!(wal.supply_pool_busy(pool()).unwrap());
+    assert_eq!(wal.active_supply_operations().unwrap()[0].request.id, newer.request.id);
+}
+
+#[test]
+fn opening_a_legacy_journal_releases_accepted_payouts_and_keeps_them_visible() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    for (pool, parked) in [(pool(), false), (Principal::from_slice(&[99]), true)] {
+        let mut next = request();
+        next.pool = pool;
+        let mut operation = save_new(&wal, next);
+        operation.phase = SupplyPhase::AwaitingPayout {
+            amount: Nat::from(100u8),
+            outflow_id: "withdraw_7".into(),
+            after_index: 10,
+        };
+        if parked {
+            operation.park("ledger unreachable");
+        }
+        wal.save_supply_operation(&operation).unwrap();
+    }
+    drop(wal);
+    let mut connection = diesel::SqliteConnection::establish(path).unwrap();
+    connection
+        .batch_execute(
+            "DROP INDEX idx_supply_pool_reservation;
+         CREATE UNIQUE INDEX idx_supply_active_pool ON supply_operations(pool) WHERE active = 1;",
+        )
+        .unwrap();
+    drop(connection);
+    let reopened = SqliteWalStore::new(path).unwrap();
+    let operations = reopened.active_supply_operations().unwrap();
+    assert_eq!(operations.len(), 2);
+    assert_eq!(reopened.recent_supply_operations().unwrap().len(), 2);
+    assert!(operations[0].can_advance());
+    assert!(!operations[1].can_advance());
+    for operation in operations {
+        assert!(!reopened.supply_pool_busy(operation.request.pool).unwrap());
+        let mut next = request();
+        next.pool = operation.request.pool;
+        save_new(&reopened, next);
+    }
+}
+
+#[test]
+fn read_only_clients_cannot_create_or_update_operations() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    let op = save_new(&wal, request());
+    let reader = SqliteWalStore::new_read_only_with_busy_timeout(path, 1000).unwrap();
+    assert_eq!(reader.recent_supply_operations().unwrap().len(), 1);
+    assert!(reader.save_supply_operation(&op).is_err());
+    assert!(
+        reader
+            .insert_supply_operation(request(), op.owner, op.lending_canister, op.ic_url)
+            .is_err()
+    );
+}
+
+#[test]
+fn unfinished_operations_stay_visible_after_the_recent_history_window() {
+    let (_file, wal) = journal();
+    let unfinished = save_new(&wal, request());
+    for _ in 0..25 {
+        let mut next = request();
+        next.pool = Principal::from_slice(&[99]);
+        let mut completed = save_new(&wal, next);
+        completed.phase = SupplyPhase::Completed {
+            receipt: "confirmed".into(),
+        };
+        wal.save_supply_operation(&completed).unwrap();
+    }
+    let visible = wal.recent_supply_operations().unwrap();
+    assert_eq!(visible.len(), 21);
+    assert!(
+        visible
+            .iter()
+            .any(|op| op.request.id == unfinished.request.id && op.active())
+    );
+}
+
+#[test]
+fn a_pool_accepts_a_second_request_only_after_the_first_operation_is_terminal() {
+    let (_file, wal) = journal();
+    let mut first = save_new(&wal, request());
+    let second = request();
+
+    // Checks the database constraint directly instead of relying on the command's busy check.
+    assert!(
+        wal.insert_supply_operation(
+            second.clone(),
+            first.owner,
+            first.lending_canister,
+            first.ic_url.clone(),
+        )
+        .is_err()
+    );
+    assert_eq!(wal.active_supply_operations().unwrap().len(), 1);
+
+    first.phase = SupplyPhase::Completed {
+        receipt: "confirmed".into(),
+    };
+    wal.save_supply_operation(&first).unwrap();
+    let saved = save_new(&wal, second.clone());
+    assert_eq!(saved.request, second);
+    assert_eq!(wal.active_supply_operations().unwrap().len(), 1);
+}
+
+#[test]
+fn a_read_only_old_database_has_empty_supply_history_until_local_initialization() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    drop(wal);
+    let mut connection = diesel::SqliteConnection::establish(path).unwrap();
+    connection.batch_execute("DROP TABLE supply_operations").unwrap();
+    drop(connection);
+    let read_only = SqliteWalStore::new_read_only_with_busy_timeout(path, 1000).unwrap();
+    assert!(read_only.recent_supply_operations().unwrap().is_empty());
+    drop(read_only);
+    let writable = SqliteWalStore::new(path).unwrap();
+    let operation = save_new(&writable, request());
+    assert_eq!(
+        writable.recent_supply_operations().unwrap()[0].request.id,
+        operation.request.id
+    );
+}
+
+#[test]
+fn original_completed_withdrawals_protect_ledger_blocks_across_pools_and_restarts() {
+    let (file, wal) = journal();
+    let mut first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    first.phase = SupplyPhase::Completed { receipt: "42".into() };
+    wal.save_supply_operation(&first).unwrap();
+    drop(wal);
+
+    let wal = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+    let mut other = awaiting_payout(&wal, Principal::from_slice(&[52]), 11, "withdraw_8");
+    payout_claim(&mut other, 42, b"stuck_profile");
+    let conflict = wal.save_supply_operation(&other).unwrap_err();
+    assert_eq!(
+        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
+        first.request.id
+    );
+    let saved = wal.supply_operation(&other.request.id).unwrap().unwrap();
+    assert_eq!(saved.payout_outflow_id(), Some("withdraw_8"));
+
+    let mut different_ledger = awaiting_payout(&wal, pool(), 12, "withdraw_9");
+    payout_claim(&mut different_ledger, 42, b"stuck_profile");
+    wal.save_supply_operation(&different_ledger).unwrap();
+    wal.save_supply_operation(&different_ledger).unwrap();
+}
+
+#[test]
+fn payout_attribution_rejects_another_outflows_memo_even_on_an_unclaimed_block() {
+    let (_file, wal) = journal();
+    let mut first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    first.park("awaiting confirmation");
+    wal.save_supply_operation(&first).unwrap();
+    let mut second = awaiting_payout(&wal, pool(), 11, "withdraw_8");
+    payout_claim(&mut second, 42, b"withdraw_7");
+    let conflict = wal.save_supply_operation(&second).unwrap_err();
+    assert_eq!(
+        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
+        first.request.id
+    );
+
+    payout_claim(&mut first, 43, b"stuck_profile");
+    wal.save_supply_operation(&first).unwrap();
+    let conflict = wal.save_supply_operation(&second).unwrap_err();
+    assert_eq!(
+        conflict.downcast_ref::<SupplyPayoutConflict>().unwrap().operation_id,
+        first.request.id
+    );
+
+    second.withdrawal_payout.as_mut().unwrap().memo = Some(b"stuck_profile".to_vec());
+    wal.save_supply_operation(&second).unwrap();
+}
+
+#[test]
+fn simultaneous_payout_completions_can_only_claim_a_block_once() {
+    let (file, wal) = journal();
+    let path = file.path().to_str().unwrap();
+    let first = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    let second = awaiting_payout(&wal, Principal::from_slice(&[52]), 11, "withdraw_8");
+    let other_connection = SqliteWalStore::new(path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let start = |connection: SqliteWalStore, mut operation| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                payout_claim(&mut operation, 42, b"stuck_profile");
+                barrier.wait();
+                connection.save_supply_operation(&operation)
+            })
+        };
+        let first = start(wal, first);
+        let second = start(other_connection, second);
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let error = results.into_iter().find_map(Result::err).unwrap();
+    assert!(error.downcast_ref::<SupplyPayoutConflict>().is_some());
+}
+
+#[test]
+fn history_includes_a_tracked_operation_that_finishes_outside_the_recent_window() {
+    let (_file, wal) = journal();
+    let mut tracked = awaiting_payout(&wal, pool(), 11, "withdraw_7");
+    for index in 0..25 {
+        let mut newer = awaiting_payout(&wal, pool(), 11, &format!("new_{index}"));
+        payout_claim(&mut newer, 100 + index, &[]);
+        wal.save_supply_operation(&newer).unwrap();
+    }
+    payout_claim(&mut tracked, 42, &[]);
+    wal.save_supply_operation(&tracked).unwrap();
+
+    assert!(
+        !wal.recent_supply_operations()
+            .unwrap()
+            .iter()
+            .any(|op| op.request.id == tracked.request.id)
+    );
+    let history = wal.supply_history(&[tracked.request.id.clone()]).unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|op| op.request.id == tracked.request.id && !op.active())
+    );
+}

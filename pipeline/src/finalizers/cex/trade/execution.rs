@@ -23,15 +23,7 @@ where
 {
     /// Serialize executions per market to reduce self-induced impact from concurrent liquidations.
     pub(super) async fn acquire_market_lock(&self, market: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut guard = self.market_locks.lock().await;
-            guard
-                .entry(market.to_string())
-                .or_insert_with(|| Arc::new(TokioMutex::new(())))
-                .clone()
-        };
-
-        lock.lock_owned().await
+        self.market_locks.acquire(market.to_string()).await
     }
 
     /// Execute one route leg by slicing `amount_in` into impact-bounded chunks.

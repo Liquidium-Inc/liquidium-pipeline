@@ -34,6 +34,8 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use crate::commands::liquidation_loop::run_liquidation_loop;
+use crate::control_plane::run_supply_command;
+use crate::liquidation::supply_service::SupplyCommand;
 use crate::outbound::driver::OperatorDecision;
 use crate::operator::{ReconcileAction, ReconcileRequest};
 
@@ -222,11 +224,70 @@ enum Commands {
         sock_path: Option<PathBuf>,
     },
 
+    /// Shows or reconciles a manual supply operation.
+    SupplyReconcile {
+        /// Supply operation UUID from the TUI or daemon logs.
+        id: String,
+        #[arg(long)]
+        sock_path: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<SupplyReconcileAction>,
+    },
+
+    /// Records an operator's verified absence of a wallet liquidation while the daemon is stopped.
+    WalletIntentAbsent {
+        id: String,
+        #[arg(long)]
+        db_path: PathBuf,
+        /// Identifies the complete Lending history checked for this borrower and debt pool.
+        #[arg(long)]
+        lending_evidence: String,
+        /// Identifies the synced Main ledger history checked for the missing offer debit.
+        #[arg(long)]
+        ledger_evidence: String,
+    },
+
+    /// Records verified share-payout scope for an unreadable historical liquidation.
+    SupplyHoldingReconcile {
+        id: u128,
+        /// Existing execution journal containing the liquidation.
+        #[arg(long)]
+        db_path: PathBuf,
+        /// Reference to the evidence used to verify the payout.
+        #[arg(long)]
+        evidence: String,
+        #[command(subcommand)]
+        action: SupplyHoldingAction,
+    },
+
     // Account management commands
     Account {
         #[command(subcommand)]
         subcommand: AccountCommands,
     },
+}
+
+#[derive(Subcommand)]
+enum SupplyReconcileAction {
+    /// Rechecks the saved operation without sending a new withdrawal.
+    Recheck,
+    /// Records a verified funding block, Lending outflow ID, or payout block.
+    Landed { receipt: String },
+    /// Records that the expired funding transfer or withdrawal did not happen.
+    Absent,
+    /// Records the refund receipt for a deposit awaiting credit.
+    Refunded { receipt: String },
+}
+
+#[derive(Subcommand)]
+enum SupplyHoldingAction {
+    /// Records a share payout to this pool and profile.
+    Shares {
+        pool: candid::Principal,
+        profile: candid::Principal,
+    },
+    /// Records a liquidation that credited no supply shares.
+    NoShares,
 }
 
 #[derive(Subcommand)]
@@ -321,7 +382,6 @@ async fn main() -> ExitCode {
             unit_name,
             log_file,
         } => {
-            let sock_path = sock_path.unwrap_or_else(control_plane::default_sock_path);
             let inferred_log_file = infer_tui_log_file(log_file, &unit_name);
             let opts = commands::tui::TuiOptions {
                 sock_path,
@@ -499,6 +559,102 @@ async fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("Reconcile failed: {}", e);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::WalletIntentAbsent {
+            id,
+            db_path,
+            lending_evidence,
+            ledger_evidence,
+        } => {
+            let result: anyhow::Result<()> = (|| {
+                anyhow::ensure!(db_path.is_file(), "execution journal does not exist");
+                let Some(_lease) = control_plane::try_acquire_db_lock(&db_path)? else {
+                    anyhow::bail!("stop the daemon before reconciling a wallet intent");
+                };
+                let path = db_path.to_str().ok_or_else(|| anyhow::anyhow!("invalid journal path"))?;
+                persistance::sqlite::SqliteWalStore::new(path)?.record_wallet_absence(
+                    &id,
+                    &lending_evidence,
+                    &ledger_evidence,
+                )
+            })();
+            match result {
+                Ok(()) => {
+                    println!("Recorded verified absence of wallet intent {id}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Wallet intent reconciliation failed: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::SupplyHoldingReconcile {
+            id,
+            db_path,
+            evidence,
+            action,
+        } => {
+            use persistance::{sqlite::SqliteWalStore, supply_records::HoldingScope};
+
+            let scope = match action {
+                SupplyHoldingAction::Shares { pool, profile } => HoldingScope::Shares { pool, profile },
+                SupplyHoldingAction::NoShares => HoldingScope::NoShares,
+            };
+            let result = (|| {
+                anyhow::ensure!(db_path.is_file(), "execution journal does not exist");
+                let path = db_path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid journal path"))?;
+                SqliteWalStore::new(path)?.reconcile_holding_scope(&id.to_string(), scope, &evidence)
+            })();
+            match result {
+                Ok(()) => {
+                    println!("Reconciled holding scope for liquidation {id}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Holding scope reconciliation failed: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::SupplyReconcile { id, sock_path, action } => {
+            let command = match action {
+                None => SupplyCommand::Status { id },
+                Some(SupplyReconcileAction::Recheck) => SupplyCommand::Recheck { id },
+                Some(SupplyReconcileAction::Landed { receipt }) => SupplyCommand::Resolve {
+                    id,
+                    decision: OperatorDecision::Landed { receipt },
+                },
+                Some(SupplyReconcileAction::Absent) => SupplyCommand::Resolve {
+                    id,
+                    decision: OperatorDecision::Absent,
+                },
+                Some(SupplyReconcileAction::Refunded { receipt }) => SupplyCommand::Refunded { id, receipt },
+            };
+            let backend = sock_path.as_ref().map(|_| control_plane::SupplyBackend::Daemon);
+            let socket = sock_path.unwrap_or_else(control_plane::default_sock_path);
+            let report = async {
+                let operation = run_supply_command(&socket, backend, command, async {
+                    context::init_context_best_effort().await.map(std::sync::Arc::new)
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+                serde_json::to_string_pretty(&operation)
+                    .map_err(|error| format!("could not format the saved supply operation: {error}"))
+            }
+            .await;
+            match report {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Supply reconciliation failed: {error}");
                     ExitCode::FAILURE
                 }
             }

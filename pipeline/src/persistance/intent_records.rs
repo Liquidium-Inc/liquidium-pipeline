@@ -45,6 +45,9 @@ pub struct LiquidationIntentRecord {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait LiquidationIntentStore: Send + Sync {
+    /// Returns true while a manual supply operation owns this pool.
+    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
+
     async fn create_submitting(&self, intent_id: &str, request: &ExecutorRequest) -> Result<()>;
     async fn mark_accepted(&self, intent_id: &str, liquidation_id: &str, receipt: &ExecutionReceipt) -> Result<()>;
     async fn mark_failed(

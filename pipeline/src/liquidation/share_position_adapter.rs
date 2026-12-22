@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use candid::{Decode, Encode, Nat, Principal};
 use icrc_ledger_types::icrc1::account::Account;
-use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerHistoryBackend, LedgerTransfer};
+use liquidium_pipeline_connectors::backend::ledger_history_backend::LedgerHistoryBackend;
 use liquidium_pipeline_connectors::pipeline_agent::{PipelineAgent, UpdateFailure};
 use liquidium_pipeline_core::tokens::chain_token::ChainToken;
 use liquidium_pipeline_core::types::protocol_types::{
@@ -12,14 +12,11 @@ use liquidium_pipeline_core::types::protocol_types::{
     SignedLendingWithdraw, WithdrawDestination,
 };
 
-use crate::liquidation::ledger_party_utils::{has_nonzero_subaccount, is_default_account, is_owned_by};
+pub use super::withdrawal_payout::PayoutQuery;
+use super::withdrawal_payout::{PayoutEvidence, find_payout};
 
-/// How many of the newest transactions of the destination one arrival check reads.
-const ARRIVAL_SCAN_DEPTH: u64 = 100;
 /// The canister accepts an expiry of at most 300 s ahead, and refuses a withdraw after its expiry.
 pub(crate) const WITHDRAW_EXPIRY_SECS: i64 = 60;
-/// The canister truncates the memo of a payout to this many bytes.
-const PAYOUT_MEMO_BYTES: usize = 32;
 
 /// A withdraw that the canister accepted. The tokens arrive later, in a transfer that the pool sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,21 +34,6 @@ pub enum WithdrawFailure {
     Refused(ProtocolError),
     /// The call possibly ran. The bot reads the position before a new withdraw.
     Ambiguous(String),
-}
-
-/// What an arrival check looks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PayoutQuery {
-    pub token: ChainToken,
-    pub pool: Principal,
-    pub destination: Principal,
-    pub outflow_id: String,
-    /// The newest transaction of the destination before the withdraw. Only later transactions count for a two-step payout.
-    pub after_index: u64,
-    /// The smallest amount that counts as this payout. A smaller transfer belongs to another withdraw.
-    pub min_amount: Nat,
-    /// The largest amount that counts as this payout: the amount that left the position.
-    pub max_amount: Nat,
 }
 
 /// A supply position: its value now, and its share count.
@@ -107,6 +89,11 @@ impl<A: PipelineAgent> LendingSharePositions<A> {
             caller,
         }
     }
+
+    /// Finds ledger evidence for a saved withdrawal without sending a transfer.
+    pub(super) async fn payout_evidence(&self, query: &PayoutQuery) -> Result<PayoutEvidence, String> {
+        find_payout(self.history.as_ref(), ledger_of(&query.token)?, query).await
+    }
 }
 
 fn ledger_of(token: &ChainToken) -> Result<Principal, String> {
@@ -114,26 +101,6 @@ fn ledger_of(token: &ChainToken) -> Result<Principal, String> {
         ChainToken::Icp { ledger, .. } => Ok(*ledger),
         other => Err(format!("{} is not on an ICP ledger", other.symbol())),
     }
-}
-
-/// Returns the memo that the pool writes on the payout of `outflow_id`.
-fn payout_memo(outflow_id: &str) -> Vec<u8> {
-    outflow_id.as_bytes().iter().take(PAYOUT_MEMO_BYTES).copied().collect()
-}
-
-/// Returns the amount of a transfer when it is the payout that `query` looks for.
-/// The payout has the withdraw id as memo, or it comes from a pool subaccount after the withdraw.
-fn payout_amount(query: &PayoutQuery, transfer: &LedgerTransfer) -> Option<Nat> {
-    if !is_default_account(&transfer.to, query.destination) || !is_owned_by(&transfer.from, query.pool) {
-        return None;
-    }
-    let memo = payout_memo(&query.outflow_id);
-    let direct = transfer.memo.as_deref() == Some(memo.as_slice());
-    let two_step = has_nonzero_subaccount(&transfer.from)
-        && transfer.index > query.after_index
-        && transfer.amount >= query.min_amount
-        && transfer.amount <= query.max_amount;
-    (direct || two_step).then(|| transfer.amount.clone())
 }
 
 #[async_trait]
@@ -215,15 +182,11 @@ impl<A: PipelineAgent> SharePositions for LendingSharePositions<A> {
     }
 
     async fn arrived(&self, query: PayoutQuery) -> Result<Option<Nat>, String> {
-        let transfers = self
-            .history
-            .recent_transfers(
-                ledger_of(&query.token)?,
-                default_account(query.destination),
-                ARRIVAL_SCAN_DEPTH,
-            )
-            .await?;
-        Ok(transfers.iter().find_map(|transfer| payout_amount(&query, transfer)))
+        Ok(self
+            .payout_evidence(&query)
+            .await?
+            .matched_transfer()
+            .map(|transfer| transfer.amount))
     }
 }
 
@@ -237,10 +200,8 @@ fn default_account(owner: Principal) -> Account {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liquidium_pipeline_connectors::backend::ledger_history_backend::{LedgerParty, MockLedgerHistoryBackend};
+    use liquidium_pipeline_connectors::backend::ledger_history_backend::MockLedgerHistoryBackend;
     use liquidium_pipeline_connectors::pipeline_agent::MockPipelineAgent;
-
-    use crate::liquidation::ledger_party_utils::default_account_id_hex;
 
     const SIGNED_EXPIRY: u64 = 1_800_000_000;
 
@@ -267,96 +228,6 @@ mod tests {
             min_amount: Nat::from(9_970u64),
             max_amount: Nat::from(10_000u64),
         }
-    }
-
-    fn transfer(index: u64, from_subaccount: Option<[u8; 32]>, memo: Option<&str>, amount: u64) -> LedgerTransfer {
-        let query = query();
-        LedgerTransfer {
-            index,
-            from: LedgerParty::Account(Account {
-                owner: query.pool,
-                subaccount: from_subaccount,
-            }),
-            to: LedgerParty::Account(default_account(query.destination)),
-            amount: Nat::from(amount),
-            memo: memo.map(|text| text.as_bytes().to_vec()),
-            timestamp_nanos: None,
-        }
-    }
-
-    #[test]
-    fn a_direct_payout_is_found_by_its_memo() {
-        let found = payout_amount(&query(), &transfer(400, None, Some("withdraw_7"), 9_990));
-        assert_eq!(found, Some(Nat::from(9_990u64)));
-    }
-
-    #[test]
-    fn a_collateral_payout_of_a_normal_liquidation_is_not_the_withdraw() {
-        // The pool and the destination are the same. Only the memo is different.
-        assert_eq!(
-            payout_amount(&query(), &transfer(600, None, Some("liq_55"), 9_990)),
-            None
-        );
-    }
-
-    #[test]
-    fn a_two_step_payout_is_found_after_the_withdraw() {
-        let found = payout_amount(&query(), &transfer(501, Some([7; 32]), None, 9_980));
-        assert_eq!(found, Some(Nat::from(9_980u64)));
-    }
-
-    /// A history can write the default account as a subaccount of zeros.
-    /// That must not turn a normal payout into a two-step one.
-    #[test]
-    fn a_transfer_from_the_default_account_written_as_zeros_is_no_two_step_payout() {
-        assert_eq!(
-            payout_amount(&query(), &transfer(501, Some([0; 32]), None, 9_980)),
-            None
-        );
-        // The direct payout still matches by its memo in both forms of the default account.
-        let found = payout_amount(&query(), &transfer(501, Some([0; 32]), Some("withdraw_7"), 9_980));
-        assert_eq!(found, Some(Nat::from(9_980u64)));
-    }
-
-    #[test]
-    fn a_two_step_payout_from_before_the_withdraw_does_not_count() {
-        assert_eq!(
-            payout_amount(&query(), &transfer(500, Some([7; 32]), None, 9_980)),
-            None
-        );
-    }
-
-    #[test]
-    fn a_small_transfer_from_another_withdraw_does_not_count() {
-        assert_eq!(payout_amount(&query(), &transfer(501, Some([7; 32]), None, 12)), None);
-    }
-
-    /// The bot does not take a late payout of a larger, earlier withdraw for this one.
-    #[test]
-    fn a_two_step_transfer_above_the_withdrawn_amount_does_not_count() {
-        assert_eq!(
-            payout_amount(&query(), &transfer(501, Some([7; 32]), None, 99_980)),
-            None
-        );
-    }
-
-    #[test]
-    fn a_transfer_from_another_sender_does_not_count() {
-        let mut other = transfer(600, None, Some("withdraw_7"), 9_990);
-        other.from = LedgerParty::Account(default_account(Principal::anonymous()));
-        assert_eq!(payout_amount(&query(), &other), None);
-    }
-
-    /// The ICP index gives account identifiers. The bot finds the direct payout of the ICP pool by its memo.
-    #[test]
-    fn a_direct_payout_on_the_icp_ledger_is_found_by_its_memo() {
-        let query = query();
-        let mut icp = transfer(600, None, Some("withdraw_7"), 9_990);
-        icp.from = LedgerParty::AccountId(default_account_id_hex(query.pool));
-        icp.to = LedgerParty::AccountId(default_account_id_hex(query.destination));
-        assert_eq!(payout_amount(&query, &icp), Some(Nat::from(9_990u64)));
-        icp.to = LedgerParty::AccountId(default_account_id_hex(Principal::anonymous()));
-        assert_eq!(payout_amount(&query, &icp), None);
     }
 
     fn positions(agent: MockPipelineAgent) -> LendingSharePositions<MockPipelineAgent> {

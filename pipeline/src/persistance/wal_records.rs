@@ -179,6 +179,9 @@ pub struct LiqResultRecord {
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait WalStore: Send + Sync {
+    /// Returns true while a manual supply operation owns this pool.
+    async fn manual_supply_busy(&self, pool: candid::Principal) -> Result<bool>;
+
     async fn upsert_result(&self, row: LiqResultRecord) -> Result<()>;
     async fn get_result(&self, liq_id: &str) -> Result<Option<LiqResultRecord>>;
     async fn list_by_status(&self, status: ResultStatus, limit: usize) -> Result<Vec<LiqResultRecord>>;
