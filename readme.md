@@ -85,17 +85,17 @@ For example, to repay ckUSDC debt against ICP collateral, supply **ckUSDC**.
 
 ### 1. Select the funding source
 
-Use the Lending profile linked to the bot's Main ICP principal.
+The bot uses the Lending profile linked to its Main ICP principal.
 The profile must have no debt. It must differ from the borrower's profile.
 
-Set these values in the [bot configuration](#configuration).
-Replace the example profile with the **Lending profile principal**.
+To use supply first and Main as a fallback, set one value in the [bot configuration](#configuration).
 
 ```dotenv
 LIQUIDATION_PREFERENCE=supply,wallet
-LIQUIDATION_FUNDING_PROFILE=<bot-lending-profile-principal>
-BUY_BAD_DEBT=false
 ```
+
+Leave `LIQUIDATION_FUNDING_PROFILE` unset for normal use.
+Set it only to check the linked profile ID. If the IDs differ, the bot cannot use supply.
 
 | Preference | How the bot selects funds |
 |---|---|
