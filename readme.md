@@ -112,8 +112,8 @@ It checks the profit again before submission.
 
 ### 2. Fund the debt pool
 
-1. Restart the daemon to load the settings.
-2. Open `liquidator tui`.
+1. Open `liquidator tui`. Leave the daemon stopped if it is offline.
+2. If the daemon is running, check its status. Press `r` only if you need to pause it.
 3. Press `w` to open the transfer form.
 4. Select `main` as the source.
 5. Select the debt asset and the `supplied` destination for its pool.
@@ -142,6 +142,9 @@ Suppose supply has 6 ckUSDC available and Main has 12 ckUSDC.
 With `supply,wallet`, the bot offers all 10 ckUSDC from Main.
 If the borrower is healthy, the command stops after the funding check.
 See [Quote a Liquidation](#quote-a-liquidation) for caller options.
+
+Check the funding source and amount before you start or restart the daemon.
+Start it only when you are ready for live liquidations. A restart clears the pause.
 
 ### 4. Check the result
 
