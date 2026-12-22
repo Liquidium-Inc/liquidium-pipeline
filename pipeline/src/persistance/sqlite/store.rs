@@ -159,12 +159,24 @@ impl SqliteWalStore {
         Ok(out)
     }
 
-    /// Orders decimal liquidation IDs by length and then digits so even u128 IDs sort numerically.
+    /// Returns the newest IDs and all rows that need operator action.
+    /// Sorts decimal IDs by length and digits to preserve numeric order for u128 values.
     pub fn list_recent(&self, limit: usize) -> Result<Vec<LiqResultRecord>> {
         let mut conn = self.get_conn()?;
+        let history = diesel::alias!(super::schema::liquidation_results as history);
+        let id = history.field(tbl::liq_id);
+        let length = diesel::dsl::sql::<Integer>("length(liq_id)").desc();
+        let recent = history
+            .select(id)
+            .order((length.clone(), id.desc()))
+            .limit(limit as i64);
         let rows = tbl::table
-            .order((diesel::dsl::sql::<Integer>("length(liq_id)").desc(), tbl::liq_id.desc()))
-            .limit(limit as i64)
+            .filter(
+                tbl::liq_id
+                    .eq_any(recent)
+                    .or(tbl::status.eq(ResultStatus::OperatorRequired as i32)),
+            )
+            .order((length, tbl::liq_id.desc()))
             .load::<Row>(&mut conn)?;
         Ok(rows.into_iter().map(Self::from_row).collect())
     }
@@ -758,6 +770,23 @@ mod tests {
         conn.batch_execute("UPDATE liquidation_results SET updated_at = 99 WHERE liq_id = '9'")
             .unwrap();
         check_order();
+    }
+
+    #[test]
+    fn older_operator_rows_remain_selectable_without_duplicating_recent_rows() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+        let mut conn = store.get_conn().unwrap();
+        let parked = ResultStatus::OperatorRequired as i32;
+        conn.batch_execute(&format!(
+            "INSERT INTO liquidation_results (liq_id, status, created_at, updated_at, meta_json) VALUES
+                ('8', {parked}, 1, 1, '{{}}'), ('9', 0, 2, 2, '{{}}'),
+                ('10', 0, 3, 3, '{{}}'), ('11', {parked}, 4, 4, '{{}}');"
+        ))
+        .unwrap();
+        let rows = store.list_recent(2).unwrap();
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["11", "10", "8"]);
     }
 
     #[test]
