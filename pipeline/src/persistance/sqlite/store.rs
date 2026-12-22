@@ -159,10 +159,11 @@ impl SqliteWalStore {
         Ok(out)
     }
 
+    /// Orders decimal liquidation IDs by length and then digits so even u128 IDs sort numerically.
     pub fn list_recent(&self, limit: usize) -> Result<Vec<LiqResultRecord>> {
         let mut conn = self.get_conn()?;
         let rows = tbl::table
-            .order(tbl::updated_at.desc())
+            .order((diesel::dsl::sql::<Integer>("length(liq_id)").desc(), tbl::liq_id.desc()))
             .limit(limit as i64)
             .load::<Row>(&mut conn)?;
         Ok(rows.into_iter().map(Self::from_row).collect())
@@ -736,6 +737,28 @@ mod tests {
     use crate::persistance::{LiqResultRecord, ResultStatus, WalStore, now_secs};
 
     use super::SqliteWalStore;
+
+    #[test]
+    fn recent_rows_follow_liquidation_id_before_limiting_even_after_a_retry() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = SqliteWalStore::new(file.path().to_str().unwrap()).unwrap();
+        let mut conn = store.get_conn().unwrap();
+        conn.batch_execute(
+            "INSERT INTO liquidation_results (liq_id, status, created_at, updated_at, meta_json) VALUES
+                ('9', 0, 1, 1, '{}'), ('10', 0, 2, 2, '{}'), ('11', 0, 3, 3, '{}'),
+                ('18446744073709551616', 0, 4, 4, '{}'), ('18446744073709551617', 0, 5, 5, '{}');",
+        )
+        .unwrap();
+        let check_order = || {
+            let rows = store.list_recent(4).unwrap();
+            let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+            assert_eq!(ids, ["18446744073709551617", "18446744073709551616", "11", "10"]);
+        };
+        check_order();
+        conn.batch_execute("UPDATE liquidation_results SET updated_at = 99 WHERE liq_id = '9'")
+            .unwrap();
+        check_order();
+    }
 
     #[test]
     fn read_only_store_can_read_counts_and_rows() {
