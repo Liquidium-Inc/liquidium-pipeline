@@ -11,6 +11,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Backtraces keep file and line. The full debug info only serves a debugger, and it slows
+  # codegen, linking and the cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   policy:
