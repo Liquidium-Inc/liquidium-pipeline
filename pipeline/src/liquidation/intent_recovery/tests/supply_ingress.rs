@@ -817,7 +817,7 @@ async fn timeout_leaves_the_following_recovery_runnable() {
 
 #[tokio::test]
 async fn expired_supply_selects_only_a_unique_unclaimed_offer_from_the_right_profile() {
-    use liquidium_pipeline_core::types::lending_bindings::{ProtocolError, ProtocolEvent};
+    use liquidium_pipeline_core::types::lending_bindings::{ProtocolError, ProtocolEvent, ProtocolEventType};
     for duplicate in [false, true] {
         let now = now_ts() as u64;
         let fixture = SupplyRecoveryFixture::interrupted_at(false, now - 300).await;
@@ -838,12 +838,23 @@ async fn expired_supply_selects_only_a_unique_unclaimed_offer_from_the_right_pro
             executed_event(0, now - 600, req, profile, 39),
             executed_event(1, now - 340, &competitor, profile, 40),
             executed_event(2, now - 330, req, profile, 41),
-            executed_event(3, now - 320, req, profile, LIQUIDATION_ID),
-            executed_event(4, now - 310, req, Principal::anonymous(), 43),
-            executed_event(5, now - 10, req, profile, 44),
+            ProtocolEvent {
+                id: 3u8.into(),
+                timestamp: now - 320,
+                user: profile,
+                event_type: ProtocolEventType::LiquidationSharesDebited {
+                    pool: debt_pool(),
+                    supply_shares: 751u64.into(),
+                    liquidation_id: LIQUIDATION_ID.into(),
+                    repaid_native: 750u64.into(),
+                },
+            },
+            executed_event(4, now - 320, req, profile, LIQUIDATION_ID),
+            executed_event(5, now - 310, req, Principal::anonymous(), 43),
+            executed_event(6, now - 10, req, profile, 44),
         ];
         if duplicate {
-            records[4] = executed_event(4, now - 310, req, profile, 43);
+            records[5] = executed_event(5, now - 310, req, profile, 43);
         }
         let page = move |args: Vec<u8>| {
             let (start, limit): (Nat, u64) = candid::decode_args(&args).unwrap();

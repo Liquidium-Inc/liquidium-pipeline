@@ -4,6 +4,11 @@
 [`Liquidium-Inc/liquidium-pool` dev commit `58fab617`](https://github.com/Liquidium-Inc/liquidium-pool/blob/58fab617b8bb50928ac19a73d82190ed5c7c39dd/canisters/lending/lending.did).
 Use the committed file at that revision, not an uncommitted Candid in a local canister checkout.
 
+It also includes `LiquidationSharesDebited` from
+[`liquidium-pool` PR 239](https://github.com/Liquidium-Inc/liquidium-pool/pull/239), which that
+revision predates. The bot must read this event before Lending starts writing it.
+Drop this note when the pinned revision contains the event.
+
 Generate wire types with the existing `didc 0.5.3` executable:
 
 ```bash
@@ -20,7 +25,7 @@ The bot-facing adapters remain in `core/src/types/protocol_types.rs`.
 
 Read `candid:service` metadata from `nja4y-2yaaa-aaaae-qddxa-cai` on `ic-dev`
 with provider `https://icp0.io`. Verify supply submission/lookup, funding metadata,
-and both new event variants without making an update call:
+and the new event variants without making an update call:
 
 ```bash
 TERM=xterm-256color dfx --identity anonymous canister --network https://icp0.io \
@@ -43,7 +48,7 @@ the entire service is not expected.
 
 This bot change does not update the SDK repository. That work must refresh its
 Candid, JavaScript, and TypeScript bindings from the same revision, including
-`EmergencyPauseUpdated` and `LiquidationSharesCredited`.
+`EmergencyPauseUpdated`, `LiquidationSharesCredited` and `LiquidationSharesDebited`.
 
 - Add supply execution and lookup methods plus token/share payout selection.
 - Keep wallet allowance handling on wallet funding only, and reuse prepared wallet actions and signature normalization for external signing.
