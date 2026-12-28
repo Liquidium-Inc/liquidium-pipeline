@@ -367,6 +367,12 @@ type ProtocolEventType = variant {
     pool_id : text;
     amount : nat;
   };
+  LiquidationSharesDebited : record {
+    pool : principal;
+    supply_shares : nat;
+    liquidation_id : nat;
+    repaid_native : nat;
+  };
   PoolUpdated : Pool;
   EmergencyPauseUpdated : bool;
   RepaymentConfirmed : record { pool : principal; details : RepaymentDetails };

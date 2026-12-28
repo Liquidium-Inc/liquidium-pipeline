@@ -115,6 +115,12 @@ fn new_event_variants_round_trip_with_funding_metadata() {
             liquidation_id: funded.liquidation.id.clone(),
             value_native: Nat::from(800_000u32),
         },
+        wire::ProtocolEventType::LiquidationSharesDebited {
+            pool: Principal::anonymous(),
+            supply_shares: funded.funding.burned_supply_shares.clone(),
+            liquidation_id: funded.liquidation.id.clone(),
+            repaid_native: funded.liquidation.amounts.debt_repaid.clone(),
+        },
         wire::ProtocolEventType::LiquidationExecuted {
             request: wire_request,
             result: funded.liquidation,
